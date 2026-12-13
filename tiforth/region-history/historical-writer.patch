@@ -1,0 +1,80 @@
+--- a/WireRegion.h
++++ b/WireRegion.h
+@@ -54,7 +54,7 @@
+ };
+
+ inline WireRegionRead readWireRegion(
+-    const WireRegionInput & input, const tipb::TableScan & scan, UInt64 id, const Context & context)
++    const WireRegionInput & input, const tipb::TableScan & scan, UInt64 id, const Context & context, ColumnID previously_nullable = -1)
+ {
+     auto region = RegionBench::makeRegionForRange(
+         id,
+@@ -110,6 +110,24 @@
+         fields->add(TiForthBlocks::hexBytes(src.SerializeAsString()));
+     }
+     auto schema = getDecodingStorageSchemaSnapshot(table);
++    auto writer_table = table;
++    for (auto & col : writer_table.columns)
++        if (col.id == previously_nullable)
++        {
++            col.clearNoDefaultValueFlag();
++            col.clearNotNullFlag();
++        }
++    HostRows::Ptr writer_fields = new HostRows;
++    for (const auto & col : writer_table.columns)
++    {
++        HostResult::Ptr field = new HostResult;
++        field->set("column_id", Poco::Int64(col.id));
++        field->set("flags", Poco::UInt32(col.flag));
++        writer_fields->add(field);
++    }
++    out.audit->set("writer_fields", writer_fields);
++    auto writer_schema = getDecodingStorageSchemaSnapshot(writer_table);
++    const auto writer_header = createBlockSortByColumnID(writer_schema);
+     const auto header = createBlockSortByColumnID(schema);
+     HostRows::Ptr storage_fields = new HostRows;
+     for (const auto & column : table.columns)
+@@ -128,8 +146,8 @@
+         HostResult::Ptr attempt = new HostResult;
+         attempt->set("force_decode", force);
+         attempts->add(attempt);
+-        auto block = header.cloneEmpty();
+-        RegionBlockReader reader(schema);
++        auto block = writer_header.cloneEmpty();
++        RegionBlockReader reader(writer_schema);
+         try
+         {
+             if (!reader.read(block, *rows, force))
+--- a/BoundExpressionTest.cpp
++++ b/BoundExpressionTest.cpp
+@@ -513,7 +513,7 @@
+ class TiForthWireRecordTest : public TiForthBoundExpressionTest
+ {
+ protected:
+-    HostResult::Ptr runRegion(const WireRegionInput & input, const String & id, UInt64 & sequence)
++    HostResult::Ptr runRegion(const WireRegionInput & input, const String & id, UInt64 & sequence, ColumnID previously_nullable = -1)
+     {
+         tipb::DAGRequest original;
+         TiForthBlocks::require(original.ParseFromString(input.dag) && original.executors_size() == 2
+@@ -524,7 +524,7 @@
+         for (bool enabled : {false, true})
+         {
+             const auto & scan = original.executors(0).tbl_scan();
+-            auto read = readWireRegion(input, scan, ++sequence, *context.context);
++            auto read = readWireRegion(input, scan, ++sequence, *context.context, previously_nullable);
+             HostResult::Ptr arm = new HostResult;
+             arm->set("enabled", enabled);
+             arm->set("ingress", read.audit);
+@@ -581,6 +581,12 @@
+         auto result = runRegion(input, id, sequence);
+         records("committed_records");
+         result->set("committed_region", runRegion(input, id, sequence));
++        if (!spec["historical_nullable_column"].error())
++        {
++            const auto field = spec["historical_nullable_column"].get_int64().value();
++            result->set("historical_nullable_column", Poco::Int64(field));
++            result->set("historical_nullable_writer", runRegion(input, id, sequence, field));
++        }
+         report(id, *result);
+     }
+ }
