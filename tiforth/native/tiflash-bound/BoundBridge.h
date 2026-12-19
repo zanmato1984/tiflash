@@ -1,0 +1,131 @@
+#pragma once
+
+#include "../projection/tiflash/ProjectionBridge.h"
+
+extern "C" {
+// The TiFlash physical planner supplies the resolved tipb FieldType and
+// postorder expression tree. Names and all temporary slices are borrowed
+// only while binding. Column references are physical input offsets.
+struct BoundFlashType
+{
+    int32_t tp, flags, width, decimal, collate, array;
+};
+// A node's tipb FieldType on the bound path only: BoundFlashType, whose
+// layout COUNT shares, plus the declared charset (borrowed, "" when absent)
+// and the ENUM/SET member count.
+struct BoundFlashField
+{
+    BoundFlashType type;
+    const char * charset;
+    size_t elems;
+};
+// tag: 0 ColumnRef, 1 Int64, 2 Uint64, 3 Float64, 4 String/Bytes, 5 MysqlTime,
+// 6 Null, 7 ScalarFunc, 8 MysqlBit (a binary literal). A constant's bytes, or
+// a call's raw tipb Expr.val, are borrowed in bytes/size.
+struct BoundFlashExpr
+{
+    BoundFlashField field;
+    uint32_t tag;
+    uint64_t number;
+    const uint8_t * bytes;
+    size_t size;
+    const char * signature;
+    const size_t * children;
+    size_t arity;
+};
+// The statement fields of the tipb DAGRequest, as the request carries them.
+struct BoundFlashDagSettings
+{
+    uint64_t flags, sql_mode;
+    const char * time_zone_name; // borrowed, "" when absent
+    int64_t time_zone_offset;
+    bool has_div_precision_increment;
+    uint32_t div_precision_increment;
+    bool has_max_allowed_packet;
+    uint64_t max_allowed_packet;
+};
+struct BoundFlashMessage
+{
+    void * state;
+    void (*write)(void *, uint16_t code, const char * sqlstate, const char * origin, const char * text, size_t bytes);
+};
+struct BoundFlashPlan;
+// A null plan with origin "tiforth_catalog_decline" (the shared binding
+// declined) or "host_adapter_decline" (the bridge could not describe the
+// plan) leaves the operator native; any other origin is an error.
+BoundFlashPlan * tiflash_bind_plan(
+    const BoundFlashType *,
+    size_t width,
+    const BoundFlashExpr *,
+    size_t nodes,
+    const size_t * outputs,
+    size_t count,
+    bool filter,
+    BoundFlashDagSettings,
+    BoundFlashMessage);
+bool tiflash_plan_may_report(const BoundFlashPlan *);
+bool tiflash_plan_warning_bound(const BoundFlashPlan *, size_t * warnings_per_row);
+void tiflash_drop_plan(BoundFlashPlan *);
+// The native carrier of an integer column. TiFlash stores every TiDB integer
+// at its declared width (TiDBTypes.h), and the bridge borrows that
+// ColumnVector<T> buffer. A carrier that differs from TiForth's declared width
+// is still admitted; the bridge copies it once into the declared width.
+enum BoundFlashInteger : uint32_t
+{
+    BoundFlashNotInteger = 0,
+    BoundFlashInt8,
+    BoundFlashInt16,
+    BoundFlashInt32,
+    BoundFlashInt64,
+    BoundFlashUInt8,
+    BoundFlashUInt16,
+    BoundFlashUInt32,
+    BoundFlashUInt64,
+    // DataTypeEnum16 holds the unsigned ENUM ordinal in Int16 words. The
+    // bridge reads the same bytes as TiForth's UInt16 ordinal.
+    BoundFlashEnum16,
+};
+struct BoundFlashArray
+{
+    const void * values; // primitive, civil, binary, or vector element values
+    const int32_t * offsets; // Arrow binary byte or vector element offsets
+    const uint8_t * nulls; // TiFlash null map, one byte per row
+    size_t bytes;
+    uint32_t integer; // BoundFlashInteger carrier of an integer column
+};
+struct BoundFlashPage
+{
+    const BoundFlashArray * columns;
+    size_t width, rows;
+    void * owner;
+    void (*release)(void *);
+};
+struct BoundFlashOutput
+{
+    // 0 Int64, 1 UInt64, 2 Boolean, 3 Float64, 4 bytes, 5 DATETIME, then the
+    // narrower declared integer widths: 6 Int8, 7 Int16, 8 Int32, 9 UInt8,
+    // 10 UInt16, 11 UInt32.
+    uint32_t kind;
+    const void * values;
+    const int32_t * offsets;
+    const uint8_t * validity;
+    size_t bit_offset, valid_offset;
+};
+struct BoundFlashSink
+{
+    void * state;
+    int (*write)(void *, const BoundFlashOutput *, size_t width, size_t rows);
+    void (*pipe)(void *);
+    void (*condition)(void *, bool warning, uint16_t code, const char * state, const char * message, size_t bytes);
+};
+struct BoundFlashWarningBudget
+{
+    size_t slots, max_rows;
+};
+struct BoundFlashTask;
+BoundFlashTask * tiflash_start_plan(
+    const BoundFlashPlan *, const BoundFlashWarningBudget *, FlashMemory, BoundFlashSink, BoundFlashMessage);
+// Non-null page transfers its owner regardless of outcome. A null page signals EOF.
+int tiflash_push_plan(BoundFlashTask *, const BoundFlashPage *, BoundFlashMessage);
+void tiflash_drop_task(BoundFlashTask *);
+}
