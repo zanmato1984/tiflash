@@ -1,0 +1,573 @@
+//! Import the host's compatible immutable buffers. The C++ lease retains the
+//! Block and its converted string offsets until the last Arrow owner drops.
+use crate::native_error::{NativeError, slice};
+use arrow_array::{
+    Array, ArrayRef, ArrowPrimitiveType, BinaryArray, BooleanArray, DurationNanosecondArray,
+    Float32Array, ListArray, NullArray, PrimitiveArray, RecordBatch, RecordBatchOptions,
+    StructArray, UInt8Array, UInt64Array, new_empty_array,
+    types::{
+        Float64Type, Int8Type, Int16Type, Int32Type, Int64Type, UInt8Type, UInt16Type, UInt32Type,
+        UInt64Type,
+    },
+};
+use arrow_buffer::{BooleanBuffer, Buffer, NullBuffer, OffsetBuffer, ScalarBuffer};
+use arrow_schema::{DataType, SchemaRef, TimeUnit};
+use std::{ffi::c_void, ptr::NonNull, sync::Arc};
+use tiforth_memory::{
+    BitmapLayout, HostMemory, RetainedLayout, ScalarLayout, SiteId, freeze_allocation,
+};
+use tiforth_types::{DateTimeValue, IntegerStorage, IntegerWord, SqlType, with_integer_storage};
+
+// Host sites of the converting integer handoff (#bootstrap:#130). TiFlash
+// stores every integer at its declared width and the bridge borrows it. A
+// carrier of another width (an Int64 column declared SMALLINT, a UInt8 column
+// declared BIGINT UNSIGNED) is still admitted and copied once into the
+// declared width; each direction is metered under its own site.
+/// A narrower native carrier copied into its wider declared storage.
+const WIDENED_INTEGER_SITE: SiteId = SiteId::host(0x5182);
+/// A wider native carrier copied, range checked, into its narrower declared storage.
+const NARROWED_INTEGER_SITE: SiteId = SiteId::host(0x5183);
+
+#[repr(C)]
+pub struct Column {
+    values: *const c_void,
+    offsets: *const i32,
+    nulls: *const u8,
+    bytes: usize,
+    /// `BoundFlashInteger` in BoundBridge.h; zero for a non-integer column.
+    integer: u32,
+}
+/// The storage of a native integer carrier.
+fn native_storage(code: u32) -> Option<IntegerStorage> {
+    use IntegerStorage as S;
+    Some(match code {
+        1 => S::Int8,
+        2 => S::Int16,
+        3 => S::Int32,
+        4 => S::Int64,
+        5 => S::UInt8,
+        6 => S::UInt16,
+        7 => S::UInt32,
+        8 => S::UInt64,
+        // TiFlash's Enum16 (DataTypeEnum<Int16>) stores Go's unsigned ENUM
+        // ordinal in Int16 words: ordinals above 32767 are negative there.
+        // TiForth's ENUM ordinal is UInt16, and the same bytes read as UInt16
+        // are the ordinal. Known difference: TiFlash's own native functions
+        // see those ordinals as negative; TiFlash native is unchanged.
+        9 => S::UInt16,
+        _ => return None,
+    })
+}
+#[repr(C)]
+pub struct Page {
+    columns: *const Column,
+    width: usize,
+    rows: usize,
+    owner: *mut c_void,
+    release: unsafe extern "C" fn(*mut c_void),
+}
+unsafe impl Send for Page {}
+unsafe impl Sync for Page {}
+impl Drop for Page {
+    fn drop(&mut self) {
+        unsafe { (self.release)(self.owner) }
+    }
+}
+fn buffer<T>(ptr: *const T, count: usize, owner: &Arc<Page>) -> Result<Buffer, NativeError> {
+    let bytes = count
+        .checked_mul(size_of::<T>())
+        .filter(|v| *v <= isize::MAX as usize)
+        .ok_or_else(|| NativeError::transport("oversized array"))?;
+    let ptr = if bytes == 0 {
+        NonNull::<T>::dangling()
+    } else {
+        NonNull::new(ptr.cast_mut())
+            .filter(|p| p.is_aligned())
+            .ok_or_else(|| NativeError::transport("invalid array pointer"))?
+    };
+    Ok(unsafe { Buffer::from_custom_allocation(ptr.cast(), bytes, owner.clone()) })
+}
+/// An integer column at its declared storage.
+fn integer(
+    col: &Column,
+    declared: IntegerStorage,
+    n: usize,
+    nulls: Option<NullBuffer>,
+    page: &Arc<Page>,
+    memory: &HostMemory,
+) -> Result<ArrayRef, NativeError> {
+    let native = native_storage(col.integer)
+        .ok_or_else(|| NativeError::transport("missing native integer carrier"))?;
+    if native == declared {
+        return with_integer_storage!(declared, T => borrow::<T>(col, n, nulls, page));
+    }
+    // Admission matches signedness; only the width may differ.
+    if native.is_signed() != declared.is_signed() {
+        return Err(NativeError::transport(
+            "native integer signedness differs from its declaration",
+        ));
+    }
+    with_integer_storage!(native, N => {
+        with_integer_storage!(declared, D => convert::<N, D>(col.values, n, nulls, memory))
+    })
+}
+/// Zero-copy: Arrow retains the page lease over TiFlash's own
+/// `ColumnVector<T>` buffer at its native width.
+fn borrow<T: IntegerWord>(
+    col: &Column,
+    n: usize,
+    nulls: Option<NullBuffer>,
+    page: &Arc<Page>,
+) -> Result<ArrayRef, NativeError> {
+    let values = buffer(col.values.cast::<T::Native>(), n, page)?;
+    if n != 0 && values.as_ptr().cast::<c_void>() != col.values {
+        return Err(NativeError::transport("input values were copied"));
+    }
+    Ok(Arc::new(PrimitiveArray::<T>::new(values.into(), nulls)))
+}
+/// The converting handoff of a native carrier whose width differs from its
+/// declaration. A value that does not fit the declared width is an error;
+/// the word under a NULL is not checked.
+fn convert<N: IntegerWord, D: IntegerWord>(
+    values: *const c_void,
+    n: usize,
+    nulls: Option<NullBuffer>,
+    memory: &HostMemory,
+) -> Result<ArrayRef, NativeError> {
+    let source = unsafe { slice(values.cast::<N::Native>(), n)? };
+    let site = if size_of::<D::Native>() > size_of::<N::Native>() {
+        WIDENED_INTEGER_SITE
+    } else {
+        NARROWED_INTEGER_SITE
+    };
+    let valid = |row: usize| nulls.as_ref().is_none_or(|m| m.is_valid(row));
+    let (stored, overflow) = ScalarLayout::<D::Native>::try_new(n, 0)
+        .and_then(|layout| {
+            layout.try_collect(
+                memory,
+                site,
+                source.iter().enumerate().map(|(row, &value)| {
+                    let word = N::word(value);
+                    let stored = D::store(word);
+                    if D::word(stored) == word || !valid(row) {
+                        Ok(stored)
+                    } else {
+                        Err(word)
+                    }
+                }),
+            )
+        })
+        .map_err(NativeError::memory)?;
+    if let Some((row, word)) = overflow {
+        return Err(NativeError::Transport(format!(
+            "native integer {word} at row {row} exceeds its declared {:?} storage",
+            D::STORAGE
+        )));
+    }
+    Ok(Arc::new(PrimitiveArray::<D>::new(stored.freeze(), nulls)))
+}
+pub fn import(
+    page: Arc<Page>,
+    schema: &SchemaRef,
+    memory: &HostMemory,
+    fsp: &[u8],
+) -> Result<RecordBatch, NativeError> {
+    let n = page.rows;
+    if page.width != schema.fields().len() {
+        return Err(NativeError::transport("wrong input width"));
+    }
+    let mut result = Vec::with_capacity(page.width);
+    for (i, col) in unsafe { slice(page.columns, page.width)? }
+        .iter()
+        .enumerate()
+    {
+        let dtype = schema.field(i).data_type();
+        if dtype == &DataType::Null {
+            result.push(Arc::new(NullArray::new(n)) as ArrayRef);
+            continue;
+        }
+        let nulls = if col.nulls.is_null() {
+            None
+        } else {
+            let map = unsafe { slice(col.nulls, n)? };
+            if map.iter().any(|v| *v != 0) {
+                let mut valid = BitmapLayout::try_new(n, 0)
+                    .and_then(|v| v.try_allocate(memory, SiteId::host(0x5180)))
+                    .map_err(NativeError::memory)?;
+                for (j, v) in map.iter().enumerate() {
+                    if *v == 0 {
+                        valid.as_mut_bytes()[j / 8] |= 1 << (j % 8);
+                    }
+                }
+                Some(NullBuffer::new(valid.freeze()))
+            } else {
+                None
+            }
+        };
+        if let Some(declared) = IntegerStorage::from_data_type(dtype) {
+            result.push(integer(col, declared, n, nulls, &page, memory)?);
+            continue;
+        }
+        let array: ArrayRef = match dtype {
+            DataType::Float32 => Arc::new(Float32Array::new(
+                buffer(col.values.cast::<f32>(), n, &page)?.into(),
+                nulls,
+            )),
+            DataType::Duration(TimeUnit::Nanosecond) => Arc::new(DurationNanosecondArray::new(
+                buffer(col.values.cast::<i64>(), n, &page)?.into(),
+                nulls,
+            )),
+            DataType::List(item) => {
+                let offset_count = n
+                    .checked_add(1)
+                    .ok_or_else(|| NativeError::transport("oversized vector offsets"))?;
+                let offsets = OffsetBuffer::new(buffer(col.offsets, offset_count, &page)?.into());
+                if col.bytes % std::mem::size_of::<f32>() != 0 {
+                    return Err(NativeError::transport("invalid vector element buffer"));
+                }
+                let values = Float32Array::new(
+                    buffer(
+                        col.values.cast::<f32>(),
+                        col.bytes / std::mem::size_of::<f32>(),
+                        &page,
+                    )?
+                    .into(),
+                    None,
+                );
+                Arc::new(
+                    ListArray::try_new(item.clone(), offsets, Arc::new(values), nulls)
+                        .map_err(NativeError::transport)?,
+                )
+            }
+            DataType::Float64 => Arc::new(PrimitiveArray::<Float64Type>::new(
+                buffer(col.values.cast::<f64>(), n, &page)?.into(),
+                nulls,
+            )),
+            DataType::Binary => {
+                let offsets = OffsetBuffer::new(ScalarBuffer::from(buffer(
+                    col.offsets,
+                    n.checked_add(1)
+                        .ok_or_else(|| NativeError::transport("oversized offsets"))?,
+                    &page,
+                )?));
+                Arc::new(
+                    BinaryArray::try_new(
+                        offsets,
+                        buffer(col.values.cast::<u8>(), col.bytes, &page)?,
+                        nulls,
+                    )
+                    .map_err(NativeError::transport)?,
+                )
+            }
+            DataType::Boolean => {
+                let data = buffer(col.values.cast::<u8>(), n.div_ceil(8), &page)?;
+                Arc::new(BooleanArray::new(BooleanBuffer::new(data, 0, n), nulls))
+            }
+            DataType::Struct(fields) => {
+                let packed =
+                    UInt64Array::new(buffer(col.values.cast::<u64>(), n, &page)?.into(), None);
+                let layout = RetainedLayout::new(n, 1, 0).map_err(NativeError::memory)?;
+                let mut grant = memory
+                    .try_allocate(layout, SiteId::host(0x5181))
+                    .map_err(NativeError::memory)?;
+                for (row, value) in packed.values().iter().enumerate() {
+                    if nulls.as_ref().is_none_or(|m| m.is_valid(row)) {
+                        grant.as_mut_slice()[row] = DateTimeValue::from_packed(*value, fsp[i])
+                            .map_err(NativeError::transport)?
+                            .status_code();
+                    }
+                }
+                let status = UInt8Array::new(freeze_allocation(grant).into(), None);
+                Arc::new(
+                    StructArray::try_new(
+                        fields.clone(),
+                        vec![Arc::new(packed), Arc::new(status)],
+                        nulls,
+                    )
+                    .map_err(NativeError::transport)?,
+                )
+            }
+            _ => return Err(NativeError::transport("unsupported native column encoding")),
+        };
+        result.push(array);
+    }
+    let options = RecordBatchOptions::new().with_row_count(Some(n));
+    RecordBatch::try_new_with_options(schema.clone(), result, &options)
+        .map_err(NativeError::transport)
+}
+#[repr(C)]
+pub struct Output {
+    kind: u32,
+    values: *const c_void,
+    offsets: *const i32,
+    validity: *const u8,
+    bit_offset: usize,
+    valid_offset: usize,
+}
+fn primitive_values<T: ArrowPrimitiveType>(array: &ArrayRef) -> *const c_void {
+    array
+        .as_any()
+        .downcast_ref::<PrimitiveArray<T>>()
+        .unwrap()
+        .values()
+        .as_ptr()
+        .cast()
+}
+/// Whether [`output`] can hand a column of this declaration back to TiFlash.
+/// It asks `output` itself with an empty column, so the two cannot disagree.
+/// The bound plan checks every column it would return before it is admitted.
+pub fn writable(ty: SqlType) -> bool {
+    ty.arrow_data_type()
+        .is_ok_and(|data_type| output(&new_empty_array(&data_type)).is_ok())
+}
+/// `BoundFlashOutput::kind`: 0 Int64, 1 UInt64, 2 Boolean, 3 Float64, 4 bytes,
+/// 5 DATETIME; 6..=11 the narrower declared integer storages Int8, Int16,
+/// Int32, UInt8, UInt16, UInt32, which the host copies in bulk.
+pub fn output(array: &ArrayRef) -> Result<Output, NativeError> {
+    let word = |kind: u32, values: *const c_void| -> (u32, *const c_void, *const i32, usize) {
+        (kind, values, std::ptr::null(), 0)
+    };
+    let (kind, values, offsets, bit_offset) = match array.data_type() {
+        DataType::Int64 => word(0, primitive_values::<Int64Type>(array)),
+        DataType::UInt64 => word(1, primitive_values::<UInt64Type>(array)),
+        DataType::Int8 => word(6, primitive_values::<Int8Type>(array)),
+        DataType::Int16 => word(7, primitive_values::<Int16Type>(array)),
+        DataType::Int32 => word(8, primitive_values::<Int32Type>(array)),
+        DataType::UInt8 => word(9, primitive_values::<UInt8Type>(array)),
+        DataType::UInt16 => word(10, primitive_values::<UInt16Type>(array)),
+        DataType::UInt32 => word(11, primitive_values::<UInt32Type>(array)),
+        DataType::Boolean => {
+            let v = array
+                .as_any()
+                .downcast_ref::<BooleanArray>()
+                .unwrap()
+                .values();
+            (2, v.values().as_ptr().cast(), std::ptr::null(), v.offset())
+        }
+        DataType::Float64 => (
+            3,
+            primitive_values::<Float64Type>(array),
+            std::ptr::null(),
+            0,
+        ),
+        DataType::Binary => {
+            let v = array.as_any().downcast_ref::<BinaryArray>().unwrap();
+            (
+                4,
+                v.value_data().as_ptr().cast(),
+                v.value_offsets().as_ptr(),
+                0,
+            )
+        }
+        DataType::Struct(_) => {
+            let v = array
+                .as_any()
+                .downcast_ref::<StructArray>()
+                .unwrap()
+                .column(0)
+                .as_any()
+                .downcast_ref::<UInt64Array>()
+                .unwrap();
+            (5, v.values().as_ptr().cast(), std::ptr::null(), 0)
+        }
+        _ => {
+            return Err(NativeError::transport(
+                "unsupported native result transport",
+            ));
+        }
+    };
+    let (validity, valid_offset) = array.nulls().map_or((std::ptr::null(), 0), |n| {
+        (n.validity().as_ptr(), n.offset())
+    });
+    Ok(Output {
+        kind,
+        values,
+        offsets,
+        validity,
+        bit_offset,
+        valid_offset,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use arrow_array::cast::AsArray;
+    use arrow_schema::{Field, Schema};
+    use std::ptr;
+    use tiforth_test_host::TestHost;
+
+    // The test owns every borrowed buffer and drops its batches first.
+    unsafe extern "C" fn keep(_: *mut c_void) {}
+
+    fn column<T>(values: &[T], integer: u32, nulls: Option<&[u8]>) -> Column {
+        Column {
+            values: values.as_ptr().cast(),
+            offsets: ptr::null(),
+            nulls: nulls.map_or(ptr::null(), <[u8]>::as_ptr),
+            bytes: 0,
+            integer,
+        }
+    }
+
+    fn import_columns(
+        columns: &[Column],
+        types: &[DataType],
+        rows: usize,
+        memory: &HostMemory,
+    ) -> Result<RecordBatch, NativeError> {
+        let schema = Arc::new(Schema::new(
+            types
+                .iter()
+                .enumerate()
+                .map(|(i, t)| Field::new(i.to_string(), t.clone(), true))
+                .collect::<Vec<_>>(),
+        ));
+        let page = Arc::new(Page {
+            columns: columns.as_ptr(),
+            width: columns.len(),
+            rows,
+            owner: ptr::null_mut(),
+            release: keep,
+        });
+        import(page, &schema, memory, &vec![0; types.len()])
+    }
+
+    fn borrowed<T: ArrowPrimitiveType>(batch: &RecordBatch, slot: usize, source: &[T::Native]) {
+        let values = batch.column(slot).as_primitive::<T>().values();
+        assert_eq!(values.as_ptr(), source.as_ptr(), "slot {slot} was copied");
+        assert_eq!(&values[..], source);
+    }
+
+    #[test]
+    fn every_declared_integer_width_is_borrowed_without_an_allocation() {
+        let host = TestHost::new(1 << 20);
+        let memory = host.memory();
+        let bigint = [1i64, -2, i64::MAX, i64::MIN];
+        let int = [1i32, -2, i32::MAX, i32::MIN];
+        let tiny = [0i8, -1, i8::MAX, i8::MIN];
+        let small_unsigned = [0u16, 1, 32768, u16::MAX];
+        let null_map = [0u8, 1, 0, 0];
+        let columns = [
+            column(&bigint, 4, None),
+            column(&int, 3, None),
+            column(&tiny, 1, None),
+            column(&small_unsigned, 6, None),
+        ];
+        let types = [
+            DataType::Int64,
+            DataType::Int32,
+            DataType::Int8,
+            DataType::UInt16,
+        ];
+        let batch = import_columns(&columns, &types, 4, &memory).unwrap();
+        borrowed::<Int64Type>(&batch, 0, &bigint);
+        borrowed::<Int32Type>(&batch, 1, &int);
+        borrowed::<Int8Type>(&batch, 2, &tiny);
+        borrowed::<UInt16Type>(&batch, 3, &small_unsigned);
+        // As for the 64-bit carriers, no value buffer is allocated.
+        assert_eq!(host.stats().allocations, 0);
+        drop(batch);
+
+        // A NULL allocates only the validity bitmap; the values stay borrowed.
+        let columns = [column(&int, 3, Some(&null_map)), column(&tiny, 1, None)];
+        let batch =
+            import_columns(&columns, &[DataType::Int32, DataType::Int8], 4, &memory).unwrap();
+        borrowed::<Int32Type>(&batch, 0, &int);
+        borrowed::<Int8Type>(&batch, 1, &tiny);
+        assert_eq!(batch.column(0).null_count(), 1);
+        let stats = host.stats();
+        assert_eq!(stats.allocations, 1);
+        assert_eq!(stats.last_site, Some(SiteId::host(0x5180)));
+        drop(batch);
+        assert_eq!(host.stats().live_bytes, 0);
+    }
+
+    #[test]
+    fn tiflash_enum16_ordinals_are_the_borrowed_unsigned_ordinal() {
+        // TiFlash's Int16 words of ordinals 0, 32767, 32768 and 65535.
+        let words = [0i16, 32767, -32768, -1];
+        let host = TestHost::new(1 << 20);
+        let batch = import_columns(
+            &[column(&words, 9, None)],
+            &[DataType::UInt16],
+            words.len(),
+            &host.memory(),
+        )
+        .unwrap();
+        let ordinals = batch.column(0).as_primitive::<UInt16Type>().values();
+        assert_eq!(&ordinals[..], &[0, 32767, 32768, 65535]);
+        assert_eq!(ordinals.as_ptr().cast::<i16>(), words.as_ptr());
+        assert_eq!(host.stats().allocations, 0);
+    }
+
+    #[test]
+    fn a_carrier_of_another_width_is_converted_under_its_own_site() {
+        let host = TestHost::new(1 << 20);
+        let memory = host.memory();
+        // An Int64 carrier declared SMALLINT.
+        let wide = [1i64, -2, 32767, -32768];
+        let batch =
+            import_columns(&[column(&wide, 4, None)], &[DataType::Int16], 4, &memory).unwrap();
+        let values = batch.column(0).as_primitive::<Int16Type>().values();
+        assert_eq!(&values[..], &[1, -2, 32767, -32768]);
+        let stats = host.stats();
+        assert_eq!(stats.allocations, 1);
+        assert_eq!(stats.last_site, Some(NARROWED_INTEGER_SITE));
+        drop(batch);
+
+        // A UInt8 carrier declared BIGINT UNSIGNED.
+        let narrow = [0u8, 7, u8::MAX];
+        let batch =
+            import_columns(&[column(&narrow, 5, None)], &[DataType::UInt64], 3, &memory).unwrap();
+        let values = batch.column(0).as_primitive::<UInt64Type>().values();
+        assert_eq!(&values[..], &[0, 7, 255]);
+        let stats = host.stats();
+        assert_eq!(stats.allocations, 2);
+        assert_eq!(stats.last_site, Some(WIDENED_INTEGER_SITE));
+        drop(batch);
+
+        // A word outside the declared width is an error, unless it is NULL.
+        let outside = [1i64, 40000];
+        assert!(
+            import_columns(&[column(&outside, 4, None)], &[DataType::Int16], 2, &memory).is_err()
+        );
+        let nulls = [0u8, 1];
+        let batch = import_columns(
+            &[column(&outside, 4, Some(&nulls))],
+            &[DataType::Int16],
+            2,
+            &memory,
+        )
+        .unwrap();
+        assert!(batch.column(0).is_null(1));
+        drop(batch);
+
+        // Signedness is never converted, and every integer names its carrier.
+        assert!(
+            import_columns(&[column(&wide, 4, None)], &[DataType::UInt64], 4, &memory).is_err()
+        );
+        assert!(import_columns(&[column(&wide, 0, None)], &[DataType::Int64], 4, &memory).is_err());
+        assert_eq!(host.stats().live_bytes, 0);
+    }
+
+    #[test]
+    fn narrow_integer_results_name_their_width() {
+        let arrays: [(ArrayRef, u32); 8] = [
+            (Arc::new(PrimitiveArray::<Int64Type>::from(vec![1])), 0),
+            (Arc::new(PrimitiveArray::<UInt64Type>::from(vec![1])), 1),
+            (Arc::new(PrimitiveArray::<Int8Type>::from(vec![1])), 6),
+            (Arc::new(PrimitiveArray::<Int16Type>::from(vec![1])), 7),
+            (Arc::new(PrimitiveArray::<Int32Type>::from(vec![1])), 8),
+            (Arc::new(PrimitiveArray::<UInt8Type>::from(vec![1])), 9),
+            (Arc::new(PrimitiveArray::<UInt16Type>::from(vec![1])), 10),
+            (Arc::new(PrimitiveArray::<UInt32Type>::from(vec![1])), 11),
+        ];
+        for (array, kind) in arrays {
+            let out = output(&array).unwrap();
+            assert_eq!(out.kind, kind);
+            assert_eq!(out.values, array.to_data().buffers()[0].as_ptr().cast());
+            assert!(out.offsets.is_null() && out.validity.is_null());
+        }
+    }
+}
