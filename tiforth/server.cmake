@@ -25,5 +25,6 @@ target_sources(dbms PRIVATE
     "${TIFORTH_NATIVE}/tiflash-pipeline-count/Trace.cpp"
     "${TIFORTH_NATIVE}/tiflash/NativeTrackerParent.cpp")
 target_include_directories(dbms PRIVATE "${TIFORTH_NATIVE}")
+target_include_directories(flash_service PRIVATE "${TIFORTH_NATIVE}")
 target_compile_definitions(dbms PRIVATE TIFORTH_SERVER_ADAPTER=1)
 target_link_libraries(dbms tiforth_bridge ${CMAKE_DL_LIBS})
