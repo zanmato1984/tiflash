@@ -33,6 +33,8 @@
 #include <Operators/AutoPassThroughAggregateTransform.h>
 #include <Operators/LocalAggregateTransform.h>
 
+#include "tiflash-pipeline-count/Hooks.h"
+
 namespace DB
 {
 HashTableStatsProfileInfoPtr PhysicalAggregation::initHashTableStatsProfileInfo(Context & context)
@@ -292,6 +294,7 @@ void PhysicalAggregation::buildPipelineExecGroupImpl(
     RUNTIME_CHECK(
         fine_grained_shuffle.enabled() || (auto_pass_through_switcher.enabled() && !aggregation_keys.empty()));
 
+    const auto original_input = group_builder.getCurrentHeader();
     executeExpression(exec_context, group_builder, before_agg_actions, log);
 
     Block before_agg_header = group_builder.getCurrentHeader();
@@ -300,6 +303,15 @@ void PhysicalAggregation::buildPipelineExecGroupImpl(
     if (context.getDAGContext() != nullptr && context.getDAGContext()->isInAutoSpillMode() && concurrency > 1)
         fine_grained_spill_context = std::make_shared<FineGrainedOperatorSpillContext>("aggregation", log);
     AggregationInterpreterHelper::fillArgColumnNumbers(aggregate_descriptions, before_agg_header);
+    if (TiForthCount::bindTransform(
+            context, exec_context, group_builder, log, executor_id,
+            fine_grained_shuffle.enabled(), auto_pass_through_switcher.forceStreaming(), is_final_agg,
+            original_input, before_agg_header, aggregation_keys, aggregate_descriptions,
+            aggregation_collators, key_ref_agg_func, agg_func_ref_key))
+    {
+        executeExpression(exec_context, group_builder, expr_after_agg, log);
+        return;
+    }
     SpillConfig spill_config(
         context.getTemporaryPath(),
         log->identifier(),

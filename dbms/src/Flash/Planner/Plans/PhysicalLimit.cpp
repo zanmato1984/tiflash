@@ -23,6 +23,8 @@
 #include <Interpreters/Context.h>
 #include <Operators/LimitTransformOp.h>
 
+#include "tiflash-bound/BoundPlan.h"
+
 namespace DB
 {
 PhysicalPlanNodePtr PhysicalLimit::build(
@@ -32,6 +34,7 @@ PhysicalPlanNodePtr PhysicalLimit::build(
     const PhysicalPlanNodePtr & child)
 {
     RUNTIME_CHECK(child);
+    TiForthBound::limitChild(child, executor_id, limit.limit());
     auto physical_limit = std::make_shared<PhysicalLimit>(
         executor_id,
         child->getSchema(),
