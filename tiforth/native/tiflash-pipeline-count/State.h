@@ -24,12 +24,16 @@ struct CountZone;
 CountZone * scheduled_count_zone(BoundFlashDagSettings, bool, BoundFlashMessage);
 void scheduled_count_drop_zone(CountZone *);
 enum class CountExecution : uint32_t { Breaker, Local, Streaming };
-enum class CountKind : uint32_t { Rows, Null, Column, Distinct, Subtotal, Min, Max, FirstRow, RawApproxDistinct };
+enum class CountKind : uint32_t
+{
+    Rows, Null, Column, Distinct, Subtotal, Min, Max, FirstRow, RawApproxDistinct, DecimalSum, SumInt,
+};
 struct CountCall
 {
     CountKind kind;
     const size_t * arguments;
     size_t width;
+    BoundFlashType output_type{};
 };
 struct CountPage
 {

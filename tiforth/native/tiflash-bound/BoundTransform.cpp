@@ -259,6 +259,11 @@ private:
                         dest.insert(*value);
                         continue;
                     }
+                    if (auto value = decimalField(c, self.result.getByPosition(j).type, i))
+                    {
+                        dest.insert(*value);
+                        continue;
+                    }
                     switch (c.kind)
                     {
                     case 2:

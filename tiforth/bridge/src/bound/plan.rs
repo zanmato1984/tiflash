@@ -69,12 +69,12 @@ const BINARY_LITERAL: u32 = 8;
 /// importer already reads TiFlash's Enum16 words as TiForth's UInt16
 /// ordinal, see `arrays::native_storage`.
 const INPUT_CODES: &[i32] = &[
-    1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 0xe1, 15, 0xf9, 0xfa, 0xfb, 0xfc, 0xfd, 0xfe,
+    1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 0xe1, 15, 0xf6, 0xf9, 0xfa, 0xfb, 0xfc, 0xfd, 0xfe,
 ];
 /// The declarations `arrays::output` writes back to TiFlash. NULL, TIME
 /// (Duration) and VECTOR (List) have no result transport.
 const OUTPUT_CODES: &[i32] = &[
-    1, 2, 3, 4, 5, 7, 8, 9, 10, 12, 15, 0xf9, 0xfa, 0xfb, 0xfc, 0xfd, 0xfe,
+    1, 2, 3, 4, 5, 7, 8, 9, 10, 12, 15, 0xf6, 0xf9, 0xfa, 0xfb, 0xfc, 0xfd, 0xfe,
 ];
 const TIFLASH_CARRIERS: CarrierSupport =
     CarrierSupport::new(INPUT_CODES, false, DecimalCarrier::Fitted).with_output_codes(OUTPUT_CODES);
@@ -749,8 +749,8 @@ mod tests {
                 let ty = FieldType {
                     tp: code,
                     flags,
-                    width: -1,
-                    decimal: -1,
+                    width: if code == 0xf6 { 41 } else { -1 },
+                    decimal: if code == 0xf6 { 3 } else { -1 },
                     collate: -46,
                     array: 0,
                 };

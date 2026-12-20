@@ -171,7 +171,7 @@ struct Encoding
 // vector offsets and string offsets also need their corresponding carriers.
 enum class InputLayout
 {
-    Signed, Unsigned, Float, Double, Bytes, Date, DateTime, Duration, Vector, Unsupported,
+    Signed, Unsigned, Float, Double, Decimal, Bytes, Date, DateTime, Duration, Vector, Unsupported,
 };
 
 InputLayout nativeLayout(const DataTypePtr & data)
@@ -185,6 +185,8 @@ InputLayout nativeLayout(const DataTypePtr & data)
         return InputLayout::Unsigned;
     case TypeIndex::Float32: return InputLayout::Float;
     case TypeIndex::Float64: return InputLayout::Double;
+    case TypeIndex::Decimal32: case TypeIndex::Decimal64: case TypeIndex::Decimal128: case TypeIndex::Decimal256:
+        return InputLayout::Decimal;
     case TypeIndex::String: return InputLayout::Bytes;
     case TypeIndex::MyDate: return InputLayout::Date;
     case TypeIndex::MyDateTime: return InputLayout::DateTime;
@@ -210,6 +212,7 @@ InputLayout bindingLayout(const BoundFlashType & field)
         return field.flags & TiDB::ColumnFlagUnsigned ? InputLayout::Unsigned : InputLayout::Signed;
     case TiDB::TypeFloat: return InputLayout::Float;
     case TiDB::TypeDouble: return InputLayout::Double;
+    case TiDB::TypeNewDecimal: return InputLayout::Decimal;
     case TiDB::TypeVarchar: case TiDB::TypeTinyBlob: case TiDB::TypeMediumBlob:
     case TiDB::TypeLongBlob: case TiDB::TypeBlob: case TiDB::TypeVarString: case TiDB::TypeString:
         return InputLayout::Bytes;
@@ -231,6 +234,11 @@ InputLayout bindingLayout(const BoundFlashType & field)
 bool sameInputLayout(const DataTypePtr & native, const BoundFlashType & bound)
 {
     const auto expected = bindingLayout(bound);
+    if (expected == InputLayout::Decimal)
+    {
+        const auto type = removeNullable(native);
+        return type->isDecimal() && bound.decimal == static_cast<int32_t>(getDecimalScale(*type, 0));
+    }
     return expected != InputLayout::Unsupported && expected == nativeLayout(native);
 }
 
@@ -255,6 +263,8 @@ bool compatibleDeclarations(const BoundFlashType & source, const BoundFlashType 
     {
     case InputLayout::Bytes:
         return source.collate == ref.collate;
+    case InputLayout::Decimal:
+        return source.decimal == ref.decimal && source.width == ref.width;
     case InputLayout::DateTime:
     case InputLayout::Duration:
         return source.tp == ref.tp && std::max(0, source.decimal) == std::max(0, ref.decimal);
@@ -611,6 +621,8 @@ std::optional<std::vector<BoundFlashType>> resolveInputFields(
             tp = TiDB::TypeFloat;
         else if (type == TypeIndex::Float64)
             tp = TiDB::TypeDouble;
+        else if (native->isDecimal())
+            tp = TiDB::TypeNewDecimal;
         else if (type == TypeIndex::MyDate)
             tp = TiDB::TypeDate;
         else if (type == TypeIndex::MyDateTime)
@@ -627,7 +639,9 @@ std::optional<std::vector<BoundFlashType>> resolveInputFields(
             tp = TiDB::TypeLong;
         const int flags = (field.type->isNullable() ? 0 : TiDB::ColumnFlagNotNull)
             | (native->isUnsignedInteger() ? TiDB::ColumnFlagUnsigned : 0);
-        auto declared = source[slot].value_or(BoundFlashType{tp, flags, -1, 0, 63, 0});
+        const auto width = native->isDecimal() ? static_cast<int32_t>(getDecimalPrecision(*native, 0)) : -1;
+        const auto scale = native->isDecimal() ? static_cast<int32_t>(getDecimalScale(*native, 0)) : 0;
+        auto declared = source[slot].value_or(BoundFlashType{tp, flags, width, scale, 63, 0});
         if (!sameInputLayout(field.type, declared))
             return {};
         if (field.type->isNullable())

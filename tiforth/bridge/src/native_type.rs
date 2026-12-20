@@ -48,7 +48,7 @@ impl FieldType {
     /// `arrays::native_storage` for the known difference above 32767.
     pub(super) fn metadata(self, purpose: FieldPurpose) -> Result<FieldMetadata, NativeError> {
         let bytes = match self.tp {
-            1..=12 | 0xe1 => None,
+            1..=12 | 0xe1 | 0xf6 => None,
             15 | 249..=254 => Some(self.collation()?),
             code => {
                 return Err(NativeError::transport(format!(

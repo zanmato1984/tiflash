@@ -2,13 +2,17 @@
 
 #include <Columns/ColumnArray.h>
 #include <Columns/ColumnConst.h>
+#include <Columns/ColumnDecimal.h>
 #include <Columns/ColumnNullable.h>
 #include <Columns/ColumnString.h>
 #include <Columns/ColumnsNumber.h>
 #include <Core/Block.h>
+#include <DataTypes/DataTypeDecimal.h>
 #include <DataTypes/DataTypeNullable.h>
 
 #include <algorithm>
+#include <bit>
+#include <limits>
 #include <optional>
 #include <type_traits>
 
@@ -20,6 +24,65 @@ namespace DB::TiForthBound
 template <typename T>
 const void * borrowIntegers(const IColumn & col)
 { return typeid_cast<const ColumnVector<T> &>(col).getData().data(); }
+
+// Convert TiFlash's signed coefficient to a fixed-width little-endian
+// two's-complement word. Native Decimal256 is signed magnitude.
+template <typename DecimalType>
+void packDecimalColumn(const IColumn & column, std::vector<uint8_t> & bytes)
+{
+    constexpr size_t word_bytes = 32;
+    const auto & data = typeid_cast<const ColumnDecimal<DecimalType> &>(column).getData();
+    if (data.size() > bytes.max_size() / word_bytes)
+        throw std::overflow_error("native DECIMAL payload is too large");
+    bytes.resize(data.size() * word_bytes);
+    for (size_t row = 0; row < data.size(); ++row)
+    {
+        const auto coefficient = static_cast<Int256>(data[row].value);
+        const bool negative = coefficient < 0;
+        BoostUInt256 bits(negative ? Int256(-coefficient) : coefficient);
+        if (negative)
+            bits = (std::numeric_limits<BoostUInt256>::max() ^ bits) + 1;
+        boost::multiprecision::export_bits(bits, bytes.begin() + row * word_bytes, 8, false);
+    }
+}
+
+template <typename DecimalType>
+Field decimalValue(const Int256 & coefficient, UInt32 scale)
+{
+    return Field(DecimalField<DecimalType>(DecimalType(static_cast<typename DecimalType::NativeType>(coefficient)), scale));
+}
+
+inline std::optional<Field> decimalField(const BoundFlashOutput & column, const DataTypePtr & type, size_t row)
+{
+    if (column.kind != 13 && column.kind != 14)
+        return {};
+    // Arrow i128 and i256 both store their little-endian two's-complement
+    // coefficients directly on TiFlash's supported architectures.
+    static_assert(std::endian::native == std::endian::little);
+    const size_t width = column.kind == 13 ? 16 : 32;
+    const auto * bytes = static_cast<const UInt8 *>(column.values) + row * width;
+    BoostUInt256 bits = 0;
+    boost::multiprecision::import_bits(bits, bytes, bytes + width, 8, false);
+    const bool negative = bytes[width - 1] & 0x80;
+    if (negative)
+    {
+        const auto mask = width == 32 ? std::numeric_limits<BoostUInt256>::max() : (BoostUInt256(1) << 128) - 1;
+        bits = (bits ^ mask) + 1;
+    }
+    Int256 coefficient(bits);
+    if (negative)
+        coefficient = -coefficient;
+    const auto native = removeNullable(type);
+    const auto scale = getDecimalScale(*native, 0);
+    switch (native->getTypeId())
+    {
+        case TypeIndex::Decimal32: return decimalValue<Decimal32>(coefficient, scale);
+        case TypeIndex::Decimal64: return decimalValue<Decimal64>(coefficient, scale);
+        case TypeIndex::Decimal128: return decimalValue<Decimal128>(coefficient, scale);
+        case TypeIndex::Decimal256: return decimalValue<Decimal256>(coefficient, scale);
+        default: throw std::logic_error("a DECIMAL result has a non-DECIMAL native column");
+    }
+}
 
 struct NativePage
 {
@@ -105,6 +168,19 @@ struct NativePage
                 case TypeIndex::Enum16: a.values = borrowIntegers<Int16>(col); break;
                 default: throw std::logic_error("unmapped native integer carrier");
                 }
+            }
+            else if (removeNullable(f.type)->isDecimal())
+            {
+                switch (type)
+                {
+                    case TypeIndex::Decimal32: packDecimalColumn<Decimal32>(col, copy.bytes); break;
+                    case TypeIndex::Decimal64: packDecimalColumn<Decimal64>(col, copy.bytes); break;
+                    case TypeIndex::Decimal128: packDecimalColumn<Decimal128>(col, copy.bytes); break;
+                    case TypeIndex::Decimal256: packDecimalColumn<Decimal256>(col, copy.bytes); break;
+                    default: throw std::logic_error("unsupported native DECIMAL width");
+                }
+                a.values = copy.bytes.data();
+                a.bytes = copy.bytes.size();
             }
             else if (type == TypeIndex::MyTime)
                 a.values = typeid_cast<const ColumnInt64 &>(col).getData().data();

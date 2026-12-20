@@ -6,11 +6,11 @@ use arrow_array::{
     Float32Array, ListArray, NullArray, PrimitiveArray, RecordBatch, RecordBatchOptions,
     StructArray, UInt8Array, UInt64Array,
     types::{
-        Float32Type, Float64Type, Int8Type, Int16Type, Int32Type, Int64Type, UInt8Type, UInt16Type,
-        UInt32Type, UInt64Type,
+        Decimal128Type, Decimal256Type, Float32Type, Float64Type, Int8Type, Int16Type, Int32Type,
+        Int64Type, UInt8Type, UInt16Type, UInt32Type, UInt64Type,
     },
 };
-use arrow_buffer::{BooleanBuffer, Buffer, NullBuffer, OffsetBuffer, ScalarBuffer};
+use arrow_buffer::{BooleanBuffer, Buffer, NullBuffer, OffsetBuffer, ScalarBuffer, i256};
 use arrow_schema::{DataType, SchemaRef, TimeUnit};
 use std::{ffi::c_void, ptr::NonNull, sync::Arc};
 use tiforth_memory::{
@@ -166,6 +166,16 @@ fn convert<N: IntegerWord, D: IntegerWord>(
     }
     Ok(Arc::new(PrimitiveArray::<D>::new(stored.freeze(), nulls)))
 }
+const DECIMAL_IMPORT_SITE: SiteId = SiteId::host(0x5184);
+const DECIMAL_WORD_BYTES: usize = 32;
+
+fn decimal_words(col: &Column, rows: usize) -> Result<&[[u8; DECIMAL_WORD_BYTES]], NativeError> {
+    if rows.checked_mul(DECIMAL_WORD_BYTES) != Some(col.bytes) {
+        return Err(NativeError::transport("wrong native DECIMAL payload width"));
+    }
+    unsafe { slice(col.values.cast::<[u8; DECIMAL_WORD_BYTES]>(), rows) }
+}
+
 pub fn import(
     page: Arc<Page>,
     schema: &SchemaRef,
@@ -209,6 +219,52 @@ pub fn import(
             continue;
         }
         let array: ArrayRef = match dtype {
+            DataType::Decimal128(precision, scale) => {
+                let words = decimal_words(col, n)?;
+                let (stored, overflow) = ScalarLayout::<i128>::try_new(n, 0)
+                    .and_then(|layout| {
+                        layout.try_collect(
+                            memory,
+                            DECIMAL_IMPORT_SITE,
+                            words.iter().enumerate().map(|(row, word)| {
+                                if nulls.as_ref().is_some_and(|valid| !valid.is_valid(row)) {
+                                    return Ok(0);
+                                }
+                                i256::from_le_bytes(*word).to_i128().ok_or(())
+                            }),
+                        )
+                    })
+                    .map_err(NativeError::memory)?;
+                if let Some((row, ())) = overflow {
+                    return Err(NativeError::transport(format!(
+                        "DECIMAL128 carrier overflow at row {row}"
+                    )));
+                }
+                Arc::new(
+                    PrimitiveArray::<Decimal128Type>::new(stored.freeze(), nulls)
+                        .with_precision_and_scale(*precision, *scale)
+                        .map_err(NativeError::transport)?,
+                )
+            }
+            DataType::Decimal256(precision, scale) => {
+                let words = decimal_words(col, n)?;
+                let (stored, _) = ScalarLayout::<i256>::try_new(n, 0)
+                    .and_then(|layout| {
+                        layout.try_collect(
+                            memory,
+                            DECIMAL_IMPORT_SITE,
+                            words.iter().map(|word| {
+                                Ok::<_, std::convert::Infallible>(i256::from_le_bytes(*word))
+                            }),
+                        )
+                    })
+                    .map_err(NativeError::memory)?;
+                Arc::new(
+                    PrimitiveArray::<Decimal256Type>::new(stored.freeze(), nulls)
+                        .with_precision_and_scale(*precision, *scale)
+                        .map_err(NativeError::transport)?,
+                )
+            }
             DataType::Float32 => Arc::new(Float32Array::new(
                 buffer(col.values.cast::<f32>(), n, &page)?.into(),
                 nulls,
@@ -315,7 +371,8 @@ fn primitive_values<T: ArrowPrimitiveType>(array: &ArrayRef) -> *const c_void {
 }
 /// `BoundFlashOutput::kind`: 0 Int64, 1 UInt64, 2 Boolean, 3 Float64, 4 bytes,
 /// 5 DATETIME; 6..=11 the narrower declared integer storages Int8, Int16,
-/// Int32, UInt8, UInt16, UInt32, which the host copies in bulk, and 12 Float32.
+/// Int32, UInt8, UInt16, UInt32, which the host copies in bulk, 12 Float32,
+/// and 13/14 for packed Decimal128/Decimal256 coefficients in the native Arrow layout.
 pub fn output(array: &ArrayRef) -> Result<Output, NativeError> {
     let word = |kind: u32, values: *const c_void| -> (u32, *const c_void, *const i32, usize) {
         (kind, values, std::ptr::null(), 0)
@@ -338,6 +395,8 @@ pub fn output(array: &ArrayRef) -> Result<Output, NativeError> {
             (2, v.values().as_ptr().cast(), std::ptr::null(), v.offset())
         }
         DataType::Float32 => word(12, primitive_values::<Float32Type>(array)),
+        DataType::Decimal128(_, _) => word(13, primitive_values::<Decimal128Type>(array)),
+        DataType::Decimal256(_, _) => word(14, primitive_values::<Decimal256Type>(array)),
         DataType::Float64 => (
             3,
             primitive_values::<Float64Type>(array),
@@ -542,6 +601,41 @@ mod tests {
             import_columns(&[column(&wide, 4, None)], &[DataType::UInt64], 4, &memory).is_err()
         );
         assert!(import_columns(&[column(&wide, 0, None)], &[DataType::Int64], 4, &memory).is_err());
+        assert_eq!(host.stats().live_bytes, 0);
+    }
+
+    #[test]
+    fn decimal_coefficients_keep_sign_precision_and_nulls_across_the_bridge() {
+        let host = TestHost::new(1 << 20);
+        let small = [
+            i256::from_i128(-12345).to_le_bytes(),
+            [0; DECIMAL_WORD_BYTES],
+        ];
+        let wide_coeff = i256::from_i128(u64::MAX as i128 + 1);
+        let wide = [wide_coeff.to_le_bytes(), (-wide_coeff).to_le_bytes()];
+        let nulls = [0, 1];
+        let columns = [
+            Column {
+                bytes: size_of_val(&small),
+                ..column(&small, 0, Some(&nulls))
+            },
+            Column {
+                bytes: size_of_val(&wide),
+                ..column(&wide, 0, None)
+            },
+        ];
+        let types = [DataType::Decimal128(20, 2), DataType::Decimal256(41, 0)];
+        let batch = import_columns(&columns, &types, 2, &host.memory()).unwrap();
+        let small = batch.column(0).as_primitive::<Decimal128Type>();
+        assert_eq!(small.value(0), -12345);
+        assert!(small.is_null(1));
+        let wide = batch.column(1).as_primitive::<Decimal256Type>();
+        assert_eq!(wide.values().as_ref(), &[wide_coeff, -wide_coeff]);
+        for (slot, kind) in [(0, 13), (1, 14)] {
+            assert_eq!(batch.column(slot).data_type(), &types[slot]);
+            assert_eq!(output(batch.column(slot)).unwrap().kind, kind);
+        }
+        drop(batch);
         assert_eq!(host.stats().live_bytes, 0);
     }
 

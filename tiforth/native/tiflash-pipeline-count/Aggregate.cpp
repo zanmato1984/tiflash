@@ -576,6 +576,11 @@ ColumnPtr materialize(const BoundFlashOutput & input, const DataTypePtr & type, 
             result->insert(*value);
             continue;
         }
+        if (auto value = TiForthBound::decimalField(input, type, row))
+        {
+            result->insert(*value);
+            continue;
+        }
         switch (input.kind)
         {
             case 3:
@@ -888,6 +893,10 @@ std::optional<BoundFlashType> nativeType(const DataTypePtr & type, int32_t colla
             return BoundFlashType{TiDB::TypeLongLong, flags | TiDB::ColumnFlagUnsigned, -1, -1, 0, 0};
         case TypeIndex::String:
             return BoundFlashType{TiDB::TypeVarString, flags, -1, 0, collation, 0};
+        case TypeIndex::Decimal32: case TypeIndex::Decimal64: case TypeIndex::Decimal128: case TypeIndex::Decimal256:
+            return BoundFlashType{TiDB::TypeNewDecimal, flags,
+                static_cast<int32_t>(getDecimalPrecision(*inner, 0)), static_cast<int32_t>(getDecimalScale(*inner, 0)),
+                0, 0};
         case TypeIndex::Nothing: tp = TiDB::TypeNull; break;
         default: return {};
     }
@@ -957,13 +966,35 @@ std::optional<size_t> finalCountDescriptor(
     return descriptor - aggregates.begin();
 }
 
-bool hasUnboundFinalSum(
-    const tipb::Aggregation & original, const Block & original_input, const AggregateDescriptions & aggregates)
+bool valueSumDescriptor(const AggregateDescription & descriptor)
 {
-    return std::any_of(original.agg_func().begin(), original.agg_func().end(), [&](const auto & expr) {
-        return expr.tp() == tipb::Sum && expr.has_aggfuncmode() && expr.aggfuncmode() == tipb::AggFunctionMode::FinalMode
-            && !finalCountDescriptor(expr, original_input, aggregates, original.group_by_size() != 0);
-    });
+    const auto name = descriptor.function->getName();
+    const auto result = removeNullable(descriptor.function->getReturnType());
+    return (name == "sum" || name == "sumWithOverflow")
+        && (result->isDecimal() || result->getTypeId() == TypeIndex::Int64 || result->getTypeId() == TypeIndex::UInt64);
+}
+
+bool hasUnboundFinalSum(
+    const tipb::Aggregation & original,
+    const Block & original_input,
+    const AggregateDescriptions & aggregates,
+    const Names * aggregate_call_names)
+{
+    for (int i = 0; i < original.agg_func_size(); ++i)
+    {
+        const auto & expr = original.agg_func(i);
+        if (expr.tp() != tipb::Sum || !expr.has_aggfuncmode() || expr.aggfuncmode() != tipb::AggFunctionMode::FinalMode
+            || finalCountDescriptor(expr, original_input, aggregates, original.group_by_size() != 0))
+            continue;
+        if (!aggregate_call_names || size_t(i) >= aggregate_call_names->size())
+            return true;
+        const auto & name = (*aggregate_call_names)[i];
+        const auto descriptor = std::find_if(aggregates.begin(), aggregates.end(),
+            [&](const auto & candidate) { return candidate.column_name == name; });
+        if (descriptor == aggregates.end() || !valueSumDescriptor(*descriptor))
+            return true;
+    }
+    return false;
 }
 
 std::vector<CountCall> bindAggregates(
@@ -1012,6 +1043,30 @@ std::vector<CountCall> bindAggregates(
             }
         }
 
+        if (native_name && expr.tp() == tipb::Sum)
+        {
+            const auto index = descriptor_index(*native_name);
+            const auto & desc = aggregates[index];
+            verifyBinding(!expr.has_distinct() && expr.order_by_size() == 0 && expr.children_size() == 1
+                    && expr.aggfuncmode() != tipb::AggFunctionMode::DedupMode
+                    && valueSumDescriptor(desc) && desc.arguments.size() == 1,
+                "a SUM declaration without the native value carrier");
+            const auto argument = removeNullable(input.getByPosition(desc.arguments.front()).type);
+            const auto result = removeNullable(desc.function->getReturnType());
+            if (result->isDecimal())
+            {
+                const auto output_type = nativeType(desc.function->getReturnType(), binary_collation);
+                verifyBinding(argument->isDecimal() && output_type.has_value(), "a DECIMAL SUM with a different input carrier");
+                bound[index] = CountCall{CountKind::DecimalSum, desc.arguments.data(), 1, *output_type};
+            }
+            else
+            {
+                verifyBinding(argument->isInteger() && argument->isUnsignedInteger() == result->isUnsignedInteger(),
+                    "a BIGINT SUM with a different input carrier");
+                bound[index] = CountCall{CountKind::SumInt, desc.arguments.data(), 1};
+            }
+            continue;
+        }
         if (native_name && (expr.tp() == tipb::Min || expr.tp() == tipb::Max))
         {
             const size_t index = descriptor_index(*native_name);
@@ -1225,7 +1280,7 @@ Prepared bindPrepared(
     {
         const auto kind = bound.calls[i].kind;
         if (kind == CountKind::Min || kind == CountKind::Max || kind == CountKind::FirstRow
-            || kind == CountKind::RawApproxDistinct)
+            || kind == CountKind::RawApproxDistinct || kind == CountKind::DecimalSum || kind == CountKind::SumInt)
             continue;
         const auto expected = kind == CountKind::Subtotal ? TypeIndex::Int64 : TypeIndex::UInt64;
         verifyBinding(bound.output.getByPosition(bound.output_groups.size() + i).type->getTypeId() == expected,
@@ -1462,7 +1517,7 @@ bool bindBuild(
     auto * run = query ? query : active.load();
     const auto original_input = group.getCurrentHeader();
     if (query && query->enabled && final
-        && hasUnboundFinalSum(originalAggregation(ctx, executor_id), original_input, aggregates))
+        && hasUnboundFinalSum(originalAggregation(ctx, executor_id), original_input, aggregates, aggregate_call_names))
     {
         // The route record retains the F17 inventory reason. This diagnostic
         // records the specific unimplemented SUM without changing the schema.
@@ -1541,7 +1596,7 @@ bool bindTransform(
         return false;
     }
     const auto & original = originalAggregation(ctx, executor_id);
-    if (query && final && hasUnboundFinalSum(original, original_input, aggregates))
+    if (query && final && hasUnboundFinalSum(original, original_input, aggregates, aggregate_call_names))
     {
         LOG_INFO(log, "TiForth F17: adapter does not bind Sum/FinalMode, executor {}", executor_id);
         return false;

@@ -24,7 +24,10 @@ use broken_pipeline::{
 };
 use native_host::FlashCountHost;
 use tiforth_functions::{
-    aggregate::{AggregateCall, CountArgument, CountMode},
+    aggregate::{
+        AggregateCall, CountArgument, CountMode, DecimalAggregate, DecimalAggregateInput,
+        DecimalAggregateOutput,
+    },
     cast::CivilTimeZone,
 };
 use tiforth_memory::{HostMemory, MemoryError};
@@ -120,6 +123,7 @@ pub struct CountCall {
     kind: u32,
     arguments: *const usize,
     width: usize,
+    output_type: native_type::FieldType,
 }
 
 impl CountCall {
@@ -147,6 +151,19 @@ impl CountCall {
                 return Ok(AggregateCall::TiFlashRawApproxDistinct {
                     argument: *slot,
                     value_hash: prehashed_raw_value,
+                });
+            }
+            (9, [slot]) => {
+                return Ok(AggregateCall::Decimal(DecimalAggregate {
+                    input: DecimalAggregateInput::Values(*slot),
+                    output: DecimalAggregateOutput::Sum,
+                    declaration: self.output_type.logical(FieldPurpose::Result)?.sql_type,
+                }));
+            }
+            (10, [slot]) => {
+                return Ok(AggregateCall::SumInt {
+                    argument: *slot,
+                    distinct: false,
                 });
             }
             _ => return Err(Error::InvalidInput("invalid native aggregate arguments")),
