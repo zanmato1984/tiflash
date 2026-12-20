@@ -157,6 +157,9 @@ public:
         size_t concurrency = 10);
 
 private:
+    void setRouteStatementId();
+    size_t route_statement = 0;
+
     void executeExecutor(
         const std::shared_ptr<tipb::DAGRequest> & request,
         std::function<::testing::AssertionResult(const ColumnsWithTypeAndName &)> assert_func);
