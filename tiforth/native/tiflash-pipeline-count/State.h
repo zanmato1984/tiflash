@@ -1,0 +1,230 @@
+#pragma once
+
+#include <Common/MemoryTracker.h>
+#include <Core/Block.h>
+#include <Flash/Pipeline/Schedule/Tasks/OneTimeNotifyFuture.h>
+#include <Poco/JSON/Array.h>
+#include <Poco/JSON/Object.h>
+#include <tipb/select.pb.h>
+
+#include <array>
+#include <condition_variable>
+#include <mutex>
+#include <map>
+
+#include "../tiflash/FlashCountBridge.h"
+#include "../tiflash-bound/BoundBridge.h"
+#include "../tiflash/RetainedTrackerChain.h"
+#include "Hooks.h"
+
+extern "C" {
+struct CountFragment;
+struct ParallelCountFragment;
+struct CountZone;
+CountZone * scheduled_count_zone(BoundFlashDagSettings, bool, BoundFlashMessage);
+void scheduled_count_drop_zone(CountZone *);
+enum class CountExecution : uint32_t { Breaker, Local, Streaming };
+enum class CountKind : uint32_t { Rows, Null, Column, Distinct, Subtotal, Min, Max, FirstRow };
+struct CountCall
+{
+    CountKind kind;
+    const size_t * arguments;
+    size_t width;
+};
+struct CountPage
+{
+    const BoundFlashOutput * columns;
+    size_t width;
+    size_t rows;
+    void * handle;
+    bool eof_after;
+};
+struct CountStats
+{
+    size_t borrowed, merges, reads, runnable_inputs;
+};
+int scheduled_count_new(FlashCountHost, size_t, const BoundFlashType *, size_t, const size_t *, size_t,
+                        const size_t *, size_t, const CountCall *, size_t, const CountZone *, CountExecution,
+                        bool, bool (*)(void *), CountFragment **);
+int scheduled_count_offer(CountFragment *, const BoundFlashPage *);
+int scheduled_count_parallel_new(
+    FlashCountHost,
+    size_t,
+    const BoundFlashType *,
+    size_t,
+    const size_t *,
+    size_t,
+    const size_t *,
+    size_t,
+    const CountCall *,
+    size_t,
+    const CountZone *,
+    bool,
+    size_t,
+    size_t,
+    bool (*)(void *),
+    ParallelCountFragment **,
+    size_t *);
+int scheduled_count_parallel_offer(const ParallelCountFragment *, size_t, const BoundFlashPage *);
+int scheduled_count_parallel_merge(const ParallelCountFragment *, size_t);
+int scheduled_count_parallel_publish(const ParallelCountFragment *);
+int scheduled_count_parallel_read(const ParallelCountFragment *, size_t, CountPage *);
+void scheduled_count_parallel_drop(ParallelCountFragment *);
+int scheduled_count_transform(CountFragment *, const BoundFlashPage *);
+int scheduled_count_seal(CountFragment *);
+int scheduled_count_merge(CountFragment *);
+int scheduled_count_read(CountFragment *, CountPage *);
+void scheduled_count_stats(const CountFragment *, CountStats *);
+void * scheduled_count_retain(const void *);
+void scheduled_count_drop_page(void *);
+void scheduled_count_drop(CountFragment *);
+}
+
+namespace DB::TiForthCount
+{
+using Json = Poco::JSON::Object;
+using Array = Poco::JSON::Array;
+using U64 = Poco::UInt64;
+using I64 = Poco::Int64;
+using Rows = std::vector<std::pair<Int64, UInt64>>;
+inline void require(bool ok, const char * message)
+{
+    if (!ok)
+        throw std::runtime_error(message);
+}
+
+struct Table
+{
+    Int64 id;
+    Block header;
+};
+
+enum class Route
+{
+    Disabled,
+    Unsupported,
+    Selected
+};
+
+struct Audit
+{
+    size_t grants = 0, releases = 0, inputs = 0, origins = 0, denied_site = 0, denied_charge = 0;
+    uint16_t denied_version = 0;
+    std::array<size_t, 4> site_grants{}, site_releases{};
+    Int64 live_at_denial = 0;
+#ifdef TIFORTH_COUNT_GTEST_ACCOUNT
+    size_t live_grant_bytes = 0, bp_bytes_at_denial = 0;
+    struct Grants
+    {
+        size_t allocations = 0, refunds = 0, admitted = 0, refunded = 0;
+    };
+    std::map<std::pair<uint16_t, uint16_t>, Grants> product_sites;
+#endif
+    size_t off_thread_keys = 0, off_thread_counts = 0;
+    std::thread::id producer, last_consumer;
+    std::exception_ptr error;
+    const char * failure_phase = nullptr;
+};
+
+struct Run
+{
+    Run(const Context & context, bool enabled_, bool traced_, size_t retain_page_)
+        : ctx(context)
+        , enabled(enabled_)
+        , traced(traced_)
+        , retain_page(retain_page_)
+    {}
+    const Context & ctx;
+    bool enabled, traced;
+    bool folded_input_projection = false, folded_result_projection = false, folded_final_projection = false;
+    bool scalar_count_layout = false;
+    size_t retain_page, produced_pages = 0, final_source_page = 0;
+    const PipelineExecutorContext * exec = nullptr;
+    const AggregateContext * aggregate = nullptr;
+    size_t bind_attempts = 0, native_aggregates = 0;
+    String bound_executor_id;
+    std::vector<String> native_aggregate_ids;
+    Json::Ptr core_rejection;
+    std::vector<String> submitted_aggregations;
+    std::mutex branches_mutex;
+    std::map<const AggregateContext *, std::unique_ptr<Run>> branches;
+    std::vector<std::unique_ptr<Run>> transforms;
+    std::shared_ptr<Audit> audit = std::make_shared<Audit>();
+    // Declared before the fragment so any unfinished BP input drops first.
+    bool pending_input = false;
+    Names input_names;
+    std::unique_ptr<CountFragment, decltype(&scheduled_count_drop)> fragment{nullptr, scheduled_count_drop};
+    std::unique_ptr<ParallelCountFragment, decltype(&scheduled_count_parallel_drop)> parallel_fragment{
+        nullptr,
+        scheduled_count_parallel_drop};
+    void * parallel_origin = nullptr;
+    size_t parallel_inputs = 0, parallel_outputs = 0;
+    std::unique_ptr<void, decltype(&flash_count_slice_drop)> retained{nullptr, flash_count_slice_drop};
+    std::unique_ptr<TiForthGroupedCount::RetainedTrackerChain> retained_native_origin;
+    Block retained_native;
+    Rows offered_rows;
+    struct QueueWait
+    {
+        size_t offered, queued;
+        Int64 tracker, worker_delta;
+    };
+    std::vector<QueueWait> queue_waits;
+    struct ReleaseCheckpoint
+    {
+        size_t through;
+        OneTimeNotifyFuturePtr ready;
+        size_t producer_waits = 0;
+        Int64 caller_delta = 0, tracker_before = 0, tracker_after = 0;
+        bool completed = false;
+    };
+    std::atomic<size_t> release_through{0};
+    std::mutex release_mutex;
+    std::vector<ReleaseCheckpoint> release_checkpoints;
+    size_t queued_pages = 0, queue_capacity = 0, requested_queue_capacity = 0;
+    bool hold_consumer = false;
+    // The producer and caller synchronize the held queue under wait_mutex.
+    bool first_result_popped = false;
+    const void * waiting_queue = nullptr;
+    size_t waiting_page = 0, registered_page = 0;
+    std::mutex wait_mutex;
+    std::condition_variable queue_progress;
+    std::vector<size_t> offer_pages;
+#ifdef TIFORTH_COUNT_QUEUE_OWNERSHIP_PROBE
+    Array::Ptr ownership_offers = new Array, ownership_pushes = new Array, ownership_deliveries = new Array;
+#endif
+    CountStats stats{};
+    Block input_header, aggregate_header;
+    String key, merge_thread;
+    Route route = Route::Disabled;
+    size_t args = 0, seals = 0, merges = 0, pipe_transforms = 0;
+#ifdef TIFORTH_COUNT_GTEST_ACCOUNT
+    size_t mock_scan_buffer_bytes = 0, mock_scan_page_rows = 0;
+    size_t output_pressure_page = 0, output_pressure_allowance = 0;
+    Int64 output_pressure_limit = 0;
+#endif
+    Array::Ptr events = new Array, source_keys = new Array;
+    Array::Ptr produced_rows;
+    std::vector<size_t> source_pages;
+#ifdef TIFORTH_COUNT_GTEST_ACCOUNT
+    std::atomic<size_t> native_nested_aggregates{0};
+#endif
+};
+
+extern std::atomic<Run *> active;
+void registerQuery(Run &);
+void unregisterQuery(Run &);
+extern std::atomic_bool tracing;
+String threadId();
+void appendRows(const Block &, Rows &);
+Array::Ptr fields(const Block &);
+#ifdef TIFORTH_COUNT_GTEST_ACCOUNT
+size_t observeMockScan(const SourceOp &, size_t page_rows);
+#endif
+enum class CountOutput
+{
+    KeyCount,
+    Reordered,
+    Computed
+};
+tipb::DAGRequest requestFor(const Table &, bool count_key, CountOutput);
+} // namespace DB::TiForthCount
