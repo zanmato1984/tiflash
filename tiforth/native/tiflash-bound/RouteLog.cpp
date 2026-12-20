@@ -98,19 +98,24 @@ void addRecord(
 
 void recordRoute(const Context & ctx, const PhysicalPlanNode & plan, Operator & executor)
 {
-    const auto route = routeDecision(ctx, plan.execId());
+    const auto type = plan.tp();
+    // Host-generated final projections reuse their child's executor ID.
+    // Give this separate opening a stable ID in the route receipt.
+    const auto id = type == PlanType::Projection && !plan.isTiDBOperator()
+        ? plan.execId() + ":final_projection"
+        : plan.execId();
+    const auto route = routeDecision(ctx, id);
     if (!route)
         return;
-    const auto type = plan.tp();
     const auto stmt = routeStatement(ctx);
     const bool on = route->enabled;
     const String name = aggregation(type) ? "Aggregation" : join(type) ? "Join" : type.toString();
     if (hostOperator(type))
-        addRecord(executor, stmt, plan.execId(), name, on, "host");
+        addRecord(executor, stmt, id, name, on, "host");
     else if (executor.isTiForthExecutor())
-        addRecord(executor, stmt, plan.execId(), name, on, "tiforth");
+        addRecord(executor, stmt, id, name, on, "tiforth");
     else
-        addRecord(executor, stmt, plan.execId(), name, on, "native",
+        addRecord(executor, stmt, id, name, on, "native",
             !on ? "switch_off" : route->native_reason.empty() ? nativeReason(type) : route->native_reason.c_str());
 
     // A pushed-down filter opens with the scan, but its computation is
