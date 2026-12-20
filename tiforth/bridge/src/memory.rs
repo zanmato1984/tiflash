@@ -1,0 +1,69 @@
+//! TiFlash owns admission, backing storage and the service used for final release.
+use std::ffi::c_void;
+use std::ptr::{self, NonNull};
+use std::sync::Arc;
+use tiforth_memory::{HostAllocator, HostBlock, HostRelease, MemoryError, RetainedLayout, SiteId};
+
+#[repr(C)]
+pub struct FlashMemory {
+    account: *mut c_void,
+    alloc: unsafe extern "C" fn(*mut c_void, usize, usize, usize, *mut *mut c_void) -> i32,
+    free: unsafe extern "C" fn(*mut c_void, *mut c_void, usize, usize),
+    drop: unsafe extern "C" fn(*mut c_void),
+}
+
+// SAFETY: this service retains its originating MemoryTracker. Its backing and
+// native release callbacks support final release from any thread.
+unsafe impl Send for FlashMemory {}
+unsafe impl Sync for FlashMemory {}
+
+impl Drop for FlashMemory {
+    fn drop(&mut self) {
+        unsafe { (self.drop)(self.account) }
+    }
+}
+
+impl HostAllocator for FlashMemory {
+    fn allocate(
+        self: Arc<Self>,
+        layout: RetainedLayout,
+        site: SiteId,
+    ) -> Result<HostBlock, MemoryError> {
+        let physical = layout.layout();
+        let mut ptr = ptr::null_mut();
+        match unsafe {
+            (self.alloc)(
+                self.account,
+                physical.size(),
+                physical.align(),
+                layout.charge(),
+                &mut ptr,
+            )
+        } {
+            0 => {}
+            1 => return Err(MemoryError::Denied),
+            _ => return Err(MemoryError::AllocationFailure),
+        }
+        let ptr = NonNull::new(ptr.cast::<u8>()).ok_or(MemoryError::AllocationFailure)?;
+        if !ptr.as_ptr().addr().is_multiple_of(physical.align()) {
+            unsafe { self.release(ptr, layout, site) };
+            return Err(MemoryError::InvalidLayout);
+        }
+        // SAFETY: the matching native callback granted this exact layout. Arrow
+        // retains this account until every reference to the allocation is gone.
+        Ok(unsafe { HostBlock::from_raw_parts(ptr, layout, site, self) })
+    }
+}
+
+impl HostRelease for FlashMemory {
+    unsafe fn release(&self, ptr: NonNull<u8>, layout: RetainedLayout, _: SiteId) {
+        unsafe {
+            (self.free)(
+                self.account,
+                ptr.as_ptr().cast(),
+                layout.layout().size(),
+                layout.charge(),
+            )
+        }
+    }
+}
