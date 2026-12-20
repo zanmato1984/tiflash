@@ -3,6 +3,7 @@
 //! dependent source pulls one page from the parked BP output task per read.
 
 mod driver;
+mod parallel;
 use super::{
     arrays,
     native_error::{NativeError, slice},
@@ -18,8 +19,8 @@ use std::sync::{Arc, Mutex};
 use arrow_schema::Schema;
 use broken_pipeline::traits::arrow::Batch;
 use broken_pipeline::{
-    CompileError, OpOutput, PipelineTypes, SharedResumer, SinkOperator, SourceOperator,
-    TaskContext, TaskStatus,
+    CompileError, OpOutput, PipelineTypes, SharedPipeOp, SharedResumer, SharedSinkOp, SinkOperator,
+    SourceOperator, TaskContext, TaskStatus,
 };
 use native_host::FlashCountHost;
 use tiforth_functions::{
@@ -137,17 +138,30 @@ struct Slot {
     eof: bool,
     calls: usize,
 }
-#[derive(Default)]
 struct Terminals {
-    input: Mutex<Slot>,
-    output: Mutex<Slot>,
+    input: Box<[Mutex<Slot>]>,
+    output: Box<[Mutex<Slot>]>,
+}
+impl Terminals {
+    fn new(inputs: usize, outputs: usize) -> Self {
+        let slots = |count| (0..count).map(|_| Mutex::new(Slot::default())).collect();
+        Self {
+            input: slots(inputs),
+            output: slots(outputs),
+        }
+    }
 }
 impl SourceOperator<Types> for Terminals {
     fn name(&self) -> &str {
         "scheduled TiFlash build input"
     }
-    fn source(&self, ctx: &TaskContext<Types>, _: usize) -> Result<OpOutput<Batch>, Error> {
-        let mut slot = self.input.lock().unwrap();
+    fn source(&self, ctx: &TaskContext<Types>, lane: usize) -> Result<OpOutput<Batch>, Error> {
+        let mut slot = self
+            .input
+            .get(lane)
+            .ok_or(Error::InvalidState("unknown native COUNT input lane"))?
+            .lock()
+            .unwrap();
         if let Some(page) = slot.page.take() {
             Ok(OpOutput::SourcePipeHasMore(page))
         } else if slot.eof {
@@ -167,13 +181,18 @@ impl SinkOperator<Types> for Terminals {
     fn sink(
         &self,
         ctx: &TaskContext<Types>,
-        _: usize,
+        lane: usize,
         page: Option<Batch>,
     ) -> Result<OpOutput<Batch>, Error> {
         let Some(page) = page else {
             return Ok(OpOutput::PipeSinkNeedsMore);
         };
-        let mut slot = self.output.lock().unwrap();
+        let mut slot = self
+            .output
+            .get(lane)
+            .ok_or(Error::InvalidState("unknown native COUNT output lane"))?
+            .lock()
+            .unwrap();
         if slot.page.is_some() || slot.wait.is_some() {
             return Err(Error::InvalidState("unacknowledged result page"));
         }
@@ -184,10 +203,23 @@ impl SinkOperator<Types> for Terminals {
     }
 }
 
-pub struct Fragment {
-    input_schema: Arc<Schema>,
-    input_fsp: Box<[u8]>,
+struct NativeInput {
+    schema: Arc<Schema>,
+    fsp: Box<[u8]>,
     memory: HostMemory,
+}
+
+impl NativeInput {
+    fn import(&self, page: NonNull<arrays::Page>) -> Result<Batch, Error> {
+        // A non-null native Block transfers its lease to the bridge.
+        let owner = Arc::new(unsafe { page.as_ptr().read() });
+        let batch = arrays::import(owner, &self.schema, &self.memory, &self.fsp)?;
+        Ok(Arc::new(batch))
+    }
+}
+
+pub struct Fragment {
+    input: NativeInput,
     terminals: Arc<Terminals>,
     stage: Stage,
     borrowed: usize,
@@ -230,6 +262,169 @@ fn ffi(f: impl FnOnce() -> ResultCode) -> i32 {
     }
 }
 
+enum CountOperator {
+    Breaker(SharedSinkOp<Types>),
+    Pipe(SharedPipeOp<Types>),
+}
+
+struct CountBinding<'a> {
+    input: &'a [native_type::FieldType],
+    groups: &'a [usize],
+    calls: &'a [CountCall],
+    page_rows: NonZeroUsize,
+    final_agg: bool,
+}
+
+unsafe fn bind_count(
+    host: FlashCountHost,
+    cancelled: unsafe extern "C" fn(*mut c_void) -> bool,
+    binding: CountBinding<'_>,
+    execution: u32,
+    input_lanes: NonZeroUsize,
+    merge_lanes: NonZeroUsize,
+) -> Result<(NativeInput, CountOperator, NonZeroUsize), Error> {
+    let CountBinding {
+        input,
+        groups,
+        calls,
+        page_rows,
+        final_agg,
+    } = binding;
+    let mode = if final_agg {
+        CountMode::Complete
+    } else {
+        CountMode::Partial1
+    };
+    let calls = calls
+        .iter()
+        .map(|call| unsafe { call.resolve(mode) })
+        .collect::<Result<Vec<_>, _>>()?;
+    let outputs = (0..groups.len())
+        .map(|index| HashAggOutput {
+            column: HashAggColumn::Group(index),
+            name: format!("group_{index}"),
+        })
+        .chain((0..calls.len()).map(|index| HashAggOutput {
+            column: HashAggColumn::Aggregate(index),
+            name: format!("aggregate_{index}"),
+        }))
+        .collect();
+    let input_width = input.len();
+    let names: Vec<_> = (0..input_width).map(|slot| slot.to_string()).collect();
+    let fields = input
+        .iter()
+        .copied()
+        .zip(&names)
+        .enumerate()
+        .map(|(slot, (native, name))| {
+            let t = native.logical(FieldPurpose::InputColumn)?;
+            Ok(LogicalField {
+                id: slot as u64,
+                name,
+                sql_type: t.sql_type,
+                nullable: t.nullable,
+            })
+        })
+        .collect::<Result<Vec<_>, Error>>()?;
+    let input_fsp = fields
+        .iter()
+        .map(|f| match f.sql_type.kind {
+            SqlKind::DateTime { fsp } => fsp,
+            _ => 0,
+        })
+        .collect();
+    let schema = Arc::new(Schema::new(
+        fields
+            .iter()
+            .map(|f| {
+                f.sql_type
+                    .arrow_field(f.name, f.nullable)
+                    .map_err(AggregateError::from)
+            })
+            .collect::<Result<Vec<_>, _>>()?,
+    ));
+    let logical = LogicalSchema::new(&fields).map_err(AggregateError::from)?;
+    let host = Arc::new(host);
+    if execution > 2 {
+        return Err(Error::InvalidInput("unknown scheduled aggregation route"));
+    }
+    let check_host = host.clone();
+    let memory = HostMemory::new(host);
+    let check = move || {
+        if unsafe { cancelled(check_host.origin) } {
+            Err(arrow_schema::ArrowError::ComputeError(
+                "native Pipeline cancelled HashAgg".into(),
+            ))
+        } else {
+            Ok(())
+        }
+    };
+    let (operator, outputs) = if groups.is_empty() {
+        if execution == 2 {
+            return Err(Error::InvalidInput(
+                "TiFlash ForceStreaming requires a grouping key",
+            ));
+        }
+        // Native Local completes each lane independently. Both native
+        // ungrouped routes omit the empty group during the partial phase.
+        let empty_input = if final_agg {
+            ScalarAggEmptyInput::EmitDefault
+        } else {
+            ScalarAggEmptyInput::SkipEmpty
+        };
+        let bound = ScalarAgg::bind_with_empty_input(
+            schema.clone(),
+            logical,
+            ScalarAggPlan { calls, outputs },
+            input_lanes,
+            empty_input,
+        )?;
+        let outputs = bound.output_tasks();
+        let sink = bound.sink_with_cancel::<Types>(memory.clone(), check)?;
+        (CountOperator::Breaker(sink), outputs)
+    } else {
+        let bound = HashAgg::bind(
+            schema.clone(),
+            logical,
+            HashAggPlan {
+                groups: groups.to_vec(),
+                calls,
+                outputs,
+            },
+            // Temporary, removed by #refine:#77: COUNT evaluates in UTC.
+            CivilTimeZone::UTC,
+            input_lanes,
+            page_rows,
+        )?;
+        match execution {
+            0 => {
+                let bound = bound.with_merge_tasks(merge_lanes);
+                let outputs = bound.output_tasks();
+                let sink = bound.sink_with_cancel::<Types>(memory.clone(), check)?;
+                (CountOperator::Breaker(sink), outputs)
+            }
+            1 => {
+                let pipe = bound.local_partition::<Types>(0, memory.clone(), check)?;
+                (CountOperator::Pipe(pipe), NonZeroUsize::MIN)
+            }
+            2 => {
+                let pipe = bound.force_streaming::<Types>(memory.clone(), check)?;
+                (CountOperator::Pipe(pipe), NonZeroUsize::MIN)
+            }
+            _ => unreachable!("execution was checked before binding"),
+        }
+    };
+    Ok((
+        NativeInput {
+            schema,
+            fsp: input_fsp,
+            memory,
+        },
+        operator,
+        outputs,
+    ))
+}
+
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn scheduled_count_new(
     host: FlashCountHost,
@@ -247,137 +442,31 @@ pub unsafe extern "C" fn scheduled_count_new(
 ) -> i32 {
     ffi(|| {
         let out = NonNull::new(out).ok_or(Error::InvalidInput("missing fragment destination"))?;
-        let groups = unsafe { slice(groups, group_count)? }.to_vec();
-        let mode = if final_agg {
-            CountMode::Complete
-        } else {
-            CountMode::Partial1
+        let binding = CountBinding {
+            input: unsafe { slice(input, input_width)? },
+            groups: unsafe { slice(groups, group_count)? },
+            calls: unsafe { slice(calls, call_count)? },
+            page_rows: NonZeroUsize::new(result_page_rows)
+                .ok_or(Error::InvalidInput("invalid native result page size"))?,
+            final_agg,
         };
-        let calls = unsafe { slice(calls, call_count)? }
-            .iter()
-            .map(|call| unsafe { call.resolve(mode) })
-            .collect::<Result<Vec<_>, _>>()?;
-        let outputs = (0..groups.len())
-            .map(|index| HashAggOutput {
-                column: HashAggColumn::Group(index),
-                name: format!("group_{index}"),
-            })
-            .chain((0..calls.len()).map(|index| HashAggOutput {
-                column: HashAggColumn::Aggregate(index),
-                name: format!("aggregate_{index}"),
-            }))
-            .collect();
-        let input = unsafe { slice(input, input_width)? };
-        let names: Vec<_> = (0..input_width).map(|slot| slot.to_string()).collect();
-        let fields = input
-            .iter()
-            .copied()
-            .zip(&names)
-            .enumerate()
-            .map(|(slot, (native, name))| {
-                let t = native.logical(FieldPurpose::InputColumn)?;
-                Ok(LogicalField {
-                    id: slot as u64,
-                    name,
-                    sql_type: t.sql_type,
-                    nullable: t.nullable,
-                })
-            })
-            .collect::<Result<Vec<_>, Error>>()?;
-        let input_fsp = fields
-            .iter()
-            .map(|f| match f.sql_type.kind {
-                SqlKind::DateTime { fsp } => fsp,
-                _ => 0,
-            })
-            .collect();
-        let schema = Arc::new(Schema::new(
-            fields
-                .iter()
-                .map(|f| {
-                    f.sql_type
-                        .arrow_field(f.name, f.nullable)
-                        .map_err(AggregateError::from)
-                })
-                .collect::<Result<Vec<_>, _>>()?,
-        ));
-        let logical = LogicalSchema::new(&fields).map_err(AggregateError::from)?;
-        let page_rows = NonZeroUsize::new(result_page_rows)
-            .ok_or(Error::InvalidInput("invalid native result page width"))?;
-        let host = Arc::new(host);
-        if execution > 2 {
-            return Err(Error::InvalidInput("unknown scheduled aggregation route"));
-        }
-        let check_host = host.clone();
-        let memory = HostMemory::new(host);
-        let check = move || {
-            if unsafe { cancelled(check_host.origin) } {
-                Err(arrow_schema::ArrowError::ComputeError(
-                    "native Pipeline cancelled HashAgg".into(),
-                ))
-            } else {
-                Ok(())
-            }
-        };
-        let terminals = Arc::new(Terminals::default());
-        let stage = if groups.is_empty() {
-            if execution == 2 {
-                return Err(Error::InvalidInput(
-                    "TiFlash ForceStreaming requires a grouping key",
-                ));
-            }
-            // Native Local completes each lane independently. Both native
-            // ungrouped routes omit the empty group during the partial phase.
-            let empty_input = if final_agg {
-                ScalarAggEmptyInput::EmitDefault
-            } else {
-                ScalarAggEmptyInput::SkipEmpty
-            };
-            let bound = ScalarAgg::bind_with_empty_input(
-                schema.clone(),
-                logical,
-                ScalarAggPlan { calls, outputs },
+        let (input, operator, _) = unsafe {
+            bind_count(
+                host,
+                cancelled,
+                binding,
+                execution,
                 NonZeroUsize::MIN,
-                empty_input,
-            )?;
-            Stage::new(
-                bound.sink_with_cancel::<Types>(memory.clone(), check)?,
-                terminals.clone(),
+                NonZeroUsize::MIN,
             )?
-        } else {
-            let bound = HashAgg::bind(
-                schema.clone(),
-                logical,
-                HashAggPlan {
-                    groups,
-                    calls,
-                    outputs,
-                },
-                // Temporary, removed by #refine:#77: COUNT evaluates in UTC.
-                CivilTimeZone::UTC,
-                NonZeroUsize::MIN,
-                page_rows,
-            )?;
-            match execution {
-                0 => Stage::new(
-                    bound.sink_with_cancel::<Types>(memory.clone(), check)?,
-                    terminals.clone(),
-                )?,
-                1 => Stage::new_pipe(
-                    bound.local_partition::<Types>(0, memory.clone(), check)?,
-                    terminals.clone(),
-                )?,
-                2 => Stage::new_pipe(
-                    bound.force_streaming::<Types>(memory.clone(), check)?,
-                    terminals.clone(),
-                )?,
-                _ => unreachable!("execution was checked before binding"),
-            }
+        };
+        let terminals = Arc::new(Terminals::new(1, 1));
+        let stage = match operator {
+            CountOperator::Breaker(sink) => Stage::new(sink, terminals.clone())?,
+            CountOperator::Pipe(pipe) => Stage::new_pipe(pipe, terminals.clone())?,
         };
         let fragment = Box::new(Fragment {
-            input_schema: schema,
-            input_fsp,
-            memory,
+            input,
             terminals,
             stage,
             borrowed: 0,
@@ -391,15 +480,13 @@ pub unsafe extern "C" fn scheduled_count_new(
 
 impl Fragment {
     fn import(&mut self, page: NonNull<arrays::Page>) -> Result<Batch, Error> {
-        // The caller transfers the native Block lease for every non-null input.
-        let owner = Arc::new(unsafe { page.as_ptr().read() });
-        let batch = arrays::import(owner, &self.input_schema, &self.memory, &self.input_fsp)?;
+        let batch = self.input.import(page)?;
         self.borrowed += 1;
-        Ok(Arc::new(batch))
+        Ok(batch)
     }
 
-    fn supply_input(terminals: &Terminals, page: Option<Batch>) -> Result<(), Error> {
-        let mut slot = terminals.input.lock().unwrap();
+    fn supply_input(slot: &Mutex<Slot>, page: Option<Batch>) -> Result<(), Error> {
+        let mut slot = slot.lock().unwrap();
         if slot.eof || slot.page.is_some() {
             return Err(Error::InvalidState("input still occupied"));
         }
@@ -418,17 +505,17 @@ impl Fragment {
         let Stage::Building { data, .. } = &mut self.stage else {
             return Err(Error::InvalidState("build closed"));
         };
-        Self::supply_input(&self.terminals, page)?;
+        Self::supply_input(&self.terminals.input[0], page)?;
         loop {
-            match data.step()? {
+            match data.step(0)? {
                 TaskStatus::Continue | TaskStatus::Yield => {
-                    if !eof && self.terminals.input.lock().unwrap().page.is_none() {
+                    if !eof && self.terminals.input[0].lock().unwrap().page.is_none() {
                         self.runnable_inputs += 1;
                         return Ok(0);
                     }
                 }
                 TaskStatus::Blocked(_) if !eof => {
-                    let slot = self.terminals.input.lock().unwrap();
+                    let slot = self.terminals.input[0].lock().unwrap();
                     if slot.page.is_none() && slot.wait.is_some() {
                         return Ok(0);
                     }
@@ -472,11 +559,11 @@ pub unsafe extern "C" fn scheduled_count_transform(
             .map(|input| fragment.import(input))
             .transpose()?;
         if !matches!(fragment.stage, Stage::Piping(_))
-            || fragment.terminals.output.lock().unwrap().wait.is_some()
+            || fragment.terminals.output[0].lock().unwrap().wait.is_some()
         {
             return Err(Error::InvalidState("unexpected native transform input"));
         }
-        Fragment::supply_input(&fragment.terminals, page)?;
+        Fragment::supply_input(&fragment.terminals.input[0], page)?;
         Ok(0)
     })
 }
@@ -499,7 +586,7 @@ pub extern "C" fn scheduled_count_merge(fragment: &mut Fragment) -> i32 {
 pub unsafe extern "C" fn scheduled_count_read(fragment: &mut Fragment, page: &mut Page) -> i32 {
     ffi(|| {
         let transform = matches!(fragment.stage, Stage::Piping(_));
-        if transform && fragment.terminals.input.lock().unwrap().wait.is_some() {
+        if transform && fragment.terminals.input[0].lock().unwrap().wait.is_some() {
             return Ok(NEED_INPUT);
         }
         let data = match &mut fragment.stage {
@@ -507,12 +594,12 @@ pub unsafe extern "C" fn scheduled_count_read(fragment: &mut Fragment, page: &mu
             Stage::Done => return Ok(EOF),
             _ => return Err(Error::InvalidState("output unavailable")),
         };
-        let waiter = fragment.terminals.output.lock().unwrap().wait.take();
+        let waiter = fragment.terminals.output[0].lock().unwrap().wait.take();
         if let Some(waiter) = waiter {
             waiter.resume();
         }
         loop {
-            match data.step()? {
+            match data.step(0)? {
                 TaskStatus::Continue | TaskStatus::Yield => continue,
                 TaskStatus::Cancelled => return Err(Error::Cancelled),
                 TaskStatus::Finished => {
@@ -520,13 +607,13 @@ pub unsafe extern "C" fn scheduled_count_read(fragment: &mut Fragment, page: &mu
                     return Ok(EOF);
                 }
                 TaskStatus::Blocked(_)
-                    if transform && fragment.terminals.input.lock().unwrap().wait.is_some() =>
+                    if transform && fragment.terminals.input[0].lock().unwrap().wait.is_some() =>
                 {
                     return Ok(NEED_INPUT);
                 }
                 TaskStatus::Blocked(_) => {
                     let (batch, eof_after) = {
-                        let mut output = fragment.terminals.output.lock().unwrap();
+                        let mut output = fragment.terminals.output[0].lock().unwrap();
                         output.calls += usize::from(transform);
                         let batch = output
                             .page
@@ -534,20 +621,7 @@ pub unsafe extern "C" fn scheduled_count_read(fragment: &mut Fragment, page: &mu
                             .ok_or(Error::InvalidState("output parked without a page"))?;
                         (batch, output.eof)
                     };
-                    let columns = batch
-                        .columns()
-                        .iter()
-                        .map(arrays::output)
-                        .collect::<Result<Vec<_>, _>>()?;
-                    let rows = batch.num_rows();
-                    let owner = Box::new(OutputPage { batch, columns });
-                    *page = Page {
-                        columns: owner.columns.as_ptr(),
-                        width: owner.columns.len(),
-                        rows,
-                        handle: Box::into_raw(owner).cast(),
-                        eof_after,
-                    };
+                    export_page(page, batch, eof_after)?;
                     return Ok(0);
                 }
             }
@@ -555,12 +629,30 @@ pub unsafe extern "C" fn scheduled_count_read(fragment: &mut Fragment, page: &mu
     })
 }
 
+fn export_page(page: &mut Page, batch: Batch, eof_after: bool) -> Result<(), Error> {
+    let columns = batch
+        .columns()
+        .iter()
+        .map(arrays::output)
+        .collect::<Result<Vec<_>, _>>()?;
+    let rows = batch.num_rows();
+    let owner = Box::new(OutputPage { batch, columns });
+    *page = Page {
+        columns: owner.columns.as_ptr(),
+        width: owner.columns.len(),
+        rows,
+        handle: Box::into_raw(owner).cast(),
+        eof_after,
+    };
+    Ok(())
+}
+
 #[unsafe(no_mangle)]
 pub extern "C" fn scheduled_count_stats(fragment: &Fragment, out: &mut Stats) {
     *out = Stats {
         borrowed: fragment.borrowed,
         merges: fragment.merges,
-        reads: fragment.terminals.output.lock().unwrap().calls,
+        reads: fragment.terminals.output[0].lock().unwrap().calls,
         runnable_inputs: fragment.runnable_inputs,
     };
 }

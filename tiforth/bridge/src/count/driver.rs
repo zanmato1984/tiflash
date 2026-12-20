@@ -1,9 +1,7 @@
-//! Run the compiled DOP-one CPU groups on the TiFlash task that owns the
-//! corresponding build, frontend or convergent step. Only the two native
-//! endpoints can park. Each is resumed by the next native offer or read.
+//! Drive compiled BP tasks on the native TiFlash scheduler.
 use std::any::Any;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, LazyLock};
+use std::sync::{Arc, LazyLock, Mutex};
 
 use broken_pipeline::traits::arrow::Batch;
 use broken_pipeline::{
@@ -55,14 +53,14 @@ static CPU_CONTEXT: LazyLock<TaskContext<Types>> = LazyLock::new(|| {
 });
 
 // Every scheduled data callback, including terminal EOF, uses the real BP
-// data TaskGroup. Each instance owns its executor and resumer for one query.
-pub(super) struct DataTask {
+// data TaskGroup. Each lane owns its wait independently of the other lanes.
+pub(super) struct DataTasks {
     group: TaskGroup<Types>,
-    wait: Option<SharedAwaiter>,
+    waits: Box<[Mutex<Option<SharedAwaiter>>]>,
 }
 
-impl DataTask {
-    fn new(compiled: &PipelineExec<Types>) -> Result<Self, Error> {
+impl DataTasks {
+    pub(super) fn new(compiled: &PipelineExec<Types>, lanes: usize) -> Result<Self, Error> {
         let [stage] = compiled.pipelinexes() else {
             return Err(Error::InvalidState("expected one native COUNT data stage"));
         };
@@ -71,17 +69,25 @@ impl DataTask {
             return Err(Error::InvalidState("unexpected native source preparation"));
         }
         let group = stage.pipe_exec().task_group();
-        if group.num_tasks() != 1
+        if lanes == 0
+            || group.num_tasks() != lanes
             || group.task().hint().kind != TaskHintType::Cpu
             || group.continuation().is_some()
         {
-            return Err(Error::InvalidState("expected a single COUNT data task"));
+            return Err(Error::InvalidState("unexpected COUNT data task group"));
         }
-        Ok(Self { group, wait: None })
+        let waits = (0..lanes).map(|_| Mutex::new(None)).collect();
+        Ok(Self { group, waits })
     }
 
-    pub(super) fn step(&mut self) -> Result<TaskStatus, Error> {
-        if let Some(awaiter) = self.wait.take() {
+    pub(super) fn step(&self, lane: usize) -> Result<TaskStatus, Error> {
+        let mut pending = self
+            .waits
+            .get(lane)
+            .ok_or(Error::InvalidInput("invalid native COUNT lane"))?
+            .lock()
+            .unwrap();
+        if let Some(awaiter) = pending.as_ref() {
             let wait = awaiter
                 .as_any()
                 .downcast_ref::<Wait>()
@@ -90,9 +96,10 @@ impl DataTask {
                 return Err(Error::InvalidState("native endpoint was not resumed"));
             }
         }
-        let status = self.group.task().run(&CPU_CONTEXT, 0)?;
+        *pending = None;
+        let status = self.group.task().run(&CPU_CONTEXT, lane)?;
         if let TaskStatus::Blocked(awaiter) = &status {
-            self.wait = Some(awaiter.clone());
+            *pending = Some(awaiter.clone());
         }
         Ok(status)
     }
@@ -117,7 +124,7 @@ impl SourceOperator<Types> for ResultSource {
 
     fn source(&self, ctx: &TaskContext<Types>, task: usize) -> Result<OpOutput<Batch>, Error> {
         let out = self.inner.source(ctx, task)?;
-        let mut slot = self.terminals.output.lock().unwrap();
+        let mut slot = self.terminals.output[task].lock().unwrap();
         slot.calls += 1;
         if matches!(out, OpOutput::Finished(_)) {
             slot.eof = true;
@@ -126,15 +133,91 @@ impl SourceOperator<Types> for ResultSource {
     }
 }
 
+pub(super) fn compile_build(
+    aggregate: &SharedSinkOp<Types>,
+    terminals: Arc<Terminals>,
+    inputs: usize,
+) -> Result<(DataTasks, PipelineExec<Types>), Error> {
+    let pipeline = Pipeline::new(
+        "hashagg-input",
+        vec![PipelineChannel::new(terminals, vec![])],
+        aggregate.clone(),
+    );
+    let compiled = compile(&pipeline, inputs).map_err(Error::Compile)?;
+    frontend(&compiled)?;
+    let data = DataTasks::new(&compiled, inputs)?;
+    Ok((data, compiled))
+}
+
+pub(super) fn frontend(compiled: &PipelineExec<Types>) -> Result<&TaskGroup<Types>, Error> {
+    let [group] = completion(compiled)?.groups() else {
+        return Err(Error::InvalidState("expected one COUNT frontend group"));
+    };
+    if group.task().hint().kind != TaskHintType::Cpu
+        || group
+            .continuation()
+            .is_some_and(|continuation| continuation.hint().kind != TaskHintType::Cpu)
+    {
+        return Err(Error::InvalidState("expected a CPU COUNT frontend"));
+    }
+    Ok(group)
+}
+
+fn finish_cpu(mut step: impl FnMut() -> Result<TaskStatus, Error>) -> Result<(), Error> {
+    loop {
+        match step()? {
+            TaskStatus::Continue | TaskStatus::Yield => continue,
+            TaskStatus::Finished => return Ok(()),
+            TaskStatus::Blocked(_) => return Err(Error::InvalidState("COUNT frontend parked")),
+            TaskStatus::Cancelled => return Err(Error::Cancelled),
+        }
+    }
+}
+
+pub(super) fn merge_partition(group: &TaskGroup<Types>, partition: usize) -> Result<(), Error> {
+    finish_cpu(|| group.task().run(&CPU_CONTEXT, partition))
+}
+
+pub(super) fn publish(group: &TaskGroup<Types>) -> Result<(), Error> {
+    if let Some(continuation) = group.continuation() {
+        finish_cpu(|| continuation.run(&CPU_CONTEXT))?;
+    }
+    Ok(())
+}
+
+pub(super) fn compile_read(
+    aggregate: &SharedSinkOp<Types>,
+    terminals: Arc<Terminals>,
+    outputs: usize,
+) -> Result<DataTasks, Error> {
+    let source = aggregate
+        .implicit_source()
+        .ok_or(Error::InvalidState("missing COUNT result source"))?;
+    let source = Arc::new(ResultSource {
+        inner: source,
+        terminals: terminals.clone(),
+    });
+    let output = Pipeline::new(
+        "hashagg-output",
+        vec![PipelineChannel::new(source, vec![])],
+        terminals,
+    );
+    let compiled = compile(&output, outputs).map_err(Error::Compile)?;
+    if !completion(&compiled)?.groups().is_empty() {
+        return Err(Error::InvalidState("unexpected native result frontend"));
+    }
+    DataTasks::new(&compiled, outputs)
+}
+
 pub(super) enum Stage {
     Building {
-        data: DataTask,
+        data: DataTasks,
         compiled: PipelineExec<Types>,
         aggregate: SharedSinkOp<Types>,
     },
     Sealed(PipelineExec<Types>, SharedSinkOp<Types>),
-    Reading(DataTask),
-    Piping(DataTask),
+    Reading(DataTasks),
+    Piping(DataTasks),
     Done,
 }
 
@@ -143,16 +226,7 @@ impl Stage {
         aggregate: SharedSinkOp<Types>,
         terminals: Arc<Terminals>,
     ) -> Result<Self, Error> {
-        let input = Pipeline::new(
-            "hashagg-input",
-            vec![PipelineChannel::new(terminals, vec![])],
-            aggregate.clone(),
-        );
-        let compiled = compile(&input, 1).map_err(Error::Compile)?;
-        if completion(&compiled)?.groups().len() != 1 {
-            return Err(Error::InvalidState("missing COUNT frontend"));
-        }
-        let data = DataTask::new(&compiled)?;
+        let (data, compiled) = compile_build(&aggregate, terminals, 1)?;
         Ok(Self::Building {
             data,
             compiled,
@@ -173,7 +247,7 @@ impl Stage {
         if !completion(&compiled)?.groups().is_empty() {
             return Err(Error::InvalidState("unexpected native transform frontend"));
         }
-        Ok(Self::Piping(DataTask::new(&compiled)?))
+        Ok(Self::Piping(DataTasks::new(&compiled, 1)?))
     }
 
     pub(super) fn seal(&mut self) -> Result<(), Error> {
@@ -193,50 +267,13 @@ impl Stage {
         let Self::Sealed(compiled, aggregate) = std::mem::replace(self, Self::Done) else {
             return Err(Error::InvalidState("COUNT frontend before build EOF"));
         };
-        // This is the original aggregate's compiled frontend. Its data tasks
-        // and any continuation must finish before requesting its implicit source.
-        for group in completion(&compiled)?.groups() {
-            if group.num_tasks() != 1
-                || group.task().hint().kind != TaskHintType::Cpu
-                || group
-                    .continuation()
-                    .is_some_and(|c| c.hint().kind != TaskHintType::Cpu)
-            {
-                return Err(Error::InvalidState("expected one CPU frontend task"));
-            }
-            let finish = |step: &mut dyn FnMut() -> Result<TaskStatus, Error>| loop {
-                match step()? {
-                    TaskStatus::Continue | TaskStatus::Yield => continue,
-                    TaskStatus::Finished => return Ok(()),
-                    TaskStatus::Blocked(_) => {
-                        return Err(Error::InvalidState("COUNT frontend parked"));
-                    }
-                    TaskStatus::Cancelled => return Err(Error::Cancelled),
-                }
-            };
-            finish(&mut || group.task().run(&CPU_CONTEXT, 0))?;
-            if let Some(cont) = group.continuation() {
-                finish(&mut || cont.run(&CPU_CONTEXT))?;
-            }
+        let frontend = frontend(&compiled)?;
+        if frontend.num_tasks() != 1 {
+            return Err(Error::InvalidState("expected one CPU frontend task"));
         }
-        let source = aggregate
-            .implicit_source()
-            .ok_or(Error::InvalidState("missing COUNT result source"))?;
-        let source = Arc::new(ResultSource {
-            inner: source,
-            terminals: terminals.clone(),
-        });
-        let output = Pipeline::new(
-            "hashagg-output",
-            vec![PipelineChannel::new(source, vec![])],
-            terminals,
-        );
-        let compiled = compile(&output, 1).map_err(Error::Compile)?;
-        if !completion(&compiled)?.groups().is_empty() {
-            return Err(Error::InvalidState("unexpected native result frontend"));
-        }
-        let data = DataTask::new(&compiled)?;
-        *self = Self::Reading(data);
+        merge_partition(frontend, 0)?;
+        publish(frontend)?;
+        *self = Self::Reading(compile_read(&aggregate, terminals, 1)?);
         Ok(())
     }
 }

@@ -19,6 +19,7 @@
 
 extern "C" {
 struct CountFragment;
+struct ParallelCountFragment;
 enum class CountExecution : uint32_t { Breaker, Local, Streaming };
 enum class CountKind : uint32_t { Rows, Null, Column, Distinct };
 struct CountCall
@@ -42,6 +43,26 @@ struct CountStats
 int scheduled_count_new(FlashCountHost, size_t, const BoundFlashType *, size_t, const size_t *, size_t,
                         const CountCall *, size_t, CountExecution, bool, bool (*)(void *), CountFragment **);
 int scheduled_count_offer(CountFragment *, const BoundFlashPage *);
+int scheduled_count_parallel_new(
+    FlashCountHost,
+    size_t,
+    const BoundFlashType *,
+    size_t,
+    const size_t *,
+    size_t,
+    const CountCall *,
+    size_t,
+    bool,
+    size_t,
+    size_t,
+    bool (*)(void *),
+    ParallelCountFragment **,
+    size_t *);
+int scheduled_count_parallel_offer(const ParallelCountFragment *, size_t, const BoundFlashPage *);
+int scheduled_count_parallel_merge(const ParallelCountFragment *, size_t);
+int scheduled_count_parallel_publish(const ParallelCountFragment *);
+int scheduled_count_parallel_read(const ParallelCountFragment *, size_t, CountPage *);
+void scheduled_count_parallel_drop(ParallelCountFragment *);
 int scheduled_count_transform(CountFragment *, const BoundFlashPage *);
 int scheduled_count_seal(CountFragment *);
 int scheduled_count_merge(CountFragment *);
@@ -126,6 +147,11 @@ struct Run
     bool pending_input = false;
     Names input_names;
     std::unique_ptr<CountFragment, decltype(&scheduled_count_drop)> fragment{nullptr, scheduled_count_drop};
+    std::unique_ptr<ParallelCountFragment, decltype(&scheduled_count_parallel_drop)> parallel_fragment{
+        nullptr,
+        scheduled_count_parallel_drop};
+    void * parallel_origin = nullptr;
+    size_t parallel_inputs = 0, parallel_outputs = 0;
     std::unique_ptr<void, decltype(&flash_count_slice_drop)> retained{nullptr, flash_count_slice_drop};
     std::unique_ptr<TiForthGroupedCount::RetainedTrackerChain> retained_native_origin;
     Block retained_native;

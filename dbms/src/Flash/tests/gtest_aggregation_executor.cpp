@@ -1705,6 +1705,59 @@ TEST_F(AggExecutorTestRunner, TiForthConcurrentCounts)
     }
 }
 
+TEST_F(AggExecutorTestRunner, TiForthBlockingCountBuildLanes)
+{
+    context.addMockTable(
+        {"test_db", "count_lanes"},
+        {{"k", TiDB::TP::TypeLongLong, false}},
+        {toVec<Int64>("k", {2, 8, 2, -1, 8, 2, 8, -1})});
+    context.addMockTable(
+        {"test_db", "count_empty_lanes"},
+        {{"k", TiDB::TP::TypeLongLong, false}},
+        {toVec<Int64>("k", {})});
+    auto grouped
+        = context.scan("test_db", "count_lanes").aggregation({Count(lit(Field(UInt64{1})))}, {col("k")}).build(context);
+    auto empty_grouped = context.scan("test_db", "count_empty_lanes")
+                             .aggregation({Count(lit(Field(UInt64{1})))}, {col("k")})
+                             .build(context);
+    auto empty_scalar
+        = context.scan("test_db", "count_empty_lanes").aggregation({Count(lit(Field(UInt64{1})))}, {}).build(context);
+    using Rows = std::vector<std::pair<Int64, UInt64>>;
+    const auto run = [&](tipb::DAGRequest & request, bool keyed, bool on, UInt64 lanes, const char * shape) {
+        const auto id = fmt::format("tiforth-count-{}-{}", shape, lanes);
+        DAGContext dag(request, id, lanes);
+        Context query = *context.context;
+        query.getClientInfo().current_query_id.clear();
+        query.setCurrentQueryId(id);
+        query.setSetting("enable_resource_control", Field(UInt64{1}));
+        query.setSetting("tiforth_enabled", Field(UInt64(on)));
+        TiFlashTestEnv::setUpTestContext(query, &dag, context.mockStorage(), TestType::EXECUTOR_TEST);
+        auto executor = queryExecute(query, true);
+        Rows rows;
+        executor
+            ->execute([&](const Block & block) {
+                for (size_t row = 0; row < block.rows(); ++row)
+                {
+                    const auto key = keyed ? block.getByPosition(1).column->getInt(row) : 0;
+                    rows.emplace_back(key, block.getByPosition(0).column->getUInt(row));
+                }
+            })
+            .verify();
+        std::sort(rows.begin(), rows.end());
+        return rows;
+    };
+    for (const bool on : {false, true})
+    {
+        for (const UInt64 lanes : {1, 2, 4})
+        {
+            SCOPED_TRACE(fmt::format("switch {}, lanes {}", on, lanes));
+            EXPECT_EQ(run(*grouped, true, on, lanes, "grouped"), (Rows{{-1, 2}, {2, 3}, {8, 3}}));
+            EXPECT_TRUE(run(*empty_grouped, true, on, lanes, "empty-grouped").empty());
+            EXPECT_EQ(run(*empty_scalar, false, on, lanes, "empty-scalar"), (Rows{{0, 0}}));
+        }
+    }
+}
+
 #undef WRAP_FOR_AGG_FAILPOINTS_START
 #undef WRAP_FOR_AGG_FAILPOINTS_END
 

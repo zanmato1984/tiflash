@@ -1,5 +1,6 @@
 #pragma once
 #include <Flash/Pipeline/Exec/PipelineExecBuilder.h>
+#include <Flash/Pipeline/Schedule/Events/Event.h>
 #include <Interpreters/Aggregator.h>
 #include <Interpreters/ExpressionActions.h>
 
@@ -41,7 +42,7 @@ bool bindTransform(
     bool local, bool streaming, bool final, const Block &, const Block &, const Names &, const AggregateDescriptions &,
     const std::unordered_map<String, TiDB::TiDBCollatorPtr> &, const KeyRefAggFuncMap &, const AggFuncRefKeyMap &);
 bool projectResult(PipelineExecutorContext &, PipelineExecGroupBuilder &, const ExpressionActionsPtr &);
-bool finishBuild(PipelineExecutorContext &, const AggregateContext *);
+bool finishBuild(PipelineExecutorContext &, const AggregateContext *, EventPtr * = nullptr);
 bool bindResult(
     PipelineExecutorContext &, PipelineExecGroupBuilder &, const String &, const AggregateContext *,
     const ExpressionActionsPtr &, bool & folded_projection);

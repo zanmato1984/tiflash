@@ -3,27 +3,30 @@
 #include <Common/Allocator.h>
 #include <Common/Exception.h>
 #include <Common/TiFlashException.h>
-#include <Flash/Coprocessor/AggregationInterpreterHelper.h>
-#include <Flash/Coprocessor/DAGContext.h>
-#include <Flash/Coprocessor/DAGCodec.h>
-#include <Flash/Coprocessor/DAGUtils.h>
 #include <DataTypes/DataTypeNullable.h>
-#include <TiDB/Schema/TiDB.h>
+#include <Flash/Coprocessor/AggregationInterpreterHelper.h>
+#include <Flash/Coprocessor/DAGCodec.h>
+#include <Flash/Coprocessor/DAGContext.h>
+#include <Flash/Coprocessor/DAGUtils.h>
 #include <Flash/Coprocessor/InterpreterUtils.h>
 #include <Flash/Executor/PipelineExecutorContext.h>
+#include <Flash/Pipeline/Schedule/Tasks/Impls/EventTask.h>
 #include <Interpreters/Context.h>
 #include <Interpreters/ExpressionActions.h>
 #include <Interpreters/ProcessList.h>
 #include <Operators/BlockInputStreamSourceOp.h>
+#include <TiDB/Schema/TiDB.h>
 #include <common/logger_useful.h>
 
-#include "../tiflash/RetainedTrackerChain.h"
-#include "../tiflash-bound/NativeBlock.h"
-#include "../tiflash-bound/RouteLog.h"
-#include "State.h"
-
+#include <new>
 #include <sstream>
 #include <unordered_set>
+#include <utility>
+
+#include "../tiflash-bound/NativeBlock.h"
+#include "../tiflash-bound/RouteLog.h"
+#include "../tiflash/RetainedTrackerChain.h"
+#include "State.h"
 
 namespace DB::TiForthCount
 {
@@ -233,6 +236,298 @@ public:
     }
 };
 
+#ifdef TIFORTH_SERVER_ADAPTER
+enum class CountWorker
+{
+    Build,
+    Merge,
+    Result
+};
+
+// This identifies the worker making a grant. The allocation retains that
+// identity when another worker or the query teardown releases it.
+thread_local size_t count_worker = 0;
+
+class CountWorkerScope
+{
+public:
+    CountWorkerScope(size_t lanes, CountWorker phase, size_t lane)
+        : previous(std::exchange(count_worker, 1 + lanes * static_cast<size_t>(phase) + lane))
+    {}
+    ~CountWorkerScope() { count_worker = previous; }
+    CountWorkerScope(const CountWorkerScope &) = delete;
+    CountWorkerScope & operator=(const CountWorkerScope &) = delete;
+
+private:
+    const size_t previous;
+};
+
+struct ParallelCountOrigin
+{
+    struct Charge
+    {
+        std::atomic<size_t> granted = 0;
+        std::atomic<size_t> refunded = 0;
+    };
+
+    ParallelCountOrigin(PipelineExecutorContext & exec_, const LoggerPtr & log_, size_t lanes_)
+        : tracker(exec_.getMemoryTracker())
+        , exec(exec_)
+        , log(log_)
+        , lanes(lanes_)
+        , charges(std::make_unique<Charge[]>(1 + 3 * lanes))
+    {}
+
+    MemoryTrackerPtr tracker;
+    const PipelineExecutorContext & exec;
+    const LoggerPtr log;
+    const size_t lanes;
+    std::unique_ptr<Charge[]> charges;
+    std::mutex error_mutex;
+    std::exception_ptr error;
+};
+
+struct CountGrant
+{
+    size_t worker;
+};
+
+size_t grantPrefix(size_t alignment)
+{
+    return std::max(alignment, sizeof(CountGrant));
+}
+
+int allocateParallel(
+    void * ptr,
+    size_t bytes,
+    size_t alignment,
+    size_t charge,
+    uint16_t,
+    uint16_t,
+    void ** out) noexcept
+{
+    auto & origin = **static_cast<std::shared_ptr<ParallelCountOrigin> *>(ptr);
+    try
+    {
+        const auto prefix = grantPrefix(alignment);
+        require(count_worker <= 3 * origin.lanes, "invalid COUNT memory worker");
+        require(
+            prefix <= std::numeric_limits<size_t>::max() - bytes
+                && charge <= static_cast<size_t>(std::numeric_limits<Int64>::max())
+                && prefix <= static_cast<size_t>(std::numeric_limits<Int64>::max()) - charge,
+            "invalid parallel COUNT allocation");
+        TemporarilyDisableMemoryTracker tls;
+        const auto charged = static_cast<Int64>(charge + prefix);
+        origin.tracker->alloc(charged);
+        try
+        {
+            auto * base = static_cast<char *>(
+                Allocator<false>().alloc(bytes + prefix, std::max(alignment, alignof(CountGrant))));
+            new (base) CountGrant{count_worker};
+            *out = base + prefix;
+        }
+        catch (...)
+        {
+            origin.tracker->free(charged);
+            throw;
+        }
+        origin.charges[count_worker].granted.fetch_add(charged, std::memory_order_relaxed);
+        return 0;
+    }
+    catch (...)
+    {
+        const auto error = std::current_exception();
+        {
+            std::lock_guard lock(origin.error_mutex);
+            if (!origin.error)
+                origin.error = error;
+        }
+        try
+        {
+            std::rethrow_exception(error);
+        }
+        catch (const TiFlashException & ex)
+        {
+            return ex.getError().is(Errors::Coprocessor::MemoryLimitExceeded) ? 1 : 2;
+        }
+        catch (...)
+        {
+            return 2;
+        }
+    }
+}
+
+void releaseParallel(
+    void * ptr,
+    void * data,
+    size_t bytes,
+    size_t alignment,
+    size_t charge,
+    uint16_t,
+    uint16_t) noexcept
+{
+    auto & origin = **static_cast<std::shared_ptr<ParallelCountOrigin> *>(ptr);
+    const auto prefix = grantPrefix(alignment);
+    auto * base = static_cast<char *>(data) - prefix;
+    const auto worker = reinterpret_cast<const CountGrant *>(base)->worker;
+    TemporarilyDisableMemoryTracker tls;
+    Allocator<false>().free(base, bytes + prefix);
+    const auto charged = static_cast<Int64>(charge + prefix);
+    origin.tracker->free(charged);
+    origin.charges[worker].refunded.fetch_add(charged, std::memory_order_relaxed);
+}
+
+bool cancelledParallel(void * ptr) noexcept
+{
+    return (*static_cast<std::shared_ptr<ParallelCountOrigin> *>(ptr))->exec.isCancelled();
+}
+
+void releaseParallelOrigin(void * ptr) noexcept
+{
+    std::unique_ptr<ParallelCountOrigin> origin(static_cast<ParallelCountOrigin *>(ptr));
+    static constexpr const char * phases[] = {"build", "merge", "result"};
+    try
+    {
+        for (size_t worker = 1; worker < 1 + 3 * origin->lanes; ++worker)
+        {
+            const auto granted = origin->charges[worker].granted.load(std::memory_order_relaxed);
+            if (granted)
+                LOG_TRACE(
+                    origin->log,
+                    "TiForth COUNT memory phase={} lane={} granted={} refunded={}",
+                    phases[(worker - 1) / origin->lanes],
+                    (worker - 1) % origin->lanes,
+                    granted,
+                    origin->charges[worker].refunded.load(std::memory_order_relaxed));
+        }
+    }
+    catch (...)
+    {}
+}
+
+void dropParallelHandle(void * ptr) noexcept
+{
+    delete static_cast<std::shared_ptr<ParallelCountOrigin> *>(ptr);
+}
+
+void checkParallel(const Run & run, int status)
+{
+    if (status == 0)
+        return;
+    std::exception_ptr error;
+    if (run.parallel_origin)
+    {
+        auto & origin = *static_cast<ParallelCountOrigin *>(run.parallel_origin);
+        std::lock_guard account(origin.error_mutex);
+        error = origin.error;
+    }
+    if (error)
+        std::rethrow_exception(error);
+    throw std::runtime_error("scheduled multi-lane COUNT failed");
+}
+
+class ParallelBuild final : public SinkOp
+{
+public:
+    ParallelBuild(PipelineExecutorContext & exec, const String & req, Run & run_, size_t lane_)
+        : SinkOp(exec, req)
+        , run(run_)
+        , lane(lane_)
+    {}
+
+    String getName() const override { return "TiForthCountBuildSinkOp"; }
+    bool isTiForthExecutor() const override { return true; }
+
+    OperatorStatus writeImpl(Block && block) override
+    {
+        const CountWorkerScope worker(run.parallel_inputs, CountWorker::Build, lane);
+        if (!block)
+        {
+            checkParallel(run, scheduled_count_parallel_offer(run.parallel_fragment.get(), lane, nullptr));
+            return OperatorStatus::FINISHED;
+        }
+        auto owner = std::make_unique<TiForthBound::NativePage>();
+        owner->block = std::move(block);
+        const auto page = owner->describe(run.input_names);
+        owner.release();
+        checkParallel(run, scheduled_count_parallel_offer(run.parallel_fragment.get(), lane, &page));
+        return OperatorStatus::NEED_INPUT;
+    }
+
+private:
+    Run & run;
+    const size_t lane;
+};
+
+class ParallelMergeTask final : public EventTask
+{
+public:
+    ParallelMergeTask(
+        PipelineExecutorContext & exec,
+        const String & req,
+        const EventPtr & event,
+        Run & run_,
+        size_t partition_)
+        : EventTask(exec, req, event)
+        , run(run_)
+        , partition(partition_)
+    {}
+
+protected:
+    ExecTaskStatus executeImpl() override
+    {
+        Poco::JSON::Object record;
+        record.set("host", "tiflash");
+        record.set("stmt", TiForthBound::routeStatement(run.ctx));
+        record.set("plan_id", run.bound_executor_id);
+        record.set("operator", "Aggregation");
+        record.set("engine", "tiforth");
+        record.set("switch", "on");
+        std::ostringstream line;
+        record.stringify(line);
+        LOG_INFO(run.ctx.getDAGContext()->log, "TiForth executor route {}", line.str());
+        const CountWorkerScope worker(run.parallel_inputs, CountWorker::Merge, partition);
+        checkParallel(run, scheduled_count_parallel_merge(run.parallel_fragment.get(), partition));
+        return ExecTaskStatus::FINISHED;
+    }
+
+private:
+    Run & run;
+    const size_t partition;
+};
+
+class ParallelMergeEvent final : public Event
+{
+public:
+    ParallelMergeEvent(PipelineExecutorContext & exec, const String & req, Run & run_)
+        : Event(exec, req)
+        , run(run_)
+    {}
+
+protected:
+    void scheduleImpl() override
+    {
+        for (size_t partition = 0; partition < run.parallel_outputs; ++partition)
+            addTask(
+                std::make_unique<ParallelMergeTask>(
+                    exec_context,
+                    log->identifier(),
+                    shared_from_this(),
+                    run,
+                    partition));
+    }
+
+    void finishImpl() override
+    {
+        if (!exec_context.isCancelled())
+            checkParallel(run, scheduled_count_parallel_publish(run.parallel_fragment.get()));
+    }
+
+private:
+    Run & run;
+};
+#endif
+
 bool isProjection(const ExpressionActionsPtr & actions)
 {
     return actions && !actions->getActions().empty()
@@ -283,6 +578,44 @@ ColumnPtr materialize(const BoundFlashOutput & input, const DataTypePtr & type, 
     }
     return result;
 }
+
+#ifdef TIFORTH_SERVER_ADAPTER
+class ParallelResult final : public SourceOp
+{
+public:
+    ParallelResult(PipelineExecutorContext & exec, const String & req, Run & run_, size_t lane_)
+        : SourceOp(exec, req)
+        , run(run_)
+        , lane(lane_)
+    {
+        header = run.aggregate_header;
+    }
+
+    String getName() const override { return "TiForthCountConvergentSourceOp"; }
+    bool isTiForthExecutor() const override { return true; }
+
+    OperatorStatus readImpl(Block & block) override
+    {
+        CountPage page{};
+        const CountWorkerScope worker(run.parallel_inputs, CountWorker::Result, lane);
+        const int status = scheduled_count_parallel_read(run.parallel_fragment.get(), lane, &page);
+        if (status == 3)
+            return OperatorStatus::HAS_OUTPUT;
+        checkParallel(run, status);
+        std::unique_ptr<void, decltype(&scheduled_count_drop_page)> owner(page.handle, scheduled_count_drop_page);
+        require(owner && page.rows && page.width == header.columns(), "invalid parallel COUNT result page");
+        Columns columns(page.width);
+        for (size_t slot = 0; slot < page.width; ++slot)
+            columns[slot] = materialize(page.columns[slot], header.getByPosition(slot).type, page.rows);
+        block = header.cloneWithColumns(std::move(columns));
+        return OperatorStatus::HAS_OUTPUT;
+    }
+
+private:
+    Run & run;
+    const size_t lane;
+};
+#endif
 
 class Result final : public SourceOp
 {
@@ -741,7 +1074,15 @@ bool installBuild(
     ++run->bind_attempts;
     run->bound_executor_id = executor_id;
     run->submitted_aggregations.push_back(agg.SerializeAsString());
-    if (group.concurrency() != 1)
+    const size_t build_lanes = group.concurrency();
+    bool parallel = false;
+#ifdef TIFORTH_SERVER_ADAPTER
+    parallel = build_lanes > 1 && !run->traced;
+#endif
+    const bool spill = ctx.getSettingsRef().max_bytes_before_external_group_by != 0
+        || ctx.getSettingsRef().auto_memory_revoke_trigger_threshold.get() > 0
+        || ctx.getDAGContext()->isInAutoSpillMode();
+    if (spill || (!parallel && build_lanes != 1))
     {
         Json rejection;
         rejection.set("host", "tiflash");
@@ -749,12 +1090,15 @@ bool installBuild(
         rejection.set("plan_id", executor_id);
         rejection.set("operator", "Aggregation");
         rejection.set("switch", "on");
-        rejection.set("reason", "F19");
+        rejection.set("reason", spill ? "F21" : "F19");
         rejection.set("code", 1235);
         std::ostringstream line;
         rejection.stringify(line);
         LOG_WARNING(log, "TiForth executor rejection {}", line.str());
-        verifyBinding(false, "a native concurrency that requires multiple build lanes");
+        verifyBinding(
+            false,
+            spill ? "native aggregation spill without a bound spill service"
+                  : "a native concurrency that requires multiple build lanes");
     }
     auto plan = bindPrepared(ctx, agg, CountExecution::Breaker, final, original_input, input_header,
         keys, aggregates, collators, key_ref_agg_func, agg_func_ref_key);
@@ -764,6 +1108,46 @@ bool installBuild(
         && removeNullable(input_header.getByPosition(plan.groups[0]).type)->getTypeId() == TypeIndex::Int64;
     if (projected_key)
         run->input_names.front() = group.getCurrentHeader().getByPosition(*projected_key).name;
+#ifdef TIFORTH_SERVER_ADAPTER
+    if (parallel)
+    {
+        auto origin = std::shared_ptr<ParallelCountOrigin>(
+            new ParallelCountOrigin(exec, log, build_lanes),
+            releaseParallelOrigin);
+        run->parallel_inputs = build_lanes;
+        // Keep an owner in C++ through initialization so a Rust bind error
+        // can still propagate the originating tracker exception.
+        auto * owner = new std::shared_ptr<ParallelCountOrigin>(origin);
+        run->parallel_origin = origin.get();
+        ParallelCountFragment * fragment = nullptr;
+        const auto status = scheduled_count_parallel_new(
+            {owner, allocateParallel, releaseParallel, dropParallelHandle},
+            ctx.getSettingsRef().max_block_size,
+            plan.fields.data(),
+            plan.fields.size(),
+            plan.groups.data(),
+            plan.groups.size(),
+            plan.calls.data(),
+            plan.calls.size(),
+            final,
+            build_lanes,
+            build_lanes,
+            cancelledParallel,
+            &fragment,
+            &run->parallel_outputs);
+        run->parallel_fragment.reset(fragment);
+        checkParallel(*run, status);
+        require(run->parallel_fragment && run->parallel_outputs, "missing multi-lane HashAgg");
+        run->route = Route::Selected;
+        run->aggregate = aggregate;
+        run->folded_input_projection = projected_key.has_value();
+        size_t lane = 0;
+        group.transform([&](auto & builder) {
+            builder.setSinkOp(std::make_unique<ParallelBuild>(exec, log->identifier(), *run, lane++));
+        });
+        return true;
+    }
+#endif
     const auto & tracker = exec.getMemoryTracker();
     auto origin = std::make_unique<Origin>(tracker, run->audit, exec, run->retain_page != 0);
     CountFragment * fragment = nullptr;
@@ -921,13 +1305,23 @@ bool bindTransform(
     return true;
 }
 
-bool finishBuild(PipelineExecutorContext & exec, const AggregateContext * aggregate)
+bool finishBuild(PipelineExecutorContext & exec, const AggregateContext * aggregate, EventPtr * event)
 {
     auto * run = bound(exec, aggregate);
     if (!run)
         return false;
     if (exec.isCancelled())
         return true;
+#ifdef TIFORTH_SERVER_ADAPTER
+    if (run->parallel_fragment)
+    {
+        require(event, "multi-lane COUNT needs a native merge event");
+        *event = std::make_shared<ParallelMergeEvent>(exec, run->ctx.getDAGContext()->log->identifier(), *run);
+        return true;
+    }
+#else
+    static_cast<void>(event);
+#endif
     require(run->seals == 1 && run->fragment, "build-complete event before native EOF");
     checkBridge(*run, scheduled_count_merge(run->fragment.get()), "frontend");
     ++run->merges;
@@ -947,6 +1341,16 @@ bool bindResult(
     auto * run = bound(exec, aggregate);
     if (!run)
         return false;
+#ifdef TIFORTH_SERVER_ADAPTER
+    if (run->parallel_fragment)
+    {
+        require(group.empty(), "unexpected input before COUNT convergence");
+        run->folded_result_projection = folded_projection = false;
+        for (size_t lane = 0; lane < run->parallel_outputs; ++lane)
+            group.addConcurrency(std::make_unique<ParallelResult>(exec, req, *run, lane));
+        return true;
+    }
+#endif
     require(run->merges == 1 && run->fragment && group.empty(), "convergence before merge");
     auto source = std::make_unique<Result>(exec, req, *run);
     run->folded_result_projection = folded_projection = source->project(actions);
