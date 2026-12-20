@@ -1126,14 +1126,26 @@ std::vector<CountCall> bindAggregates(
         {
             verifyBinding(!expr.has_distinct() && expr.children_size() == 1 && expr.children(0).tp() == tipb::ColumnRef,
                 "an aggregate other than COUNT or a projected group");
-            const auto slot = decodeDAGInt64(expr.children(0).val());
-            verifyBinding(slot >= 0 && size_t(slot) < original_input.columns(), "an invalid FIRST_ROW slot");
-            const auto & group = original_input.getByPosition(slot).name;
-            const auto alias_name = native_name ? *native_name : genFuncString("first_row", {group}, {nullptr});
+            String alias_name;
+            if (native_name)
+            {
+                // Native analysis proves this alias by comparing resolved
+                // arguments. The input pipeline can reorder protobuf slots.
+                alias_name = *native_name;
+            }
+            else
+            {
+                const auto slot = decodeDAGInt64(expr.children(0).val());
+                verifyBinding(slot >= 0 && size_t(slot) < original_input.columns(), "an invalid FIRST_ROW slot");
+                const auto & group = original_input.getByPosition(slot).name;
+                alias_name = genFuncString("first_row", {group}, {nullptr});
+                const auto alias = aliases.find(alias_name);
+                verifyBinding(alias != aliases.end() && alias->second == group,
+                    "FIRST_ROW on a different expression from the native grouping key");
+            }
             const auto alias = aliases.find(alias_name);
-            verifyBinding(alias != aliases.end() && alias->second == group
-                    && std::find(keys.begin(), keys.end(), group) != keys.end(),
-                "FIRST_ROW on a different expression from the native grouping key");
+            verifyBinding(alias != aliases.end() && std::find(keys.begin(), keys.end(), alias->second) != keys.end(),
+                "a FIRST_ROW alias without its native grouping key");
             used_aliases.insert(alias_name);
             continue;
         }
