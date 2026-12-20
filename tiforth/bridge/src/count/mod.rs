@@ -30,7 +30,7 @@ use tiforth_functions::{
 use tiforth_memory::{HostMemory, MemoryError};
 use tiforth_operator::{
     aggregate::AggregateError,
-    hash_agg::{HashAgg, HashAggColumn, HashAggOutput, HashAggPlan},
+    hash_agg::{HashAgg, HashAggColumn, HashAggCompletion, HashAggOutput, HashAggPlan},
     scalar_agg::{ScalarAgg, ScalarAggEmptyInput, ScalarAggPlan},
 };
 use tiforth_types::{LogicalField, LogicalSchema, SqlKind, mysql::FieldPurpose};
@@ -310,7 +310,10 @@ pub unsafe extern "C" fn scheduled_count_drop_zone(zone: *mut CountZone) {
 }
 
 enum CountOperator {
-    Breaker(SharedSinkOp<Types>),
+    Breaker {
+        sink: SharedSinkOp<Types>,
+        completion: Option<HashAggCompletion>,
+    },
     Pipe(SharedPipeOp<Types>),
 }
 
@@ -434,7 +437,13 @@ unsafe fn bind_count(
         )?;
         let outputs = bound.output_tasks();
         let sink = bound.sink_with_cancel::<Types>(memory.clone(), check)?;
-        (CountOperator::Breaker(sink), outputs)
+        (
+            CountOperator::Breaker {
+                sink,
+                completion: None,
+            },
+            outputs,
+        )
     } else {
         let bound = HashAgg::bind(
             schema.clone(),
@@ -453,8 +462,9 @@ unsafe fn bind_count(
             0 => {
                 let bound = bound.with_merge_tasks(merge_lanes);
                 let outputs = bound.output_tasks();
-                let sink = bound.sink_with_cancel::<Types>(memory.clone(), check)?;
-                (CountOperator::Breaker(sink), outputs)
+                let (sink, completion) =
+                    bound.sink_with_completion::<Types>(memory.clone(), check)?;
+                (CountOperator::Breaker { sink, completion }, outputs)
             }
             1 => {
                 let pipe = bound.local_partition::<Types>(0, memory.clone(), check)?;
@@ -520,7 +530,7 @@ pub unsafe extern "C" fn scheduled_count_new(
         };
         let terminals = Arc::new(Terminals::new(1, 1));
         let stage = match operator {
-            CountOperator::Breaker(sink) => Stage::new(sink, terminals.clone())?,
+            CountOperator::Breaker { sink, .. } => Stage::new(sink, terminals.clone())?,
             CountOperator::Pipe(pipe) => Stage::new_pipe(pipe, terminals.clone())?,
         };
         let fragment = Box::new(Fragment {

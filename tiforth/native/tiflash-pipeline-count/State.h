@@ -67,6 +67,7 @@ int scheduled_count_parallel_new(
     size_t *);
 int scheduled_count_parallel_offer(const ParallelCountFragment *, size_t, const BoundFlashPage *);
 int scheduled_count_parallel_merge(const ParallelCountFragment *, size_t);
+int scheduled_count_parallel_complete_compact(const ParallelCountFragment *, bool *);
 int scheduled_count_parallel_publish(const ParallelCountFragment *);
 int scheduled_count_parallel_read(const ParallelCountFragment *, size_t, CountPage *);
 void scheduled_count_parallel_drop(ParallelCountFragment *);

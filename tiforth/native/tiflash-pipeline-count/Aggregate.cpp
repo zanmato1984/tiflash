@@ -473,6 +473,23 @@ private:
     const size_t lane;
 };
 
+void recordParallelMerge(const Run & run)
+{
+    const auto & log = run.ctx.getDAGContext()->log;
+    if (!log->is(Poco::Message::PRIO_INFORMATION))
+        return;
+    Poco::JSON::Object record;
+    record.set("host", "tiflash");
+    record.set("stmt", TiForthBound::routeStatement(run.ctx));
+    record.set("plan_id", run.bound_executor_id);
+    record.set("operator", "Aggregation");
+    record.set("engine", "tiforth");
+    record.set("switch", "on");
+    std::ostringstream line;
+    record.stringify(line);
+    LOG_INFO(log, "TiForth executor route {}", line.str());
+}
+
 class ParallelMergeTask final : public EventTask
 {
 public:
@@ -490,16 +507,7 @@ public:
 protected:
     ExecTaskStatus executeImpl() override
     {
-        Poco::JSON::Object record;
-        record.set("host", "tiflash");
-        record.set("stmt", TiForthBound::routeStatement(run.ctx));
-        record.set("plan_id", run.bound_executor_id);
-        record.set("operator", "Aggregation");
-        record.set("engine", "tiforth");
-        record.set("switch", "on");
-        std::ostringstream line;
-        record.stringify(line);
-        LOG_INFO(run.ctx.getDAGContext()->log, "TiForth executor route {}", line.str());
+        recordParallelMerge(run);
         const CountWorkerScope worker(run.parallel_inputs, CountWorker::Merge, partition);
         checkParallel(run, scheduled_count_parallel_merge(run.parallel_fragment.get(), partition));
         return ExecTaskStatus::FINISHED;
@@ -1583,6 +1591,15 @@ bool finishBuild(PipelineExecutorContext & exec, const AggregateContext * aggreg
 #ifdef TIFORTH_SERVER_ADAPTER
     if (run->parallel_fragment)
     {
+        const CountWorkerScope worker(run->parallel_inputs, CountWorker::Merge, 0);
+        bool compact = false;
+        checkParallel(*run, scheduled_count_parallel_complete_compact(run->parallel_fragment.get(), &compact));
+        if (compact)
+        {
+            run->parallel_outputs = 1;
+            recordParallelMerge(*run);
+            return true;
+        }
         require(event, "multi-lane COUNT needs a native merge event");
         *event = std::make_shared<ParallelMergeEvent>(exec, run->ctx.getDAGContext()->log->identifier(), *run);
         return true;
