@@ -1,0 +1,20 @@
+//! TiForth’s native TiFlash bridge.
+#![deny(clippy::disallowed_methods, clippy::disallowed_types)]
+
+mod arrays;
+mod bound;
+mod count;
+mod dag;
+mod integer_input;
+mod locate;
+mod memory;
+mod native_error;
+mod native_host;
+mod native_type;
+mod projection;
+mod retained_count;
+mod selection;
+
+fn invalid(message: impl std::fmt::Display) -> arrow_schema::ArrowError {
+    arrow_schema::ArrowError::ComputeError(message.to_string())
+}
