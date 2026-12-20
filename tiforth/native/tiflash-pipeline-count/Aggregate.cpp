@@ -290,6 +290,7 @@ struct ParallelCountOrigin
 struct CountGrant
 {
     size_t worker;
+    size_t prefix;
 };
 
 size_t grantPrefix(size_t alignment)
@@ -323,8 +324,9 @@ int allocateParallel(
         {
             auto * base = static_cast<char *>(
                 Allocator<false>().alloc(bytes + prefix, std::max(alignment, alignof(CountGrant))));
-            new (base) CountGrant{count_worker};
-            *out = base + prefix;
+            auto * data = base + prefix;
+            new (data - sizeof(CountGrant)) CountGrant{count_worker, prefix};
+            *out = data;
         }
         catch (...)
         {
@@ -361,20 +363,19 @@ void releaseParallel(
     void * ptr,
     void * data,
     size_t bytes,
-    size_t alignment,
     size_t charge,
     uint16_t,
     uint16_t) noexcept
 {
     auto & origin = **static_cast<std::shared_ptr<ParallelCountOrigin> *>(ptr);
-    const auto prefix = grantPrefix(alignment);
-    auto * base = static_cast<char *>(data) - prefix;
-    const auto worker = reinterpret_cast<const CountGrant *>(base)->worker;
+    auto * payload = static_cast<char *>(data);
+    const auto grant = *reinterpret_cast<const CountGrant *>(payload - sizeof(CountGrant));
+    auto * base = payload - grant.prefix;
     TemporarilyDisableMemoryTracker tls;
-    Allocator<false>().free(base, bytes + prefix);
-    const auto charged = static_cast<Int64>(charge + prefix);
+    Allocator<false>().free(base, bytes + grant.prefix);
+    const auto charged = static_cast<Int64>(charge + grant.prefix);
     origin.tracker->free(charged);
-    origin.charges[worker].refunded.fetch_add(charged, std::memory_order_relaxed);
+    origin.charges[grant.worker].refunded.fetch_add(charged, std::memory_order_relaxed);
 }
 
 bool cancelledParallel(void * ptr) noexcept
