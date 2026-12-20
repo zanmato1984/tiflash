@@ -67,11 +67,14 @@ impl Sink {
     };
 }
 fn display(condition: ReportedCondition<'_>) -> Result<Vec<u8>, KernelError> {
+    let [limit, actual] = condition.template.signed_args;
     if condition.template.template_id == 1406
         && condition.template.mysql_code == 1406
         && condition.template.sqlstate == *b"22001"
+        && condition.byte_args.is_empty()
+        && limit >= 0
+        && limit < actual
     {
-        let [limit, actual] = condition.template.signed_args;
         return Ok(format!("Data Too Long, field len {limit}, data len {actual}").into_bytes());
     }
     if let Some(integer) = IntegerCondition::from_report(condition) {
@@ -481,6 +484,30 @@ mod tests {
                 byte_args: &[],
             };
             assert_eq!(display(condition).unwrap(), expected.as_bytes());
+        }
+    }
+
+    #[test]
+    fn rejects_inconsistent_data_too_long_arguments() {
+        for (signed_args, byte_args) in [
+            ([-1, 26], &[][..]),
+            ([26, 26], &[][..]),
+            ([27, 26], &[][..]),
+            ([21, 26], &[b"unexpected".as_slice()][..]),
+        ] {
+            let condition = ReportedCondition {
+                template: tiforth_types::statement::SqlCondition {
+                    mysql_code: 1406,
+                    sqlstate: *b"22001",
+                    template_id: 1406,
+                    signed_args,
+                },
+                byte_args,
+            };
+            assert!(matches!(
+                display(condition),
+                Err(KernelError::DiagnosticSink)
+            ));
         }
     }
 
