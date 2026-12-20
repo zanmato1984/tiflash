@@ -248,6 +248,7 @@ struct NativeInput {
     schema: Arc<Schema>,
     fsp: Box<[u8]>,
     memory: HostMemory,
+    fit_decimal_results: bool,
 }
 
 impl NativeInput {
@@ -367,6 +368,9 @@ unsafe fn bind_count(
         .iter()
         .map(|call| unsafe { call.resolve(mode) })
         .collect::<Result<Vec<_>, _>>()?;
+    let fit_decimal_results = calls
+        .iter()
+        .any(|call| matches!(call, AggregateCall::Decimal(_)));
     let outputs = output_groups
         .iter()
         .copied()
@@ -489,6 +493,7 @@ unsafe fn bind_count(
             schema,
             fsp: input_fsp,
             memory,
+            fit_decimal_results,
         },
         operator,
         outputs,
@@ -696,7 +701,7 @@ pub unsafe extern "C" fn scheduled_count_read(fragment: &mut Fragment, page: &mu
                             .ok_or(Error::InvalidState("output parked without a page"))?;
                         (batch, output.eof)
                     };
-                    export_page(page, batch, eof_after)?;
+                    export_page(page, batch, eof_after, &fragment.input)?;
                     return Ok(0);
                 }
             }
@@ -704,7 +709,17 @@ pub unsafe extern "C" fn scheduled_count_read(fragment: &mut Fragment, page: &mu
     })
 }
 
-fn export_page(page: &mut Page, batch: Batch, eof_after: bool) -> Result<(), Error> {
+fn export_page(
+    page: &mut Page,
+    batch: Batch,
+    eof_after: bool,
+    input: &NativeInput,
+) -> Result<(), Error> {
+    let batch = if input.fit_decimal_results {
+        Arc::new(arrays::fit_aggregate_decimals(&batch, &input.memory)?)
+    } else {
+        batch
+    };
     let columns = batch
         .columns()
         .iter()

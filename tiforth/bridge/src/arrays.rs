@@ -3,20 +3,23 @@
 use crate::native_error::{NativeError, slice};
 use arrow_array::{
     Array, ArrayRef, ArrowPrimitiveType, BinaryArray, BooleanArray, DurationNanosecondArray,
-    Float32Array, ListArray, NullArray, PrimitiveArray, RecordBatch, RecordBatchOptions,
-    StructArray, UInt8Array, UInt64Array,
+    FixedSizeBinaryArray, Float32Array, ListArray, NullArray, PrimitiveArray, RecordBatch,
+    RecordBatchOptions, StructArray, UInt8Array, UInt64Array,
     types::{
-        Decimal128Type, Decimal256Type, Float32Type, Float64Type, Int8Type, Int16Type, Int32Type,
-        Int64Type, UInt8Type, UInt16Type, UInt32Type, UInt64Type,
+        Decimal128Type, Decimal256Type, DecimalType, Float32Type, Float64Type, Int8Type, Int16Type,
+        Int32Type, Int64Type, UInt8Type, UInt16Type, UInt32Type, UInt64Type,
     },
 };
 use arrow_buffer::{BooleanBuffer, Buffer, NullBuffer, OffsetBuffer, ScalarBuffer, i256};
-use arrow_schema::{DataType, SchemaRef, TimeUnit};
+use arrow_schema::{DataType, Schema, SchemaRef, TimeUnit};
 use std::{ffi::c_void, ptr::NonNull, sync::Arc};
 use tiforth_memory::{
     BitmapLayout, HostMemory, RetainedLayout, ScalarLayout, SiteId, freeze_allocation,
 };
-use tiforth_types::{DateTimeValue, IntegerStorage, IntegerWord, with_integer_storage};
+use tiforth_types::{
+    DateTimeValue, DecimalIntermediate, DecimalIntermediateLayout, IntegerStorage, IntegerWord,
+    with_integer_storage,
+};
 
 // Host sites of the converting integer handoff (#bootstrap:#130). TiFlash
 // stores every integer at its declared width and the bridge borrows it. A
@@ -360,6 +363,97 @@ pub struct Output {
     bit_offset: usize,
     valid_offset: usize,
 }
+/// Fit aggregate working decimals only when they leave TiForth. Internal
+/// grouping, merge and spill preserve the original state layout.
+pub(crate) fn fit_aggregate_decimals(
+    batch: &RecordBatch,
+    memory: &HostMemory,
+) -> Result<RecordBatch, NativeError> {
+    let mut fields = Vec::with_capacity(batch.num_columns());
+    let mut columns = Vec::with_capacity(batch.num_columns());
+    for (field, column) in batch.schema_ref().fields().iter().zip(batch.columns()) {
+        let Some((layout, ty)) =
+            DecimalIntermediateLayout::from_arrow_field(field).map_err(NativeError::transport)?
+        else {
+            fields.push(field.clone());
+            columns.push(column.clone());
+            continue;
+        };
+        let output = ty
+            .arrow_field(field.name(), field.is_nullable())
+            .map_err(NativeError::transport)?;
+        let values = column
+            .as_any()
+            .downcast_ref::<FixedSizeBinaryArray>()
+            .ok_or_else(|| NativeError::transport("working DECIMAL result is not fixed-width"))?;
+        let column = match *output.data_type() {
+            DataType::Decimal128(precision, scale) => fit_decimal::<Decimal128Type>(
+                values,
+                layout,
+                memory,
+                precision,
+                scale,
+                i256::to_i128,
+            )?,
+            DataType::Decimal256(precision, scale) => {
+                fit_decimal::<Decimal256Type>(values, layout, memory, precision, scale, Some)?
+            }
+            _ => {
+                return Err(NativeError::transport(
+                    "working DECIMAL has a non-DECIMAL declaration",
+                ));
+            }
+        };
+        fields.push(Arc::new(output));
+        columns.push(column);
+    }
+    let schema = Schema::new_with_metadata(fields, batch.schema_ref().metadata().clone());
+    RecordBatch::try_new(Arc::new(schema), columns).map_err(NativeError::transport)
+}
+
+fn fit_decimal<T: DecimalType>(
+    values: &FixedSizeBinaryArray,
+    layout: DecimalIntermediateLayout,
+    memory: &HostMemory,
+    precision: u8,
+    scale: i8,
+    fit: impl Fn(i256) -> Option<T::Native>,
+) -> Result<ArrayRef, NativeError> {
+    let sql_scale = u8::try_from(scale).map_err(NativeError::transport)?;
+    let (stored, failure) = ScalarLayout::<T::Native>::try_new(values.len(), 0)
+        .and_then(|layout_storage| {
+            layout_storage.try_collect(
+                memory,
+                SiteId::host(0x5185),
+                (0..values.len()).map(|row| {
+                    if values.is_null(row) {
+                        return Ok(T::Native::default());
+                    }
+                    let decimal = DecimalIntermediate::decode(values.value(row), layout)
+                        .map_err(NativeError::transport)?;
+                    let rounded = decimal
+                        .round_half_up(sql_scale)
+                        .map_err(NativeError::transport)?;
+                    let coefficient = rounded.coefficient().map_err(NativeError::transport)?;
+                    fit(coefficient).ok_or_else(|| {
+                        NativeError::transport("DECIMAL coefficient exceeds native storage")
+                    })
+                }),
+            )
+        })
+        .map_err(NativeError::memory)?;
+    if let Some((_, error)) = failure {
+        return Err(error);
+    }
+    let array = PrimitiveArray::<T>::new(stored.freeze(), values.nulls().cloned())
+        .with_precision_and_scale(precision, scale)
+        .map_err(NativeError::transport)?;
+    array
+        .validate_decimal_precision(precision)
+        .map_err(NativeError::transport)?;
+    Ok(Arc::new(array))
+}
+
 fn primitive_values<T: ArrowPrimitiveType>(array: &ArrayRef) -> *const c_void {
     array
         .as_any()
@@ -636,6 +730,41 @@ mod tests {
             assert_eq!(output(batch.column(slot)).unwrap().kind, kind);
         }
         drop(batch);
+        assert_eq!(host.stats().live_bytes, 0);
+    }
+
+    #[test]
+    fn aggregate_working_decimals_are_fitted_at_the_declared_scale() {
+        use arrow_array::builder::FixedSizeBinaryBuilder;
+        use tiforth_types::{SqlKind, SqlType};
+
+        let layout = DecimalIntermediateLayout::Words;
+        let ty = SqlType::new(SqlKind::Decimal {
+            precision: 41,
+            scale: 2,
+        })
+        .unwrap();
+        let field = layout.arrow_field("sum", true, ty).unwrap();
+        let mut values = FixedSizeBinaryBuilder::new(DecimalIntermediate::WIDTH as i32);
+        let coefficient = i256::from_i128(-18_446_744_073_709_551_616_125);
+        let intermediate = DecimalIntermediate::from_fitted(coefficient, 3, layout).unwrap();
+        values.append_value(intermediate.encode()).unwrap();
+        values.append_null();
+        let batch = RecordBatch::try_new(
+            Arc::new(Schema::new(vec![field])),
+            vec![Arc::new(values.finish())],
+        )
+        .unwrap();
+        let host = TestHost::new(1 << 20);
+        let native = fit_aggregate_decimals(&batch, &host.memory()).unwrap();
+        let values = native.column(0).as_primitive::<Decimal256Type>();
+        assert_eq!(values.data_type(), &DataType::Decimal256(41, 2));
+        assert_eq!(
+            values.value(0),
+            i256::from_i128(-1_844_674_407_370_955_161_613)
+        );
+        assert!(values.is_null(1));
+        drop(native);
         assert_eq!(host.stats().live_bytes, 0);
     }
 

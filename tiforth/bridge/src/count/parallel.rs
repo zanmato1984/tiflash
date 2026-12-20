@@ -170,7 +170,7 @@ impl ParallelFragment {
                             .ok_or(Error::InvalidState("COUNT output parked without a page"))?;
                         (batch, terminal.eof)
                     };
-                    export_page(page, batch, eof_after)?;
+                    export_page(page, batch, eof_after, &self.input)?;
                     return Ok(0);
                 }
             }
@@ -294,6 +294,7 @@ mod tests {
             schema: schema.clone(),
             fsp: Box::new([0]),
             memory: memory.clone(),
+            fit_decimal_results: false,
         };
         let fields = [LogicalField {
             id: 0,
