@@ -856,6 +856,10 @@ std::optional<BoundFlashType> nativeType(const DataTypePtr & type)
         case TypeIndex::Int32: case TypeIndex::UInt32: tp = TiDB::TypeLong; break;
         case TypeIndex::Int64: case TypeIndex::UInt64: tp = TiDB::TypeLongLong; break;
         case TypeIndex::Float64: tp = TiDB::TypeDouble; break;
+        case TypeIndex::String:
+            // COUNT reads only validity. The key binder owns collation for
+            // operations that compare string values.
+            return BoundFlashType{TiDB::TypeVarString, flags, -1, 0, 63, 0};
         case TypeIndex::Nothing: tp = TiDB::TypeNull; break;
         default: return {};
     }
