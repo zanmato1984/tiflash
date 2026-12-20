@@ -1,0 +1,33 @@
+[package]
+name = "tiforth-tiflash"
+version = "0.0.0"
+edition = "2024"
+rust-version = "1.94"
+publish = false
+
+[lib]
+crate-type = ["cdylib"]
+
+[workspace]
+
+[dependencies]
+arrow-array = "=60.2.0"
+arrow-buffer = "=60.2.0"
+arrow-schema = "=60.2.0"
+broken-pipeline = { git = "https://github.com/zanmato1984/broken-pipeline-rs", rev = "061e559f884692b659a2539853acefb4359b06b8" }
+tiforth-collation = { path = "../source/crates/tiforth-collation" }
+tiforth-expression = { path = "../source/crates/tiforth-expression" }
+tiforth-functions = { path = "../source/crates/tiforth-functions" }
+tiforth-host-binding = { path = "../source/crates/tiforth-host-binding" }
+tiforth-pipeline = { path = "../source/crates/tiforth-pipeline" }
+tiforth-memory = { path = "../source/crates/tiforth-memory" }
+tiforth-operator = { path = "../source/crates/tiforth-operator" }
+tiforth-types = { path = "../source/crates/tiforth-types" }
+bytes = "=1.12.2"
+
+[dev-dependencies]
+tiforth-test-host = { path = "../source/test-support/host-memory" }
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
