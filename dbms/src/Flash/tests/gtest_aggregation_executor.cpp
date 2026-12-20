@@ -15,6 +15,7 @@
 #include <Core/BlockUtils.h>
 #include <DataTypes/DataTypeString.h>
 #include <Flash/Coprocessor/AggregationInterpreterHelper.h>
+#include <Flash/executeQuery.h>
 #include <Interpreters/Context.h>
 #include <TestUtils/ColumnGenerator.h>
 #include <TestUtils/ExecutorTestUtils.h>
@@ -22,6 +23,8 @@
 #include <TiDB/Decode/TypeMapping.h>
 
 #include <array>
+#include <cstdlib>
+#include <future>
 
 namespace DB
 {
@@ -49,6 +52,13 @@ class AggExecutorTestRunner : public ExecutorTest
 {
 public:
     ~AggExecutorTestRunner() override = default;
+
+    std::vector<bool> tiforthTestModes() const
+    {
+        if (std::getenv("TIFLASH_TEST_TIFORTH"))
+            return {static_cast<bool>(context.context->getSettingsRef().tiforth_enabled)};
+        return {false, true};
+    }
 
     void initializeContext() override
     {
@@ -1658,6 +1668,73 @@ try
     WRAP_FOR_TEST_END
 }
 CATCH
+
+TEST_F(AggExecutorTestRunner, TiForthRawCountInFinalMode)
+{
+    auto request = context.scan("test_db", "test_table")
+                       .aggregation({Count(col("s1"))}, {})
+                       .build(context);
+    const DAGRequest dag(request.get());
+    const auto & root = dag.rootExecutor();
+    ASSERT_TRUE(root.has_aggregation());
+    ASSERT_EQ(root.aggregation().agg_func_size(), 1);
+    const auto & count = root.aggregation().agg_func(0);
+    EXPECT_EQ(count.tp(), tipb::Count);
+    EXPECT_EQ(count.aggfuncmode(), tipb::AggFunctionMode::FinalMode);
+    ASSERT_EQ(count.children_size(), 1);
+    EXPECT_EQ(count.children(0).tp(), tipb::ColumnRef);
+    const ColumnsWithTypeAndName expected{toVec<UInt64>({3})};
+    context.context->setSetting("enable_resource_control", Field(UInt64{1}));
+    for (const bool on : tiforthTestModes())
+    {
+        context.context->setSetting("tiforth_enabled", Field(UInt64(on)));
+        ASSERT_COLUMNS_EQ_R(executeStreams(request, 1), expected);
+    }
+}
+
+TEST_F(AggExecutorTestRunner, TiForthConcurrentCounts)
+{
+    auto all = context.scan("test_db", "test_table")
+                   .aggregation({Count(lit(Field(UInt64{1})))}, {})
+                   .build(context);
+    auto nulls = context.scan("test_db", "test_table")
+                     .aggregation({Count(lit(Field()))}, {})
+                     .build(context);
+
+    for (const bool on : tiforthTestModes())
+    {
+        DAGContext first_dag(*all, "tiforth-count-all", 1);
+        DAGContext second_dag(*nulls, "tiforth-count-nulls", 1);
+        Context first = *context.context;
+        Context second = *context.context;
+        const auto setup = [&](Context & query, DAGContext & dag, const char * id) {
+            query.getClientInfo().current_query_id.clear();
+            query.setCurrentQueryId(id);
+            query.setSetting("enable_resource_control", Field(UInt64{1}));
+            query.setSetting("tiforth_enabled", Field(UInt64(on)));
+            TiFlashTestEnv::setUpTestContext(query, &dag, context.mockStorage(), TestType::EXECUTOR_TEST);
+        };
+        setup(first, first_dag, "tiforth-count-all");
+        setup(second, second_dag, "tiforth-count-nulls");
+        // Both query registrations are alive before either executor runs.
+        auto first_executor = queryExecute(first, true);
+        auto second_executor = queryExecute(second, true);
+        const auto count = [](QueryExecutor & executor) {
+            size_t rows = 0;
+            UInt64 value = 0;
+            executor.execute([&](const Block & block) {
+                rows += block.rows();
+                for (size_t i = 0; i < block.rows(); ++i)
+                    value += block.getByPosition(0).column->getUInt(i);
+            }).verify();
+            return std::pair{rows, value};
+        };
+        auto first_result = std::async(std::launch::async, count, std::ref(*first_executor));
+        auto second_result = std::async(std::launch::async, count, std::ref(*second_executor));
+        EXPECT_EQ(first_result.get(), (std::pair<size_t, UInt64>{1, 3}));
+        EXPECT_EQ(second_result.get(), (std::pair<size_t, UInt64>{1, 0}));
+    }
+}
 
 #undef WRAP_FOR_AGG_FAILPOINTS_START
 #undef WRAP_FOR_AGG_FAILPOINTS_END

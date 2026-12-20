@@ -180,7 +180,16 @@ void TiFlashTestEnv::addGlobalContext(
 
 ContextPtr TiFlashTestEnv::getContext()
 {
-    return getContext({});
+    auto context = getContext({});
+    // A suite can repeat its original fixtures under either setting.
+    // Individual tests can still set the profile field on their own Context.
+    if (const char * value = getenv("TIFLASH_TEST_TIFORTH"))
+    {
+        const std::string_view setting(value);
+        RUNTIME_CHECK(setting == "on" || setting == "off");
+        context->setSetting("tiforth_enabled", Field(UInt64(setting == "on")));
+    }
+    return context;
 }
 
 ContextPtr TiFlashTestEnv::getContext(const DB::Settings & settings, Strings testdata_path)
