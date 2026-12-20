@@ -450,7 +450,7 @@ mod tests {
         let mut field = bigint(0);
         for (code, expected_origin, expected_text) in [
             (8, "host_adapter", "missing output"),
-            (246, "tiforth_catalog_decline", "field type code 246"),
+            (247, "tiforth_catalog_decline", "field type code 247"),
         ] {
             field.tp = code;
             let mut failure: Option<(u16, String, String, String)> = None;
