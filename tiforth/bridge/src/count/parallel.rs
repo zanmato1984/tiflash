@@ -9,6 +9,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use broken_pipeline::{PipelineExec, SharedSinkOp, TaskStatus, traits::arrow::Batch};
+use tiforth_operator::hash_agg::HashAggCompletion;
 
 use super::driver::{self, DataTasks};
 use super::{
@@ -23,6 +24,7 @@ pub struct ParallelFragment {
     build: DataTasks,
     compiled: PipelineExec<Types>,
     aggregate: SharedSinkOp<Types>,
+    completion: Option<HashAggCompletion>,
     // One driver per lane. The host scheduler never re-enters a lane.
     sealed: Box<[AtomicBool]>,
     merged: Box<[AtomicBool]>,
@@ -39,6 +41,7 @@ impl ParallelFragment {
     fn new(
         input: NativeInput,
         aggregate: SharedSinkOp<Types>,
+        completion: Option<HashAggCompletion>,
         lanes: usize,
         outputs: usize,
     ) -> Result<Self, Error> {
@@ -56,6 +59,7 @@ impl ParallelFragment {
             build,
             compiled,
             aggregate,
+            completion,
             sealed: pending(lanes),
             merged: pending(outputs),
             output: OnceLock::new(),
@@ -113,7 +117,28 @@ impl ParallelFragment {
         Ok(0)
     }
 
-    fn publish(&self) -> ResultCode {
+    fn complete_compact(&self) -> Result<bool, Error> {
+        let Some(completion) = &self.completion else {
+            return Ok(false);
+        };
+        if self.sealed.iter().any(|lane| !lane.load(Ordering::Acquire)) {
+            return Err(Error::InvalidState(
+                "COUNT completion before all build lanes ended",
+            ));
+        }
+        if completion.prepare()? != NonZeroUsize::MIN {
+            return Ok(false);
+        }
+        // The compiled frontend still owns a task for each configured
+        // partition. Tasks after zero complete without producing rows.
+        for partition in 0..self.merged.len() {
+            self.merge(partition)?;
+        }
+        self.publish(1)?;
+        Ok(true)
+    }
+
+    fn publish(&self, output_lanes: usize) -> ResultCode {
         if self
             .merged
             .iter()
@@ -127,7 +152,7 @@ impl ParallelFragment {
             return Err(Error::InvalidState("COUNT results already published"));
         }
         driver::publish(driver::frontend(&self.compiled)?)?;
-        let output = driver::compile_read(&self.aggregate, self.terminals.clone(), self.eof.len())?;
+        let output = driver::compile_read(&self.aggregate, self.terminals.clone(), output_lanes)?;
         self.output
             .set(output)
             .map_err(|_| Error::InvalidState("COUNT results already published"))?;
@@ -217,10 +242,10 @@ pub unsafe extern "C" fn scheduled_count_parallel_new(
         };
         let (input, aggregate, outputs) =
             unsafe { bind_count(host, cancelled, binding, 0, lanes, partitions)? };
-        let CountOperator::Breaker(aggregate) = aggregate else {
+        let CountOperator::Breaker { sink, completion } = aggregate else {
             return Err(Error::InvalidState("COUNT requires a blocking sink"));
         };
-        let fragment = ParallelFragment::new(input, aggregate, lanes.get(), outputs.get())?;
+        let fragment = ParallelFragment::new(input, sink, completion, lanes.get(), outputs.get())?;
         *out = Box::into_raw(Box::new(fragment));
         *output_count = outputs.get();
         Ok(0)
@@ -246,10 +271,23 @@ pub extern "C" fn scheduled_count_parallel_merge(
     ffi(|| fragment.merge(partition))
 }
 
+/// After all producer lanes finish, complete a compact resident aggregate
+/// on the calling worker. Partitioned aggregates keep their native merge event.
+#[unsafe(no_mangle)]
+pub extern "C" fn scheduled_count_parallel_complete_compact(
+    fragment: &ParallelFragment,
+    compact: &mut bool,
+) -> i32 {
+    ffi(|| {
+        *compact = fragment.complete_compact()?;
+        Ok(0)
+    })
+}
+
 /// Called once by the native completion event after it joins all merge tasks.
 #[unsafe(no_mangle)]
 pub extern "C" fn scheduled_count_parallel_publish(fragment: &ParallelFragment) -> i32 {
-    ffi(|| fragment.publish())
+    ffi(|| fragment.publish(fragment.eof.len()))
 }
 
 #[unsafe(no_mangle)]
@@ -287,7 +325,7 @@ mod tests {
     use super::*;
     use crate::count::OutputPage;
 
-    fn evaluate(keyed: bool, lanes: &[&[i64]]) -> Vec<RecordBatch> {
+    fn evaluate(keyed: bool, compact: bool, lanes: &[&[i64]]) -> Vec<RecordBatch> {
         let memory = HostMemory::new(Arc::new(SystemAllocator));
         let schema = Arc::new(Schema::new(vec![Field::new("key", DataType::Int64, false)]));
         let input = NativeInput {
@@ -316,7 +354,7 @@ mod tests {
             name: "count".into(),
         };
         let inputs = NonZeroUsize::new(lanes.len()).unwrap();
-        let (sink, outputs) = if keyed {
+        let (sink, completion, outputs) = if keyed {
             let bound = HashAgg::bind(
                 schema.clone(),
                 logical,
@@ -337,7 +375,8 @@ mod tests {
             )
             .unwrap()
             .with_merge_tasks(inputs);
-            (bound.sink(memory).unwrap(), inputs.get())
+            let (sink, completion) = bound.sink_with_completion(memory, || Ok(())).unwrap();
+            (sink, completion, inputs.get())
         } else {
             let bound = ScalarAgg::bind(
                 schema.clone(),
@@ -349,10 +388,14 @@ mod tests {
                 inputs,
             )
             .unwrap();
-            (bound.sink(memory).unwrap(), 1)
+            (bound.sink(memory).unwrap(), None, 1)
         };
-        let fragment = ParallelFragment::new(input, sink, inputs.get(), outputs).unwrap();
+        let fragment =
+            ParallelFragment::new(input, sink, completion, inputs.get(), outputs).unwrap();
         assert!(fragment.merge(0).is_err());
+        if compact {
+            assert!(fragment.complete_compact().is_err());
+        }
         thread::scope(|scope| {
             for (lane, keys) in lanes.iter().enumerate() {
                 let fragment = &fragment;
@@ -370,14 +413,20 @@ mod tests {
                 });
             }
         });
-        assert!(fragment.publish().is_err());
-        thread::scope(|scope| {
-            for partition in 0..outputs {
-                let fragment = &fragment;
-                scope.spawn(move || assert_eq!(fragment.merge(partition).unwrap(), 0));
-            }
-        });
-        assert_eq!(fragment.publish().unwrap(), 0);
+        assert!(fragment.publish(outputs).is_err());
+        let outputs = if compact {
+            assert!(fragment.complete_compact().unwrap());
+            1
+        } else {
+            thread::scope(|scope| {
+                for partition in 0..outputs {
+                    let fragment = &fragment;
+                    scope.spawn(move || assert_eq!(fragment.merge(partition).unwrap(), 0));
+                }
+            });
+            assert_eq!(fragment.publish(outputs).unwrap(), 0);
+            outputs
+        };
         let mut batches = vec![];
         for lane in 0..outputs {
             loop {
@@ -402,35 +451,37 @@ mod tests {
 
     #[test]
     fn combines_shared_keys_across_build_lanes() {
-        let batches = evaluate(true, &[&[2, 8, 2], &[], &[8, -1], &[2]]);
-        let mut rows: Vec<_> = batches
-            .iter()
-            .flat_map(|batch| {
-                let keys = batch
-                    .column(0)
-                    .as_any()
-                    .downcast_ref::<Int64Array>()
-                    .unwrap();
-                let counts = batch
-                    .column(1)
-                    .as_any()
-                    .downcast_ref::<Int64Array>()
-                    .unwrap();
-                keys.values()
-                    .iter()
-                    .copied()
-                    .zip(counts.values().iter().copied())
-            })
-            .collect();
-        rows.sort_unstable();
-        assert_eq!(rows, [(-1, 1), (2, 3), (8, 2)]);
+        for compact in [false, true] {
+            let batches = evaluate(true, compact, &[&[2, 8, 2], &[], &[8, -1], &[2]]);
+            let mut rows: Vec<_> = batches
+                .iter()
+                .flat_map(|batch| {
+                    let keys = batch
+                        .column(0)
+                        .as_any()
+                        .downcast_ref::<Int64Array>()
+                        .unwrap();
+                    let counts = batch
+                        .column(1)
+                        .as_any()
+                        .downcast_ref::<Int64Array>()
+                        .unwrap();
+                    keys.values()
+                        .iter()
+                        .copied()
+                        .zip(counts.values().iter().copied())
+                })
+                .collect();
+            rows.sort_unstable();
+            assert_eq!(rows, [(-1, 1), (2, 3), (8, 2)]);
+        }
     }
 
     #[test]
     fn all_empty_lanes_follow_scalar_and_keyed_semantics() {
         let lanes = &[&[][..], &[], &[], &[]];
-        assert!(evaluate(true, lanes).is_empty());
-        let batches = evaluate(false, lanes);
+        assert!(evaluate(true, true, lanes).is_empty());
+        let batches = evaluate(false, false, lanes);
         assert_eq!(batches.len(), 1);
         assert_eq!(batches[0].num_rows(), 1);
         let count = batches[0]
