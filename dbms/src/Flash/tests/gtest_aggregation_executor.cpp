@@ -23,6 +23,7 @@
 #include <TiDB/Decode/TypeMapping.h>
 
 #include <array>
+#include <cstdlib>
 #include <future>
 
 namespace DB
@@ -51,6 +52,13 @@ class AggExecutorTestRunner : public ExecutorTest
 {
 public:
     ~AggExecutorTestRunner() override = default;
+
+    std::vector<bool> tiforthTestModes() const
+    {
+        if (std::getenv("TIFLASH_TEST_TIFORTH"))
+            return {static_cast<bool>(context.context->getSettingsRef().tiforth_enabled)};
+        return {false, true};
+    }
 
     void initializeContext() override
     {
@@ -1670,7 +1678,7 @@ TEST_F(AggExecutorTestRunner, TiForthConcurrentCounts)
                      .aggregation({Count(lit(Field()))}, {})
                      .build(context);
 
-    for (bool on : {false, true})
+    for (const bool on : tiforthTestModes())
     {
         DAGContext first_dag(*all, "tiforth-count-all", 1);
         DAGContext second_dag(*nulls, "tiforth-count-nulls", 1);
