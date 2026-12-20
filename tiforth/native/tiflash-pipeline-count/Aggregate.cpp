@@ -1055,6 +1055,8 @@ struct Prepared
 {
     ColumnNumbers groups;
     std::vector<CountCall> calls;
+    // CountCall borrows these slots until the bridge constructs the fragment.
+    ColumnNumbers arguments;
     std::vector<BoundFlashType> fields;
     Names input;
     Block output;
@@ -1112,12 +1114,38 @@ Prepared bindPrepared(
         verifyBinding(bound.output.getByPosition(bound.groups.size() + i).type->getTypeId() == expected,
             "a COUNT value outside its native output type");
     }
-    for (const auto & field : input)
-    {
+    // The native output header uses native input slots. The bridge receives
+    // only group keys and aggregate arguments, in its own dense slot order.
+    const auto missing = input.columns();
+    ColumnNumbers slots(missing, missing);
+    const auto read_slot = [&](size_t native_slot) {
+        auto & slot = slots.at(native_slot);
+        if (slot != missing)
+            return slot;
+        const auto & field = input.getByPosition(native_slot);
         const auto type = nativeType(field.type);
         verifyBinding(type.has_value(), "a native input type without a bound Arrow carrier");
+        slot = bound.fields.size();
         bound.fields.push_back(*type);
         bound.input.push_back(field.name);
+        return slot;
+    };
+    for (auto & group : bound.groups)
+        group = read_slot(group);
+
+    size_t argument_count = 0;
+    for (const auto & call : bound.calls)
+        argument_count += call.width;
+    bound.arguments.resize(argument_count);
+    size_t next_argument = 0;
+    for (auto & call : bound.calls)
+    {
+        if (call.width == 0)
+            continue;
+        auto * arguments = bound.arguments.data() + next_argument;
+        std::transform(call.arguments, call.arguments + call.width, arguments, read_slot);
+        call.arguments = arguments;
+        next_argument += call.width;
     }
     return bound;
 }
@@ -1192,9 +1220,9 @@ bool installBuild(
     run->aggregate_header = std::move(plan.output);
     run->input_names = std::move(plan.input);
     run->scalar_count_layout = plan.groups.size() == 1 && plan.calls.size() == 1
-        && removeNullable(input_header.getByPosition(plan.groups[0]).type)->getTypeId() == TypeIndex::Int64;
+        && removeNullable(input_header.getByName(run->input_names[plan.groups[0]]).type)->getTypeId() == TypeIndex::Int64;
     if (projected_key)
-        run->input_names.front() = group.getCurrentHeader().getByPosition(*projected_key).name;
+        run->input_names[plan.groups.front()] = group.getCurrentHeader().getByPosition(*projected_key).name;
 #ifdef TIFORTH_SERVER_ADAPTER
     if (parallel)
     {
