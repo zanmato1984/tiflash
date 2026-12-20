@@ -1754,7 +1754,7 @@ TEST_F(AggExecutorTestRunner, TiForthBlockingCountBuildLanes)
         std::sort(rows.begin(), rows.end());
         return rows;
     };
-    for (const bool on : {false, true})
+    for (const bool on : tiforthTestModes())
     {
         for (const UInt64 lanes : {1, 2, 4})
         {
