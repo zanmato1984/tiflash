@@ -31,8 +31,7 @@ if (GLIBC_COMPATIBILITY)
     add_subdirectory (libglibc-compatibility)
 endif ()
 
-add_subdirectory (libsymbolization)
-add_subdirectory (libprocess_metrics)
+include("${TiFlash_SOURCE_DIR}/tiforth/server-rust/CMakeLists.txt")
 
 if (ENABLE_CLARA AND USE_INTERNAL_LIBCLARA)
     add_subdirectory (libclara-cmake)

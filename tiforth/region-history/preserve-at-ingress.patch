@@ -1,0 +1,51 @@
+--- a/dbms/src/TiDB/Decode/RowCodec.cpp
++++ b/dbms/src/TiDB/Decode/RowCodec.cpp
+@@ -13,6 +13,8 @@
+ // limitations under the License.
+
+ #include <Columns/IColumn.h>
++#include <Columns/ColumnNullable.h>
++#include <DataTypes/DataTypeNullable.h>
+ #include <Common/TiFlashMetrics.h>
+ #include <IO/Endian.h>
+ #include <IO/Operators.h>
+@@ -496,6 +498,21 @@
+     return column.decodeTiDBRowV2Datum(offset, bytes, length, force_decode);
+ }
+
++// Preserve the validity bit of an actually present NULL that has no SQL
++// default. Older packs and absent column IDs still use their normal defaults.
++static void appendExplicitNull(Block & block, size_t position, const ColumnInfo & info)
++{
++    auto & field = block.getByPosition(position);
++    if (info.hasNoDefaultValueFlag() && !info.hasOriginDefaultValue() && !info.hasPriKeyFlag())
++    {
++        field.type = makeNullable(field.type);
++        field.column = makeNullable(field.column);
++        const_cast<IColumn *>(field.column.get())->insertDefault();
++    }
++    else
++        const_cast<IColumn *>(field.column.get())->insert(info.defaultValueToField());
++}
++
+ template <bool is_big>
+ bool appendRowV2ToBlockImpl(
+     const TiKVValue::Base & raw_value,
+@@ -620,7 +637,7 @@
+                         // change is applied in TiFlash because of network issue.
+                         // If the column_id exists in null_column_ids, it means the column has default value but filled with NULL.
+                         // Just filled with default value for these old schema rows.
+-                        raw_column->insert(column_info.defaultValueToField());
++                        appendExplicitNull(block, block_column_pos, column_info);
+                         idx_null++;
+                     }
+                 }
+@@ -767,7 +784,7 @@
+                     // change is applied in TiFlash because of network issue.
+                     // If the column_id exists in null_column_ids, it means the column has default value but filled with NULL.
+                     // Just filled with default value for these old schema rows.
+-                    raw_column->insert(column_info.defaultValueToField());
++                    appendExplicitNull(block, block_column_pos, column_info);
+                 }
+             }
+             else if (column_info.tp == TiDB::TypeLongLong
