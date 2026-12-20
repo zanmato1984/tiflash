@@ -23,6 +23,8 @@
 #include <Flash/Planner/PhysicalPlanNode.h>
 #include <Interpreters/Context.h>
 
+#include "tiflash-bound/RouteLog.h"
+
 namespace DB
 {
 PhysicalPlanNode::PhysicalPlanNode(
@@ -127,7 +129,38 @@ void PhysicalPlanNode::buildPipelineExecGroup(
     Context & context,
     size_t concurrency)
 {
+    struct Lane
+    {
+        const SourceOp * source;
+        size_t transforms;
+        const SinkOp * sink;
+    };
+    std::vector<Lane> before;
+    group_builder.transform([&](const PipelineExecBuilder & lane) {
+        before.push_back({
+            lane.source_op.get(),
+            lane.transform_ops.size(),
+            lane.sink_op.get(),
+        });
+    });
     buildPipelineExecGroupImpl(exec_context, group_builder, context, concurrency);
+    size_t index = 0;
+    group_builder.transform([&](const PipelineExecBuilder & lane) {
+        const auto previous = index < before.size() ? before[index] : Lane{};
+        ++index;
+        Operator * selected = lane.source_op.get() != previous.source ? lane.source_op.get() : nullptr;
+        auto prefer = [&selected](Operator * op) {
+            if (!selected || !selected->isTiForthExecutor())
+                selected = op;
+        };
+        const auto first_transform = lane.source_op.get() == previous.source ? previous.transforms : 0;
+        for (size_t i = first_transform; i < lane.transform_ops.size(); ++i)
+            prefer(lane.transform_ops[i].get());
+        if (lane.sink_op && lane.sink_op.get() != previous.sink)
+            prefer(lane.sink_op.get());
+        if (selected)
+            TiForthBound::recordRoute(context, *this, *selected);
+    });
     if (is_tidb_operator)
         context.getDAGContext()->addOperatorProfileInfos(executor_id, group_builder.getCurProfileInfos());
 }
