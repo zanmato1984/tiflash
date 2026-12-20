@@ -12,16 +12,24 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+#include <Common/TiFlashMetrics.h>
 #include <Core/BlockUtils.h>
 #include <DataTypes/DataTypeString.h>
 #include <Flash/Coprocessor/AggregationInterpreterHelper.h>
+#include <Flash/executeQuery.h>
 #include <Interpreters/Context.h>
 #include <TestUtils/ColumnGenerator.h>
 #include <TestUtils/ExecutorTestUtils.h>
 #include <TestUtils/mockExecutor.h>
 #include <TiDB/Decode/TypeMapping.h>
 
+#include <algorithm>
 #include <array>
+#include <chrono>
+#include <cstdlib>
+#include <future>
+#include <numeric>
+#include <thread>
 
 namespace DB
 {
@@ -49,6 +57,13 @@ class AggExecutorTestRunner : public ExecutorTest
 {
 public:
     ~AggExecutorTestRunner() override = default;
+
+    std::vector<bool> tiforthTestModes() const
+    {
+        if (std::getenv("TIFLASH_TEST_TIFORTH"))
+            return {static_cast<bool>(context.context->getSettingsRef().tiforth_enabled)};
+        return {false, true};
+    }
 
     void initializeContext() override
     {
@@ -1658,6 +1673,198 @@ try
     WRAP_FOR_TEST_END
 }
 CATCH
+
+TEST_F(AggExecutorTestRunner, TiForthRawCountInFinalMode)
+{
+    auto request = context.scan("test_db", "test_table")
+                       .aggregation({Count(col("s1"))}, {})
+                       .build(context);
+    const DAGRequest dag(request.get());
+    const auto & root = dag.rootExecutor();
+    ASSERT_TRUE(root.has_aggregation());
+    ASSERT_EQ(root.aggregation().agg_func_size(), 1);
+    const auto & count = root.aggregation().agg_func(0);
+    EXPECT_EQ(count.tp(), tipb::Count);
+    EXPECT_EQ(count.aggfuncmode(), tipb::AggFunctionMode::FinalMode);
+    ASSERT_EQ(count.children_size(), 1);
+    EXPECT_EQ(count.children(0).tp(), tipb::ColumnRef);
+    const ColumnsWithTypeAndName expected{toVec<UInt64>({3})};
+    context.context->setSetting("enable_resource_control", Field(UInt64{1}));
+    for (const bool on : tiforthTestModes())
+    {
+        context.context->setSetting("tiforth_enabled", Field(UInt64(on)));
+        ASSERT_COLUMNS_EQ_R(executeStreams(request, 1), expected);
+    }
+}
+
+TEST_F(AggExecutorTestRunner, TiForthConcurrentCounts)
+{
+    auto all = context.scan("test_db", "test_table")
+                   .aggregation({Count(lit(Field(UInt64{1})))}, {})
+                   .build(context);
+    auto nulls = context.scan("test_db", "test_table")
+                     .aggregation({Count(lit(Field()))}, {})
+                     .build(context);
+
+    for (const bool on : tiforthTestModes())
+    {
+        DAGContext first_dag(*all, "tiforth-count-all", 1);
+        DAGContext second_dag(*nulls, "tiforth-count-nulls", 1);
+        Context first = *context.context;
+        Context second = *context.context;
+        const auto setup = [&](Context & query, DAGContext & dag, const char * id) {
+            query.getClientInfo().current_query_id.clear();
+            query.setCurrentQueryId(id);
+            query.setSetting("enable_resource_control", Field(UInt64{1}));
+            query.setSetting("tiforth_enabled", Field(UInt64(on)));
+            TiFlashTestEnv::setUpTestContext(query, &dag, context.mockStorage(), TestType::EXECUTOR_TEST);
+        };
+        setup(first, first_dag, "tiforth-count-all");
+        setup(second, second_dag, "tiforth-count-nulls");
+        // Both query registrations are alive before either executor runs.
+        auto first_executor = queryExecute(first, true);
+        auto second_executor = queryExecute(second, true);
+        const auto count = [](QueryExecutor & executor) {
+            size_t rows = 0;
+            UInt64 value = 0;
+            executor.execute([&](const Block & block) {
+                rows += block.rows();
+                for (size_t i = 0; i < block.rows(); ++i)
+                    value += block.getByPosition(0).column->getUInt(i);
+            }).verify();
+            return std::pair{rows, value};
+        };
+        auto first_result = std::async(std::launch::async, count, std::ref(*first_executor));
+        auto second_result = std::async(std::launch::async, count, std::ref(*second_executor));
+        EXPECT_EQ(first_result.get(), (std::pair<size_t, UInt64>{1, 3}));
+        EXPECT_EQ(second_result.get(), (std::pair<size_t, UInt64>{1, 0}));
+    }
+}
+
+TEST_F(AggExecutorTestRunner, TiForthBlockingCountBuildLanes)
+{
+    context.addMockTable(
+        {"test_db", "count_lanes"},
+        {{"k", TiDB::TP::TypeLongLong, false}},
+        {toVec<Int64>("k", {2, 8, 2, -1, 8, 2, 8, -1})});
+    context.addMockTable(
+        {"test_db", "count_empty_lanes"},
+        {{"k", TiDB::TP::TypeLongLong, false}},
+        {toVec<Int64>("k", {})});
+    auto grouped
+        = context.scan("test_db", "count_lanes").aggregation({Count(lit(Field(UInt64{1})))}, {col("k")}).build(context);
+    auto empty_grouped = context.scan("test_db", "count_empty_lanes")
+                             .aggregation({Count(lit(Field(UInt64{1})))}, {col("k")})
+                             .build(context);
+    auto empty_scalar
+        = context.scan("test_db", "count_empty_lanes").aggregation({Count(lit(Field(UInt64{1})))}, {}).build(context);
+    using Rows = std::vector<std::pair<Int64, UInt64>>;
+    const auto run = [&](tipb::DAGRequest & request, bool keyed, bool on, UInt64 lanes, const char * shape) {
+        const auto id = fmt::format("tiforth-count-{}-{}", shape, lanes);
+        DAGContext dag(request, id, lanes);
+        Context query = *context.context;
+        query.getClientInfo().current_query_id.clear();
+        query.setCurrentQueryId(id);
+        query.setSetting("enable_resource_control", Field(UInt64{1}));
+        query.setSetting("tiforth_enabled", Field(UInt64(on)));
+        TiFlashTestEnv::setUpTestContext(query, &dag, context.mockStorage(), TestType::EXECUTOR_TEST);
+        auto executor = queryExecute(query, true);
+        Rows rows;
+        executor
+            ->execute([&](const Block & block) {
+                for (size_t row = 0; row < block.rows(); ++row)
+                {
+                    const auto key = keyed ? block.getByPosition(1).column->getInt(row) : 0;
+                    rows.emplace_back(key, block.getByPosition(0).column->getUInt(row));
+                }
+            })
+            .verify();
+        std::sort(rows.begin(), rows.end());
+        return rows;
+    };
+    for (const bool on : tiforthTestModes())
+    {
+        for (const UInt64 lanes : {1, 2, 4})
+        {
+            SCOPED_TRACE(fmt::format("switch {}, lanes {}", on, lanes));
+            EXPECT_EQ(run(*grouped, true, on, lanes, "grouped"), (Rows{{-1, 2}, {2, 3}, {8, 3}}));
+            EXPECT_TRUE(run(*empty_grouped, true, on, lanes, "empty-grouped").empty());
+            EXPECT_EQ(run(*empty_scalar, false, on, lanes, "empty-scalar"), (Rows{{0, 0}}));
+        }
+    }
+}
+
+TEST_F(AggExecutorTestRunner, TiForthBlockingCountBackpressureAndCancel)
+{
+    if (std::getenv("TIFLASH_TEST_TIFORTH") && !context.context->getSettingsRef().tiforth_enabled)
+        GTEST_SKIP() << "Exercises the TiForth COUNT result source";
+
+    std::vector<Int64> keys(512);
+    std::iota(keys.begin(), keys.end(), Int64{0});
+    context.addMockTable(
+        {"test_db", "count_backpressure"},
+        {{"k", TiDB::TP::TypeLongLong, false}},
+        {toVec<Int64>("k", keys)});
+    auto request = context.scan("test_db", "count_backpressure")
+                       .aggregation({Count(lit(Field(UInt64{1})))}, {col("k")})
+                       .build(context);
+
+    for (const UInt64 lanes : {2, 4})
+    {
+        for (const bool cancel : {false, true})
+        {
+            SCOPED_TRACE(fmt::format("lanes {}, cancel {}", lanes, cancel));
+            const auto id = fmt::format("tiforth-count-backpressure-{}-{}", lanes, cancel);
+            DAGContext dag(*request, id, lanes);
+            Context query = *context.context;
+            query.getClientInfo().current_query_id.clear();
+            query.setCurrentQueryId(id);
+            query.setSetting("enable_resource_control", Field(UInt64{1}));
+            query.setSetting("tiforth_enabled", Field(UInt64{1}));
+            query.setSetting("max_block_size", Field(UInt64{4}));
+            TiFlashTestEnv::setUpTestContext(query, &dag, context.mockStorage(), TestType::EXECUTOR_TEST);
+
+            auto executor = queryExecute(query, true);
+            auto & waiting = GET_METRIC(tiflash_pipeline_wait_on_notify_tasks, type_wait_on_result_queue_write);
+            const auto before = waiting.Value();
+            std::vector<Int64> observed_keys;
+            size_t blocks = 0;
+            bool saw_backpressure = false;
+            executor
+                ->execute([&](const Block & block) {
+                    ++blocks;
+                    if (blocks == 1)
+                    {
+                        // Keep the consumer on its first page until a producer actually parks on the result queue.
+                        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+                        while (waiting.Value() <= before && std::chrono::steady_clock::now() < deadline)
+                            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+                        saw_backpressure = waiting.Value() > before;
+                        if (cancel)
+                        {
+                            executor->cancel();
+                            return;
+                        }
+                    }
+                    for (size_t row = 0; row < block.rows(); ++row)
+                    {
+                        EXPECT_EQ(block.getByPosition(0).column->getUInt(row), 1);
+                        observed_keys.push_back(block.getByPosition(1).column->getInt(row));
+                    }
+                })
+                .verify();
+            EXPECT_TRUE(saw_backpressure);
+            EXPECT_EQ(waiting.Value(), before);
+            if (cancel)
+                EXPECT_EQ(blocks, 1);
+            else
+            {
+                std::sort(observed_keys.begin(), observed_keys.end());
+                EXPECT_EQ(observed_keys, keys);
+            }
+        }
+    }
+}
 
 #undef WRAP_FOR_AGG_FAILPOINTS_START
 #undef WRAP_FOR_AGG_FAILPOINTS_END

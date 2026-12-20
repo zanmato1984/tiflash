@@ -125,6 +125,15 @@ void ExecutorTest::initializeClientInfo() const
     client_info.interface = ClientInfo::Interface::GRPC;
 }
 
+void ExecutorTest::setRouteStatementId()
+{
+    const auto * test = testing::UnitTest::GetInstance()->current_test_info();
+    if (!test)
+        return;
+    auto & query_id = context.context->getClientInfo().current_query_id;
+    query_id = fmt::format("{}.{}:{}", test->test_case_name(), test->name(), ++route_statement);
+}
+
 void ExecutorTest::executeInterpreter(
     const String & expected_string,
     const std::shared_ptr<tipb::DAGRequest> & request,
@@ -328,6 +337,7 @@ ColumnsWithTypeAndName ExecutorTest::executeStreamsWithMemoryTracker(
 
 ColumnsWithTypeAndName ExecutorTest::executeStreams(DAGContext * dag_context, bool is_internal)
 {
+    setRouteStatementId();
     TiFlashTestEnv::setUpTestContext(*context.context, dag_context, context.mockStorage(), TestType::EXECUTOR_TEST);
     // Currently, don't care about regions information in tests.
     Blocks blocks;
@@ -341,6 +351,7 @@ Blocks ExecutorTest::getExecuteStreamsReturnBlocks(
     const std::shared_ptr<tipb::DAGRequest> & request,
     size_t concurrency)
 {
+    setRouteStatementId();
     DAGContext dag_context(*request, dag_context_ptr->log->identifier(), concurrency);
     TiFlashTestEnv::setUpTestContext(*context.context, &dag_context, context.mockStorage(), TestType::EXECUTOR_TEST);
     // Currently, don't care about regions information in tests.
