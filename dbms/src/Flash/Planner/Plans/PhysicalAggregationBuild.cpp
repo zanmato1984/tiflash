@@ -23,6 +23,8 @@
 #include <Operators/AggregateBuildSinkOp.h>
 #include <Operators/AggregateContext.h>
 
+#include "tiflash-pipeline-count/Hooks.h"
+
 namespace DB
 {
 namespace FailPoints
@@ -40,11 +42,24 @@ void PhysicalAggregationBuild::buildPipelineExecGroupImpl(
     // So only non fine grained shuffle is considered here.
     RUNTIME_CHECK(!fine_grained_shuffle.enabled());
 
-    executeExpression(exec_context, group_builder, before_agg_actions, log);
-
-    Block before_agg_header = group_builder.getCurrentHeader();
+    Block before_agg_header;
     size_t concurrency = group_builder.concurrency();
-    AggregationInterpreterHelper::fillArgColumnNumbers(aggregate_descriptions, before_agg_header);
+    if (TiForthCount::bindBuild(
+            context,
+            exec_context,
+            group_builder,
+            log,
+            executor_id,
+            aggregate_context.get(),
+            before_agg_actions,
+            before_agg_header,
+            aggregation_keys,
+            aggregate_descriptions,
+            aggregation_collators,
+            key_ref_agg_func,
+            agg_func_ref_key,
+            is_final_agg))
+        return;
     SpillConfig spill_config(
         context.getTemporaryPath(),
         log->identifier(),
@@ -88,6 +103,10 @@ EventPtr PhysicalAggregationBuild::doSinkComplete(PipelineExecutorContext & exec
     assert(aggregate_context);
 
     SCOPE_EXIT({ aggregate_context.reset(); });
+
+    EventPtr merge_event;
+    if (TiForthCount::finishBuild(exec_context, aggregate_context.get(), &merge_event))
+        return merge_event;
 
     aggregate_context->getAggSpillContext()->finishSpillableStage();
     bool need_final_spill = aggregate_context->hasSpilledData();
