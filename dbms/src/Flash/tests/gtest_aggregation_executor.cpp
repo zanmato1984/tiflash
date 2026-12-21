@@ -2155,12 +2155,12 @@ try
                 size_t rows = 0;
                 auto executor = queryExecute(*context.context, /*internal=*/true);
                 executor->execute([&rows](const Block & block) { rows += block.rows(); }).verify();
-                executor.reset();
-                EXPECT_EQ(rows, keys.size());
+                // The route is registered with the query, which the executor holds.
                 const auto route
                     = TiForthBound::routeDecision(*context.context, request->root_executor().executor_id());
-                ASSERT_TRUE(route.has_value());
-                EXPECT_TRUE(route->enabled);
+                executor.reset();
+                EXPECT_EQ(rows, keys.size());
+                EXPECT_TRUE(route.has_value() && route->enabled);
                 ++completed;
             }
             catch (const TiFlashException & e)
