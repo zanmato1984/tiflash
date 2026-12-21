@@ -103,7 +103,11 @@ protected:
         EXPECT_FALSE(on.rows.empty());
         EXPECT_EQ(on.rows, off.rows);
         EXPECT_TRUE(off.declines.empty());
-        ASSERT_EQ(on.declines.size(), 1);
+        ASSERT_EQ(on.declines.size(), 1) << "bind_attempts=" << on.bind_attempts
+                                         << " native_aggregates=" << on.native_aggregates
+                                         << " selected=" << on.selected << " rows=" << on.rows.size()
+                                         << " route_reason=" << (on.route ? on.route->native_reason : "none")
+                                         << " route_cause=" << (on.route ? on.route->cause : "none");
         EXPECT_EQ(on.declines[0].executor_id, request.root_executor().executor_id());
         EXPECT_EQ(on.declines[0].code, code);
         EXPECT_EQ(on.declines[0].cause, cause);
