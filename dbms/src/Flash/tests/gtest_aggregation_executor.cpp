@@ -28,9 +28,12 @@
 #include <algorithm>
 #include <array>
 #include <chrono>
+#include <cmath>
 #include <cstdlib>
 #include <future>
+#include <limits>
 #include <numeric>
+#include <set>
 #include <thread>
 
 namespace DB
@@ -109,6 +112,168 @@ public:
             column.set_decimal(2);
         }
         return request;
+    }
+
+    // Nullable FLOAT f, DOUBLE d, DATE day and DATETIME(3) dt columns with an
+    // INT key g, for TiForth's MIN/MAX by value: tiforth_values, tiforth_signed_zero
+    // and the empty tiforth_values_empty. The mock scan deals each of n lanes a
+    // contiguous 1/n of the rows, so every tie between -0.0 and 0.0 below sits
+    // within one lane's rows on one and on four lanes, and the first of the two
+    // decides the result whatever order the lanes merge in. The mock column
+    // descriptor has no fsp: declare DATETIME(3) with declareDatetime.
+    void addTiForthValueTables()
+    {
+        using Float32Limits = std::numeric_limits<Float32>;
+        using Float64Limits = std::numeric_limits<Float64>;
+        const MockColumnInfoVec schema{
+            {"g", TiDB::TP::TypeLong},
+            {"f", TiDB::TP::TypeFloat},
+            {"d", TiDB::TP::TypeDouble},
+            {"day", TiDB::TP::TypeDate},
+            {"dt", TiDB::TP::TypeDatetime}};
+        const auto date = [](UInt16 year, UInt8 month, UInt8 day) {
+            return MyDate(year, month, day).toPackedUInt();
+        };
+        const auto millis = [](UInt32 milli) {
+            return MyDateTime(2024, 1, 1, 0, 0, 0, milli * 1000).toPackedUInt();
+        };
+        const auto datetimes = [](const InferredDataVector<Nullable<MyDateTime>> & values) {
+            return createColumn<Nullable<MyDateTime>>(std::make_tuple(3), values, "dt");
+        };
+        const UInt64 zero_date = MyDate(0, 0, 0).toPackedUInt();
+        const UInt64 zero_datetime = MyDateTime(0, 0, 0, 0, 0, 0, 0).toPackedUInt();
+        // Twelve rows, three per lane on four lanes. Group 1 ties 0.0 then
+        // -0.0 in lane 0 and group 2 ties -0.0 then 0.0 in lane 1; group 3
+        // holds the extremes, group 4 only NULLs and group 5 the smallest
+        // magnitudes. The zero date and datetime order below every real one.
+        context.addMockTable(
+            {db_name, "tiforth_values"},
+            schema,
+            {toNullableVec<Int32>("g", {1, 1, 4, 2, 2, 4, 3, 3, 5, 5, 5, 3}),
+             toNullableVec<Float32>(
+                 "f",
+                 {0.0f,
+                  -0.0f,
+                  {},
+                  -0.0f,
+                  0.0f,
+                  {},
+                  Float32Limits::max(),
+                  -Float32Limits::max(),
+                  Float32Limits::denorm_min(),
+                  {},
+                  -Float32Limits::min(),
+                  Float32Limits::min()}),
+             toNullableVec<Float64>(
+                 "d",
+                 {0.0,
+                  -0.0,
+                  {},
+                  -0.0,
+                  0.0,
+                  {},
+                  Float64Limits::max(),
+                  -Float64Limits::max(),
+                  Float64Limits::denorm_min(),
+                  {},
+                  -Float64Limits::min(),
+                  Float64Limits::min()}),
+             toNullableVec<MyDate>(
+                 "day",
+                 {zero_date,
+                  date(2024, 1, 1),
+                  {},
+                  date(1000, 1, 1),
+                  date(9999, 12, 31),
+                  {},
+                  date(2024, 2, 29),
+                  zero_date,
+                  {},
+                  date(2024, 1, 1),
+                  date(1000, 1, 1),
+                  {}}),
+             datetimes(
+                 {millis(1),
+                  millis(0),
+                  {},
+                  zero_datetime,
+                  MyDateTime(9999, 12, 31, 23, 59, 59, 999000).toPackedUInt(),
+                  {},
+                  MyDateTime(1000, 1, 1, 0, 0, 0, 0).toPackedUInt(),
+                  millis(2),
+                  millis(2),
+                  millis(0),
+                  {},
+                  millis(1)})});
+        // Eight rows, two per lane on four lanes: every value of the
+        // ungrouped aggregate is in lane 0, so FLOAT ties -0.0 then 0.0 and
+        // DOUBLE 0.0 then -0.0 there too.
+        context.addMockTable(
+            {db_name, "tiforth_signed_zero"},
+            schema,
+            {toNullableVec<Int32>("g", {1, 1, 2, 2, 2, 2, 2, 2}),
+             toNullableVec<Float32>("f", {-0.0f, 0.0f, {}, {}, {}, {}, {}, {}}),
+             toNullableVec<Float64>("d", {0.0, -0.0, {}, {}, {}, {}, {}, {}}),
+             toNullableVec<MyDate>("day", {date(2024, 1, 1), zero_date, {}, {}, {}, {}, {}, {}}),
+             datetimes({millis(2), millis(1), {}, {}, {}, {}, {}, {}})});
+        context.addMockTable(
+            {db_name, "tiforth_values_empty"},
+            schema,
+            {toNullableVec<Int32>("g", {}),
+             toNullableVec<Float32>("f", {}),
+             toNullableVec<Float64>("d", {}),
+             toNullableVec<MyDate>("day", {}),
+             datetimes({})});
+    }
+
+    // Declare DATETIME(3) on the scan and the aggregate the way TiDB does,
+    // matching the stored column.
+    static std::shared_ptr<tipb::DAGRequest> declareDatetime(std::shared_ptr<tipb::DAGRequest> request)
+    {
+        const auto declare = [](tipb::FieldType * type) {
+            if (type->tp() == TiDB::TypeDatetime)
+                type->set_decimal(3);
+        };
+        auto * aggregation = request->mutable_root_executor()->mutable_aggregation();
+        for (auto & call : *aggregation->mutable_agg_func())
+        {
+            declare(call.mutable_field_type());
+            for (auto & argument : *call.mutable_children())
+                declare(argument.mutable_field_type());
+        }
+        for (auto & key : *aggregation->mutable_group_by())
+            declare(key.mutable_field_type());
+        for (auto & column : *aggregation->mutable_child()->mutable_tbl_scan()->mutable_columns())
+        {
+            if (column.tp() == TiDB::TypeDatetime)
+                column.set_decimal(3);
+        }
+        return request;
+    }
+
+    // Each row of `columns` with every FLOAT or DOUBLE value's sign written
+    // out: the unordered column comparison reads -0.0 as equal to 0.0.
+    static std::multiset<String> signedRows(const ColumnsWithTypeAndName & columns)
+    {
+        std::multiset<String> rows;
+        const size_t size = columns.empty() ? 0 : columns.front().column->size();
+        for (size_t row = 0; row < size; ++row)
+        {
+            String text;
+            for (const auto & column : columns)
+            {
+                const Field value = (*column.column)[row];
+                if (value.getType() == Field::Types::Float64)
+                {
+                    const auto number = value.get<Float64>();
+                    text += fmt::format("{}{} ", std::signbit(number) ? '-' : '+', std::fabs(number));
+                }
+                else
+                    text += value.toString() + " ";
+            }
+            rows.insert(std::move(text));
+        }
+        return rows;
     }
 
     void initializeContext() override
@@ -1863,6 +2028,86 @@ try
                 EXPECT_EQ(route->cause, String{});
                 executor.reset();
                 ASSERT_COLUMNS_EQ_UR(expected, vstackBlocks(std::move(blocks)).getColumnsWithTypeAndName());
+            }
+        }
+    }
+}
+CATCH
+
+TEST_F(AggExecutorTestRunner, TiForthValueMinMax)
+try
+{
+    // TiForth binds FLOAT and DOUBLE MIN/MAX in IEEE order and DATE and
+    // DATETIME MIN/MAX by their packed civil words, and like native MIN/MAX it
+    // replaces a value only with a strictly smaller or larger one, so of a tied
+    // -0.0 and 0.0 the first stays. With the switch on, each runs on TiForth
+    // (its route is enabled with no native reason or decline) grouped and
+    // ungrouped, in the complete and partial phases, on one or four build
+    // lanes, and returns the stream executor's result, signed zeros included:
+    // the type's extremes and smallest magnitudes, the zero date and datetime
+    // below real ones, DATETIME(3) values a millisecond apart, the 1000-01-01
+    // and 9999-12-31 23:59:59.999 boundaries, NULLs, an all-NULL group and an
+    // empty input.
+    addTiForthValueTables();
+    const auto partial = [](std::shared_ptr<tipb::DAGRequest> request) {
+        for (auto & call : *request->mutable_root_executor()->mutable_aggregation()->mutable_agg_func())
+            call.set_aggfuncmode(tipb::AggFunctionMode::Partial1Mode);
+        return request;
+    };
+    std::vector<std::pair<String, std::shared_ptr<tipb::DAGRequest>>> cases;
+    for (const String table : {"tiforth_values", "tiforth_signed_zero", "tiforth_values_empty"})
+    {
+        for (const String value : {"f", "d", "day", "dt"})
+        {
+            for (const bool grouped : {true, false})
+            {
+                const auto min_max = [&] {
+                    return declareDatetime(context.scan(db_name, table)
+                                               .aggregation(
+                                                   {Max(col(value)), Min(col(value))},
+                                                   grouped ? MockAstVec{col("g")} : MockAstVec{})
+                                               .build(context));
+                };
+                const auto shape = fmt::format("{} {} {}", table, value, grouped ? "grouped" : "ungrouped");
+                cases.emplace_back(shape, min_max());
+                cases.emplace_back(shape + " partial", partial(min_max()));
+            }
+        }
+    }
+    size_t statement = 0;
+    for (const auto & [shape, request] : cases)
+    {
+        // The stream executor never routes to TiForth.
+        enablePipeline(false);
+        const auto expected = executeStreams(request, 1);
+        enablePipeline(true);
+        for (const bool on : tiforthTestModes())
+        {
+            for (const size_t lanes : {1, 4})
+            {
+                SCOPED_TRACE(fmt::format("{} switch {} lanes {}", shape, on, lanes));
+                context.context->setSetting("tiforth_enabled", Field(UInt64(on)));
+                context.context->getClientInfo().current_query_id
+                    = fmt::format("AggExecutorTestRunner.TiForthValueMinMax.route:{}", ++statement);
+                DAGContext dag(*request, "tiforth_value_min_max", lanes);
+                TiFlashTestEnv::setUpTestContext(
+                    *context.context,
+                    &dag,
+                    context.mockStorage(),
+                    TestType::EXECUTOR_TEST);
+                Blocks blocks;
+                auto executor = queryExecute(*context.context, /*internal=*/true);
+                executor->execute([&blocks](const Block & block) { blocks.push_back(block); }).verify();
+                const auto route
+                    = TiForthBound::routeDecision(*context.context, request->root_executor().executor_id());
+                ASSERT_TRUE(route.has_value());
+                EXPECT_EQ(route->enabled, on);
+                EXPECT_EQ(route->native_reason, String{});
+                EXPECT_EQ(route->cause, String{});
+                executor.reset();
+                const auto actual = vstackBlocks(std::move(blocks)).getColumnsWithTypeAndName();
+                ASSERT_COLUMNS_EQ_UR(expected, actual);
+                EXPECT_EQ(signedRows(expected), signedRows(actual));
             }
         }
     }

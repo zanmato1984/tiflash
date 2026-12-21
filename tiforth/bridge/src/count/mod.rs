@@ -6,6 +6,8 @@
 mod decimal_extrema;
 mod driver;
 mod parallel;
+#[cfg(test)]
+mod value_extrema;
 use super::{
     arrays, failure,
     native_error::{NativeError, slice},

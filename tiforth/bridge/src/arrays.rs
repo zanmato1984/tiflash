@@ -625,6 +625,30 @@ pub(crate) mod testing {
         }
     }
 
+    /// A native FLOAT or DOUBLE column: TiFlash's ColumnFloat32 or
+    /// ColumnFloat64 words, borrowed without an integer carrier.
+    pub(crate) fn floats<T: Copy>(values: &[T], nulls: Option<&[u8]>) -> Column {
+        Column {
+            values: values.as_ptr().cast(),
+            offsets: ptr::null(),
+            nulls: nulls.map_or(ptr::null(), <[u8]>::as_ptr),
+            bytes: 0,
+            integer: 0,
+        }
+    }
+
+    /// A native UInt64 column, the carrier of DATE and DATETIME packed civil
+    /// words (NativeBlock.h, BoundFlashUInt64).
+    pub(crate) fn unsigned_words(values: &[u64], nulls: Option<&[u8]>) -> Column {
+        Column {
+            values: values.as_ptr().cast(),
+            offsets: ptr::null(),
+            nulls: nulls.map_or(ptr::null(), <[u8]>::as_ptr),
+            bytes: 0,
+            integer: 8,
+        }
+    }
+
     /// A page of `columns`; the bridge takes it over when it is offered.
     pub(crate) fn page(columns: &[Column], rows: usize) -> Page {
         Page {
