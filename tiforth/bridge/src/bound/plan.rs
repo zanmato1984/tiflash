@@ -280,6 +280,17 @@ impl HostTree for Tree<'_> {
         let value = match (node.tag, ty.kind) {
             (INT64, SqlKind::Signed { .. }) => Scalar::I64(Some(node.number.cast_signed())),
             (UINT64, SqlKind::Unsigned { .. }) => Scalar::U64(Some(node.number)),
+            // Go encodes a constant by its datum, not its declaration: the
+            // internal 0 and 1 (`NewZero`, `NewOne`) are Int64 datums typed
+            // TINYINT UNSIGNED, as in the `count = 0` guard Go's MPP AVG
+            // split pushes (`ConvertAvgForMPP`). A value both readings agree
+            // on binds as the declared type.
+            (INT64, SqlKind::Unsigned { .. }) if node.number.cast_signed() >= 0 => {
+                Scalar::U64(Some(node.number))
+            }
+            (UINT64, SqlKind::Signed { .. }) if node.number.cast_signed() >= 0 => {
+                Scalar::I64(Some(node.number.cast_signed()))
+            }
             (FLOAT64, SqlKind::Float64) => Scalar::F64(Some(f64::from_bits(node.number))),
             (TIME, SqlKind::DateTime { fsp }) => Scalar::DateTime(Some(
                 DateTimeValue::from_packed(node.number, fsp).map_err(Failure::transport)?,
@@ -745,6 +756,105 @@ mod tests {
             .collect();
         assert_eq!(nullable, [true, true, false, false]);
         assert_eq!(plan.output_nullable, [true; 4]);
+    }
+
+    /// Go's MPP AVG split divides by `CASE WHEN count = 0 THEN 1 ELSE count
+    /// END`, whose 0 and 1 are Int64 datums declared TINYINT UNSIGNED. They
+    /// bind as unsigned literals and the CASE takes the 1 into its BIGINT
+    /// result; a negative Int64 under an unsigned declaration has no single
+    /// value and stays a transport failure.
+    #[test]
+    fn unsigned_declared_int64_literals_bind_by_value() {
+        use tiforth_expression::{CompiledExpression, compat::SynchronousEvaluation};
+        use tiforth_functions::{
+            cast::CivilTimeZone,
+            scalar::EvalContext,
+            statement::{StatementContext, StatementSettings},
+        };
+
+        const NOT_NULL: i32 = 1;
+        let count = FieldType {
+            width: 21,
+            ..bigint(NOT_NULL)
+        };
+        let tiny_unsigned = FieldType {
+            tp: 1,
+            flags: UNSIGNED,
+            width: 1,
+            decimal: 0,
+            collate: 63,
+            array: 0,
+        };
+        // Go's comparison builtins return BIGINT(1).
+        let compared = FieldType {
+            width: 1,
+            ..bigint(0)
+        };
+        let exprs = [
+            node(count, COLUMN, 0, b"", &[]),
+            node(tiny_unsigned, INT64, 0, b"", &[]),
+            node(compared, CALL, 0, b"EQInt\0", &[0, 1]),
+            node(tiny_unsigned, INT64, 1, b"", &[]),
+            node(count, CALL, 0, b"CaseWhenInt\0", &[2, 3, 0]),
+        ];
+        let plan = unsafe { bind(&[count], &exprs, &[2, 4], false, &dag()) }
+            .unwrap_or_else(|failure| panic!("{failure:?}"));
+        let binding = host_binding();
+        let input = [(
+            "0".to_string(),
+            binding.column(&wire_field(count, "", 0)).unwrap(),
+        )];
+        let fields = fields(&input);
+        let schema = LogicalSchema::new(&fields).unwrap();
+        let statement = StatementContext::try_from(StatementSettings {
+            flags: plan.flags,
+            time_zone: CivilTimeZone::UTC,
+            now: None,
+            div_precision_increment: 4,
+            default_week_format: None,
+            max_allowed_packet: None,
+            block_encryption_mode: None,
+        })
+        .unwrap();
+        let mut context = EvalContext {
+            statement: &statement,
+            report: &mut |_, _, _| Ok(()),
+        };
+        let guard = CompiledExpression::from_bound(&plan.outputs[0].1, schema).unwrap();
+        let divisor = CompiledExpression::from_bound(&plan.outputs[1].1, schema).unwrap();
+        for (row, (count, zero, expected)) in [(0, true, 1), (3, false, 3)].into_iter().enumerate()
+        {
+            let input = [Scalar::I64(Some(count))];
+            assert_eq!(
+                guard
+                    .execute_row_with_context(&input, row, &mut context)
+                    .unwrap(),
+                Scalar::Boolean(Some(zero)),
+            );
+            assert_eq!(
+                divisor
+                    .execute_row_with_context(&input, row, &mut context)
+                    .unwrap(),
+                Scalar::I64(Some(expected)),
+            );
+        }
+
+        let negative = [node(
+            tiny_unsigned,
+            INT64,
+            (-1_i64).cast_unsigned(),
+            b"",
+            &[],
+        )];
+        let failure = unsafe { bind(&[count], &negative, &[0], false, &dag()) }
+            .err()
+            .expect("no single value");
+        assert_eq!(failure.origin, b"host_adapter\0");
+        assert!(
+            failure.text.contains("literal differs from its bound type"),
+            "{}",
+            failure.text
+        );
     }
 
     /// A call declaring a result Go rewrites as it produces it (FLOAT or
