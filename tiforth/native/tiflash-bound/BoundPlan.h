@@ -32,6 +32,9 @@ struct Observation
         // refused it: the shared binding, the bridge or the C++ encoder.
         String catalog_decline, decline_source;
         String native_reason;
+        // The native reason recorded with the catalog decline. A later
+        // reason for another check makes the decline no longer the cause.
+        String decline_reason;
     };
     std::map<String, Stage> stages;
     std::map<String, std::pair<String, UInt64>> parent_limits;
@@ -50,6 +53,7 @@ struct Observation
         {
             stage.catalog_decline = std::move(delta.catalog_decline);
             stage.decline_source = std::move(delta.decline_source);
+            stage.decline_reason = stage.native_reason;
         }
     }
     size_t submissions = 0;
@@ -110,7 +114,12 @@ struct RouteDecision
 {
     bool enabled;
     String native_reason;
+    // The check that sent a bound stage native: "<source>: <text>" from its
+    // catalog decline (routes.md, cause). Empty when none was recorded.
+    String cause;
 };
+// One printable line for a route record's cause.
+String declineCause(const String & source, const String & text);
 std::optional<RouteDecision> routeDecision(const Context &, const String & id);
 // How an admitted input column reaches TiForth (#bootstrap:#130). TiFlash
 // stores integers at their declared width, so the bridge borrows the native

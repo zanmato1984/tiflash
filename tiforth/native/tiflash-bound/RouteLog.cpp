@@ -79,7 +79,8 @@ void addRecord(
     const String & name,
     bool enabled,
     const char * engine,
-    const char * reason = nullptr)
+    const char * reason = nullptr,
+    const String & cause = {})
 {
     Poco::JSON::Object record;
     record.set("host", "tiflash");
@@ -90,6 +91,8 @@ void addRecord(
     record.set("switch", enabled ? "on" : "off");
     if (reason)
         record.set("reason", reason);
+    if (!cause.empty())
+        record.set("cause", cause);
     std::ostringstream json;
     record.stringify(json);
     executor.addRouteRecord(std::move(json).str());
@@ -116,7 +119,8 @@ void recordRoute(const Context & ctx, const PhysicalPlanNode & plan, Operator & 
         addRecord(executor, stmt, id, name, on, "tiforth");
     else
         addRecord(executor, stmt, id, name, on, "native",
-            !on ? "switch_off" : route->native_reason.empty() ? nativeReason(type) : route->native_reason.c_str());
+            !on ? "switch_off" : route->native_reason.empty() ? nativeReason(type) : route->native_reason.c_str(),
+            on ? route->cause : String{});
 
     // A pushed-down filter opens with the scan, but its computation is
     // separate from the retained storage read.

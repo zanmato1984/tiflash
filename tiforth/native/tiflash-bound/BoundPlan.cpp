@@ -691,8 +691,23 @@ std::optional<RouteDecision> routeDecision(const Context & ctx, const String & i
     std::lock_guard stages_lock(audit.stages_mutex);
     const auto stage = audit.stages.find(id);
     if (stage == audit.stages.end())
-        return RouteDecision{registration->second.enabled, {}};
-    return RouteDecision{registration->second.enabled, stage->second.native_reason};
+        return RouteDecision{registration->second.enabled, {}, {}};
+    const auto & recorded = stage->second;
+    return RouteDecision{
+        registration->second.enabled,
+        recorded.native_reason,
+        recorded.catalog_decline.empty() || recorded.decline_reason != recorded.native_reason
+            ? String{}
+            : declineCause(recorded.decline_source, recorded.catalog_decline)};
+}
+String declineCause(const String & source, const String & text)
+{
+    String cause = source + ": " + text;
+    // The route validator requires printable text on one line.
+    for (auto & c : cause)
+        if (static_cast<unsigned char>(c) < 0x20 || c == 0x7f)
+            c = ' ';
+    return cause;
 }
 void nativeCompute(const Context & ctx, const String & id)
 {
