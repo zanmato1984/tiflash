@@ -96,16 +96,27 @@ impl Error {
         move |error| Self::Bind { scope, error }
     }
 
-    /// A native quota refusal, which the host classifies itself.
+    /// A native quota refusal, which the host classifies itself: TiForth's
+    /// own, or one a key, a function state or an Arrow error carries.
     fn denied(&self) -> bool {
-        matches!(
-            self,
-            Self::Operator(AggregateError::Memory(MemoryError::Denied))
-                | Self::Bind {
-                    error: AggregateError::Memory(MemoryError::Denied),
-                    ..
-                }
-        )
+        match self {
+            Self::Operator(error) | Self::Bind { error, .. } => denied(error),
+            _ => false,
+        }
+    }
+}
+
+fn denied(error: &AggregateError) -> bool {
+    match error {
+        AggregateError::Memory(MemoryError::Denied)
+        | AggregateError::Key(SqlKeyError::Memory(MemoryError::Denied))
+        | AggregateError::Distinct(DistinctCountError::Memory(MemoryError::Denied))
+        | AggregateError::GroupConcat(GroupConcatError::Memory(MemoryError::Denied)) => true,
+        AggregateError::Arrow(arrow_schema::ArrowError::ExternalError(inner)) => {
+            inner.downcast_ref::<MemoryError>() == Some(&MemoryError::Denied)
+                || inner.downcast_ref::<AggregateError>().is_some_and(denied)
+        }
+        _ => false,
     }
 }
 
@@ -1201,6 +1212,34 @@ mod tests {
             assert_eq!(ffi(|| Ok(status)), status);
             assert_eq!(take_through_abi(), None);
         }
+    }
+
+    /// A refusal a key, a function state or an Arrow error carries is still
+    /// the host's own refusal (status 1), which the host reports itself.
+    #[test]
+    fn a_wrapped_quota_refusal_is_a_refusal() {
+        crate::failure::take();
+        let external = |inner: Box<dyn std::error::Error + Send + Sync>| {
+            AggregateError::Arrow(arrow_schema::ArrowError::ExternalError(inner))
+        };
+        let refusals = [
+            AggregateError::Key(SqlKeyError::Memory(MemoryError::Denied)),
+            AggregateError::Distinct(DistinctCountError::Memory(MemoryError::Denied)),
+            AggregateError::GroupConcat(GroupConcatError::Memory(MemoryError::Denied)),
+            external(Box::new(MemoryError::Denied)),
+            external(Box::new(AggregateError::Key(SqlKeyError::Memory(
+                MemoryError::Denied,
+            )))),
+        ];
+        for error in refusals {
+            assert_eq!(ffi(|| Err(Error::Operator(error))), 1);
+            assert_eq!(take_through_abi(), None);
+        }
+        let other = external(Box::new(arrow_schema::ArrowError::ComputeError(
+            "not a refusal".into(),
+        )));
+        assert_eq!(ffi(|| Err(Error::Operator(other))), FAILED);
+        assert!(take_through_abi().is_some());
     }
 
     /// A DECIMAL SUM input crosses as working words (arrays.rs), so the
