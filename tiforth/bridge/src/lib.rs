@@ -5,6 +5,7 @@ mod arrays;
 mod bound;
 mod count;
 mod dag;
+mod failure;
 mod integer_input;
 mod locate;
 mod memory;

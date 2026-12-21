@@ -13,6 +13,7 @@
 #include <TiDB/Decode/TypeMapping.h>
 #include <TiDB/Schema/TiDB.h>
 
+#include "../../tiflash/BridgeFailure.h"
 #include "State.h"
 
 
@@ -216,19 +217,28 @@ struct SelectionTask
         // A BP continuation resumes only this input. The first survivor still
         // goes directly to the result queue, before joining later runs.
         const auto status = flash_selection_step_batch(&group, id, &counts, emitted ? ranges.size() : 1);
+        // Take the bridge's reason before the binding probes below call it
+        // again, even when a host error is rethrown instead.
+        std::optional<std::string> bridge_failure;
+        if (status == WhereStep::Error)
+            bridge_failure = TiForthBridge::takeFailure();
         account.checkFailure();
         if (run.trace_enabled && proof && !proof->binding.executed_operator && counts.inputs)
         {
-            require(flash_selection_binding(&group, id, &proof->binding), "missing executed BP task binding");
+            if (!flash_selection_binding(&group, id, &proof->binding))
+                throw std::runtime_error(TiForthBridge::failureMessage("missing executed BP task binding"));
             proof->group = reinterpret_cast<uintptr_t>(&group);
             proof->plan = reinterpret_cast<uintptr_t>(&plan);
             proof->task = reinterpret_cast<uintptr_t>(this);
         }
-        if (!proof && run.trace_enabled && plan.operand_count == 4 && counts.inputs && !run.disk_binding.executed_operator)
-            require(flash_selection_binding(&group, id, &run.disk_binding), "missing executed disk comparison binding");
+        if (!proof && run.trace_enabled && plan.operand_count == 4 && counts.inputs
+            && !run.disk_binding.executed_operator && !flash_selection_binding(&group, id, &run.disk_binding))
+            throw std::runtime_error(TiForthBridge::failureMessage("missing executed disk comparison binding"));
         if (error)
             std::rethrow_exception(error);
-        require(status != WhereStep::Error && !offered, "BP failed to consume the native offer");
+        if (status == WhereStep::Error)
+            throw std::runtime_error(TiForthBridge::describeFailure("BP Selection step failed", bridge_failure));
+        require(!offered, "BP failed to consume the native offer");
         continuation = status == WhereStep::OutputWithContinuation;
         if (used)
         {
@@ -294,7 +304,8 @@ struct SelectionGroup
         else
             compiled.reset(flash_selection_bind_group(
                 operands.data(), plan->operand_count, 0, 1, terminals.data(), terminals.size(), memory));
-        require(compiled != nullptr, "could not bind native group's BP Selection");
+        if (!compiled)
+            throw std::runtime_error(TiForthBridge::failureMessage("could not bind native group's BP Selection"));
         ++run.group_binds;
         ++run.audit->opens;
     }

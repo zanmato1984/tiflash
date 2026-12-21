@@ -33,6 +33,7 @@
 #include "../tiflash-bound/DagSettings.h"
 #include "../tiflash-bound/NativeBlock.h"
 #include "../tiflash-bound/RouteLog.h"
+#include "../tiflash/BridgeFailure.h"
 #include "../tiflash/RetainedTrackerChain.h"
 #include "State.h"
 
@@ -189,6 +190,11 @@ void checkBridge(Run & run, int rc, const char * phase)
 {
     if (rc == 0)
         return;
+    // A quota refusal (1) leaves no bridge reason. Take any other reason on
+    // this thread now, even when the host's own error wins below.
+    std::optional<std::string> reason;
+    if (rc != 1)
+        reason = TiForthBridge::takeFailure();
     run.audit->failure_phase = phase;
     close(run);
     if (run.audit->error)
@@ -196,7 +202,12 @@ void checkBridge(Run & run, int rc, const char * phase)
         require((rc == 1) == (run.audit->denied_version != 0), "bridge lost native error classification");
         std::rethrow_exception(run.audit->error);
     }
-    throw std::runtime_error("scheduled grouped COUNT bridge failed");
+    if (!reason)
+        throw std::logic_error(
+            "internal error: TiForth COUNT bridge returned " + std::to_string(rc) + " at " + phase
+            + " without a reason");
+    throw std::runtime_error(
+        TiForthBridge::describeFailure(std::string("scheduled grouped COUNT failed at ") + phase, reason));
 }
 
 // A DOP-one build holds at most its current native input. Rust's
@@ -424,10 +435,14 @@ void dropParallelHandle(void * ptr) noexcept
     delete static_cast<std::shared_ptr<ParallelCountOrigin> *>(ptr);
 }
 
-void checkParallel(const Run & run, int status)
+void checkParallel(const Run & run, int status, const char * phase)
 {
     if (status == 0)
         return;
+    // As in checkBridge: a quota refusal (1) leaves no bridge reason.
+    std::optional<std::string> reason;
+    if (status != 1)
+        reason = TiForthBridge::takeFailure();
     std::exception_ptr error;
     if (run.parallel_origin)
     {
@@ -437,7 +452,12 @@ void checkParallel(const Run & run, int status)
     }
     if (error)
         std::rethrow_exception(error);
-    throw std::runtime_error("scheduled multi-lane COUNT failed");
+    if (!reason)
+        throw std::logic_error(
+            "internal error: TiForth multi-lane COUNT bridge returned " + std::to_string(status) + " at " + phase
+            + " without a reason");
+    throw std::runtime_error(
+        TiForthBridge::describeFailure(std::string("scheduled multi-lane COUNT failed at ") + phase, reason));
 }
 
 class ParallelBuild final : public SinkOp
@@ -457,14 +477,14 @@ public:
         const CountWorkerScope worker(run.parallel_inputs, CountWorker::Build, lane);
         if (!block)
         {
-            checkParallel(run, scheduled_count_parallel_offer(run.parallel_fragment.get(), lane, nullptr));
+            checkParallel(run, scheduled_count_parallel_offer(run.parallel_fragment.get(), lane, nullptr), "build EOF");
             return OperatorStatus::FINISHED;
         }
         auto owner = std::make_unique<TiForthBound::NativePage>();
         owner->block = std::move(block);
         const auto page = owner->describe(run.input_names, run.prehashed_input, nativeUnaryValueHash);
         owner.release();
-        checkParallel(run, scheduled_count_parallel_offer(run.parallel_fragment.get(), lane, &page));
+        checkParallel(run, scheduled_count_parallel_offer(run.parallel_fragment.get(), lane, &page), "build input");
         return OperatorStatus::NEED_INPUT;
     }
 
@@ -501,7 +521,7 @@ protected:
         record.stringify(line);
         LOG_INFO(run.ctx.getDAGContext()->log, "TiForth executor route {}", line.str());
         const CountWorkerScope worker(run.parallel_inputs, CountWorker::Merge, partition);
-        checkParallel(run, scheduled_count_parallel_merge(run.parallel_fragment.get(), partition));
+        checkParallel(run, scheduled_count_parallel_merge(run.parallel_fragment.get(), partition), "merge");
         return ExecTaskStatus::FINISHED;
     }
 
@@ -534,7 +554,7 @@ protected:
     void finishImpl() override
     {
         if (!exec_context.isCancelled())
-            checkParallel(run, scheduled_count_parallel_publish(run.parallel_fragment.get()));
+            checkParallel(run, scheduled_count_parallel_publish(run.parallel_fragment.get()), "publish");
     }
 
 private:
@@ -623,7 +643,7 @@ public:
         const int status = scheduled_count_parallel_read(run.parallel_fragment.get(), lane, &page);
         if (status == 3)
             return OperatorStatus::HAS_OUTPUT;
-        checkParallel(run, status);
+        checkParallel(run, status, "result source");
         std::unique_ptr<void, decltype(&scheduled_count_drop_page)> owner(page.handle, scheduled_count_drop_page);
         require(owner && page.rows && page.width == header.columns(), "invalid parallel COUNT result page");
         Columns columns(page.width);
@@ -721,7 +741,8 @@ public:
             run.audit->producer = std::this_thread::get_id();
             require(run.scalar_count_layout, "retained probe requires a scalar grouping key and COUNT");
             run.retained.reset(scheduled_count_retain(page.handle));
-            require(static_cast<bool>(run.retained), "retained Arrow output missing");
+            if (!run.retained)
+                throw std::runtime_error(TiForthBridge::failureMessage("retained Arrow output missing"));
         }
         return OperatorStatus::HAS_OUTPUT;
     }
@@ -1451,7 +1472,7 @@ bool installBuild(
             &fragment,
             &run->parallel_outputs);
         run->parallel_fragment.reset(fragment);
-        checkParallel(*run, status);
+        checkParallel(*run, status, "initialization");
         require(run->parallel_fragment && run->parallel_outputs, "missing multi-lane HashAgg");
         run->route = Route::Selected;
         run->aggregate = aggregate;

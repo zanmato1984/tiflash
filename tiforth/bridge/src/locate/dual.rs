@@ -1,6 +1,6 @@
 //! Two bytewise calls over the same native page, with one BP result handoff.
 use super::{
-    Ctx, Expression, FlashLocate, LocateTypes, Out, Trace, compile_graph, input, invalid,
+    Ctx, Expression, FlashLocate, LocateTypes, Out, Trace, compile_graph, failure, input, invalid,
     make_fragment,
 };
 use arrow_array::{Array, Int32Array, Int64Array};
@@ -260,11 +260,8 @@ type Emit = unsafe extern "C" fn(*mut c_void, *const ColumnResult, usize) -> i32
 extern "C" fn flash_locate_dual_bind(collation: i32) -> *mut Arc<DualBinding> {
     match catch_unwind(|| DualBinding::bind(collation)) {
         Ok(Ok(binding)) => Box::into_raw(Box::new(Arc::new(binding))),
-        Ok(Err(error)) => {
-            eprintln!("{error}");
-            ptr::null_mut()
-        }
-        Err(_) => ptr::null_mut(),
+        Ok(Err(error)) => failure::fail(error, ptr::null_mut()),
+        Err(panic) => failure::panicked(&*panic, ptr::null_mut()),
     }
 }
 
@@ -296,11 +293,8 @@ unsafe extern "C" fn flash_locate_dual_start(
     }));
     match formed {
         Ok(Ok(fragment)) => Box::into_raw(Box::new(fragment)),
-        Ok(Err(error)) => {
-            eprintln!("{error}");
-            ptr::null_mut()
-        }
-        Err(_) => ptr::null_mut(),
+        Ok(Err(error)) => failure::fail(error, ptr::null_mut()),
+        Err(panic) => failure::panicked(&*panic, ptr::null_mut()),
     }
 }
 
@@ -313,7 +307,7 @@ unsafe extern "C" fn flash_locate_dual_next(
     trace: *mut Trace,
 ) -> i32 {
     let Some(fragment) = (unsafe { handle.as_mut() }) else {
-        return 2;
+        return failure::fail("dual LOCATE next: missing fragment", 2);
     };
     let result = catch_unwind(AssertUnwindSafe(|| {
         let Expression::Dual(plan) = &fragment.context.context().expression else {
@@ -350,12 +344,66 @@ unsafe extern "C" fn flash_locate_dual_next(
         Ok(Ok(status)) => status,
         Ok(Err(error)) => {
             fragment.finished = true;
-            fragment.error = Some(error);
-            2
+            failure::fail(error, 2)
         }
-        Err(_) => {
+        Err(panic) => {
             fragment.finished = true;
-            2
+            failure::panicked(&*panic, 2)
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::failure::tests::{assert_failed, take_through_abi};
+
+    unsafe extern "C" fn refuse(_: *mut c_void, _: *const ColumnResult, _: usize) -> i32 {
+        1
+    }
+
+    #[test]
+    fn every_failed_dual_locate_call_leaves_its_reason() {
+        assert!(flash_locate_dual_bind(0).is_null());
+        assert_failed("expected binary collation");
+        let unstarted =
+            unsafe { flash_locate_dual_start(ptr::null(), FlashMemory::refusing(), false) };
+        assert!(unstarted.is_null());
+        assert_failed("missing dual LOCATE binding");
+
+        let binding = flash_locate_dual_bind(63);
+        assert!(!binding.is_null());
+        let handle = unsafe { flash_locate_dual_start(binding, FlashMemory::refusing(), false) };
+        assert!(!handle.is_null());
+        crate::failure::take();
+        let next = || unsafe {
+            flash_locate_dual_next(
+                handle,
+                ptr::null(),
+                ptr::null_mut(),
+                refuse,
+                ptr::null_mut(),
+            )
+        };
+        assert_eq!(next(), 1);
+        assert_eq!(take_through_abi(), None);
+        assert_eq!(next(), 2);
+        assert_failed("LOCATE fragment already finished");
+        unsafe {
+            super::super::flash_locate_drop(handle);
+            flash_locate_dual_drop(binding);
+        }
+
+        let missing = unsafe {
+            flash_locate_dual_next(
+                ptr::null_mut(),
+                ptr::null(),
+                ptr::null_mut(),
+                refuse,
+                ptr::null_mut(),
+            )
+        };
+        assert_eq!(missing, 2);
+        assert_failed("dual LOCATE next: missing fragment");
     }
 }

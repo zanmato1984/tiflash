@@ -1,5 +1,6 @@
 // Real bound expression, BP source/pipe/sink and terminal; only the memory service and native caller are fixtures.
 use super::*;
+use crate::failure::tests::{assert_failed, take_through_abi};
 use tiforth_test_host::TestHost;
 
 unsafe extern "C" fn drop_literal(ptr: *mut c_void) {
@@ -262,4 +263,35 @@ fn only_a_real_page_invokes_the_bound_locate_pipe() {
     );
     assert_eq!((trace.pipe_calls, trace.sink_pages), (1, 1));
     assert_eq!(host.stats().live_bytes, 0);
+}
+
+#[test]
+fn every_failed_locate_call_leaves_its_reason() {
+    unsafe extern "C" fn keep(_: *mut c_void) {}
+    let unowned = NativeLiteral {
+        data: ptr::null(),
+        size: 0,
+        owner: ptr::null_mut(),
+        drop_owner: keep,
+    };
+    let unbound = unsafe { flash_locate_bind(unowned, 63, FlashMemory::refusing(), false) };
+    assert!(unbound.is_null());
+    assert_failed("invalid native binding");
+
+    let host = TestHost::new(1024);
+    let handle = Box::into_raw(Box::new(fragment(&host, false, 0xff)));
+    let mut caller = Caller::default();
+    let out = (&mut caller as *mut Caller).cast();
+    let next = || unsafe { flash_locate_next(handle, ptr::null(), out, receive, ptr::null_mut()) };
+    crate::failure::take();
+    assert_eq!(next(), 1);
+    assert_eq!(take_through_abi(), None);
+    assert_eq!(next(), 2);
+    assert_failed("LOCATE fragment already finished");
+    unsafe { flash_locate_drop(handle) };
+
+    let missing =
+        unsafe { flash_locate_next(ptr::null_mut(), ptr::null(), out, receive, ptr::null_mut()) };
+    assert_eq!(missing, 2);
+    assert_failed("LOCATE next: missing fragment");
 }

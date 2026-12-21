@@ -2,7 +2,7 @@
 
 mod dual;
 mod input;
-use super::memory;
+use super::{failure, memory};
 mod pipe;
 #[cfg(test)]
 mod tests;
@@ -126,7 +126,6 @@ impl SinkOperator<LocateTypes> for NativeEndpoint {
 pub struct FlashLocate {
     executor: PipeExec<LocateTypes>,
     context: Ctx,
-    error: Option<ArrowError>,
     finished: bool,
 }
 #[repr(C)]
@@ -227,7 +226,6 @@ fn make_fragment(
     Ok(FlashLocate {
         executor: stage.pipe_exec(),
         context: Ctx::new(query, RESUMER.clone(), AWAITER.clone()),
-        error: None,
         finished: false,
     })
 }
@@ -256,11 +254,8 @@ pub unsafe extern "C" fn flash_locate_bind(
     }));
     match formed {
         Ok(Ok(f)) => Box::into_raw(Box::new(f)),
-        Ok(Err(e)) => {
-            eprintln!("{e}");
-            ptr::null_mut()
-        }
-        Err(_) => ptr::null_mut(),
+        Ok(Err(e)) => failure::fail(e, ptr::null_mut()),
+        Err(panic) => failure::panicked(&*panic, ptr::null_mut()),
     }
 }
 impl FlashLocate {
@@ -363,7 +358,7 @@ pub unsafe extern "C" fn flash_locate_next(
     trace: *mut Trace,
 ) -> i32 {
     let Some(h) = (unsafe { handle.as_mut() }) else {
-        return 2;
+        return failure::fail("LOCATE next: missing fragment", 2);
     };
     match catch_unwind(AssertUnwindSafe(|| {
         h.step(unsafe { page.as_ref() }, caller, emit, unsafe {
@@ -371,24 +366,16 @@ pub unsafe extern "C" fn flash_locate_next(
         })
     })) {
         Ok(Ok(rc)) => rc,
+        // The host prefers its own originating exception and only reports
+        // this reason when it has none.
         Ok(Err(e)) => {
             h.finished = true;
-            h.error = Some(e);
-            2
+            failure::fail(e, 2)
         }
-        Err(_) => {
+        Err(panic) => {
             h.finished = true;
-            2
+            failure::panicked(&*panic, 2)
         }
-    }
-}
-/// Report a Rust protocol error only when no originating host exception is available.
-/// # Safety
-/// The handle is borrowed from the native caller and remains live during this call.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn flash_locate_report_error(handle: *const FlashLocate) {
-    if let Some(error) = unsafe { handle.as_ref() }.and_then(|h| h.error.as_ref()) {
-        eprintln!("{error}");
     }
 }
 /// # Safety

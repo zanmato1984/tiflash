@@ -7,6 +7,7 @@
 
 #include <algorithm>
 
+#include "../../tiflash/BridgeFailure.h"
 #include "State.h"
 
 namespace DB::TiForthProjectionPipeline
@@ -251,7 +252,9 @@ public:
             plan.outputs.size(),
             {this, read, accept},
             exportMemory(account)));
-        require(fragment != nullptr, "could not start the bound scheduled BP projection");
+        if (!fragment)
+            throw std::runtime_error(
+                TiForthBridge::failureMessage("could not start the bound scheduled BP projection"));
         ++run.audit->fragments;
     }
     String getName() const override { return "TiForthProjectionTransformOp"; }
@@ -265,10 +268,16 @@ public:
         offered = true;
         const bool eof = !current;
         const int status = flash_projection_next(fragment.get(), &run.audit->bp);
+        // Take the bridge's reason on this thread even when a host error wins.
+        std::optional<std::string> bridge_failure;
+        if (status == 2)
+            bridge_failure = TiForthBridge::takeFailure();
         if (account->failure)
             std::rethrow_exception(account->failure);
         if (failure)
             std::rethrow_exception(failure);
+        if (status == 2)
+            throw std::runtime_error(TiForthBridge::describeFailure("BP projection failed", bridge_failure));
         require(!offered && status == int(eof) && bool(current) == !eof, "unexpected BP projection transition");
         block = std::move(current);
         finished = eof;

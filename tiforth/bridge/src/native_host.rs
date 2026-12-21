@@ -23,6 +23,41 @@ pub struct FlashCountHost {
 unsafe impl Send for FlashCountHost {}
 unsafe impl Sync for FlashCountHost {}
 
+#[cfg(test)]
+impl FlashCountHost {
+    /// A host for entry points that fail before allocating: it refuses every
+    /// grant and owns no origin.
+    pub(crate) fn refusing() -> Self {
+        unsafe extern "C" fn refuse(
+            _: *mut c_void,
+            _: usize,
+            _: usize,
+            _: usize,
+            _: u16,
+            _: u16,
+            _: *mut *mut c_void,
+        ) -> i32 {
+            DENIED
+        }
+        unsafe extern "C" fn release(
+            _: *mut c_void,
+            _: *mut c_void,
+            _: usize,
+            _: usize,
+            _: u16,
+            _: u16,
+        ) {
+        }
+        unsafe extern "C" fn release_origin(_: *mut c_void) {}
+        Self {
+            origin: ptr::null_mut(),
+            allocate: refuse,
+            release,
+            release_origin,
+        }
+    }
+}
+
 impl Drop for FlashCountHost {
     fn drop(&mut self) {
         // SAFETY: the last owning Rust reference releases the C++ service.

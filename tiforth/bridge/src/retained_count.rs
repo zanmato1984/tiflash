@@ -4,6 +4,8 @@ use std::ffi::c_void;
 
 use arrow_array::{Int64Array, RecordBatch};
 
+use crate::failure;
+
 const OK: i32 = 0;
 const FAILED: i32 = 2;
 
@@ -23,12 +25,12 @@ pub unsafe extern "C" fn flash_count_slice_read(
     count: *mut i64,
 ) -> i32 {
     if slice.is_null() || key.is_null() || count.is_null() {
-        return FAILED;
+        return failure::fail("retained COUNT read: null slice or output", FAILED);
     }
     // SAFETY: caller retains the handle throughout this read.
     let page = unsafe { &*slice.cast::<RecordBatch>() };
     let (Some(keys), Some(counts)) = (i64_column(page, 0), i64_column(page, 1)) else {
-        return FAILED;
+        return failure::fail("retained COUNT read: expected two Int64 columns", FAILED);
     };
     // SAFETY: both output pointers satisfy the caller contract. Only nonempty
     // one-row RecordBatch slices are returned by the scheduled COUNT adapter.

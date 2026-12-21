@@ -1,6 +1,6 @@
 //! One synchronous BP task for a bound TiFlash expression stream.
 
-use super::{integer_input as input, invalid, memory};
+use super::{failure, integer_input as input, invalid, memory};
 use input::{FlashField, FlashInput};
 use std::ffi::c_void;
 use std::mem::MaybeUninit;
@@ -384,11 +384,8 @@ pub unsafe extern "C" fn flash_projection_bind(
     }));
     match result {
         Ok(Ok(fragment)) => Box::into_raw(Box::new(fragment)),
-        Ok(Err(err)) => {
-            eprintln!("{err}");
-            ptr::null_mut()
-        }
-        Err(_) => ptr::null_mut(),
+        Ok(Err(err)) => failure::fail(err, ptr::null_mut()),
+        Err(panic) => failure::panicked(&*panic, ptr::null_mut()),
     }
 }
 
@@ -403,7 +400,7 @@ pub unsafe extern "C" fn flash_projection_next(
 ) -> i32 {
     let (Some(run), Some(counts)) = (unsafe { fragment.as_mut() }, unsafe { counts.as_mut() })
     else {
-        return 2;
+        return failure::fail("projection next: missing fragment or counters", 2);
     };
     match catch_unwind(AssertUnwindSafe(|| {
         if run.finished {
@@ -425,12 +422,11 @@ pub unsafe extern "C" fn flash_projection_next(
         Ok(Ok(rc)) => rc,
         Ok(Err(err)) => {
             run.finished = true;
-            eprintln!("{err}");
-            2
+            failure::fail(err, 2)
         }
-        Err(_) => {
+        Err(panic) => {
             run.finished = true;
-            2
+            failure::panicked(&*panic, 2)
         }
     }
 }
@@ -441,5 +437,103 @@ pub unsafe extern "C" fn flash_projection_next(
 pub unsafe extern "C" fn flash_projection_drop(fragment: *mut FlashProjection) {
     if !fragment.is_null() {
         drop(unsafe { Box::from_raw(fragment) })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::failure::tests::{assert_failed, take_through_abi};
+
+    /// The native read terminal answers every read with the status it holds.
+    unsafe extern "C" fn read(stream: *mut c_void, _: *mut FlashInput) -> i32 {
+        unsafe { *stream.cast::<i32>() }
+    }
+
+    unsafe extern "C" fn accept(_: *mut c_void, _: *const FlashResult, _: usize, _: usize) -> i32 {
+        0
+    }
+
+    fn field() -> FlashField {
+        FlashField {
+            name: c"a".as_ptr(),
+            node: 0,
+            kind: 0,
+            nullable: 0,
+            display_width: -1,
+        }
+    }
+
+    /// Project column `a` of a native child whose reads all return `status`.
+    fn bound(status: &mut i32) -> *mut FlashProjection {
+        let (input, output) = (field(), field());
+        let native = FlashTerminals {
+            stream: ptr::from_mut(status).cast(),
+            read,
+            accept,
+        };
+        let fragment = unsafe {
+            flash_projection_bind(
+                &input,
+                1,
+                ptr::null(),
+                0,
+                &output,
+                1,
+                native,
+                FlashMemory::refusing(),
+            )
+        };
+        assert!(!fragment.is_null());
+        fragment
+    }
+
+    #[test]
+    fn every_failed_projection_call_leaves_its_reason() {
+        let mut status = 2;
+        let native = FlashTerminals {
+            stream: ptr::from_mut(&mut status).cast(),
+            read,
+            accept,
+        };
+        let unbound = unsafe {
+            flash_projection_bind(
+                ptr::null(),
+                0,
+                ptr::null(),
+                0,
+                ptr::null(),
+                0,
+                native,
+                FlashMemory::refusing(),
+            )
+        };
+        assert!(unbound.is_null());
+        assert_failed("null descriptors");
+
+        let mut counts = FlashCounts::default();
+        let fragment = bound(&mut status);
+        assert_eq!(unsafe { flash_projection_next(fragment, &mut counts) }, 2);
+        assert_failed("native child read failed");
+        unsafe { flash_projection_drop(fragment) };
+
+        assert_eq!(
+            unsafe { flash_projection_next(ptr::null_mut(), &mut counts) },
+            2
+        );
+        assert_failed("projection next: missing fragment or counters");
+    }
+
+    #[test]
+    fn projection_eof_leaves_no_reason() {
+        crate::failure::take();
+        let mut status = 1;
+        let mut counts = FlashCounts::default();
+        let fragment = bound(&mut status);
+        for _ in 0..2 {
+            assert_eq!(unsafe { flash_projection_next(fragment, &mut counts) }, 1);
+            assert_eq!(take_through_abi(), None);
+        }
+        unsafe { flash_projection_drop(fragment) };
     }
 }

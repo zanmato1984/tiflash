@@ -1,6 +1,7 @@
 #pragma once
 
 #include "../../projection/tiflash/ProjectionBridge.h"
+#include "../../tiflash/BridgeFailure.h"
 
 // Private host adaptation of ColumnString. Each native offset includes one trailing NUL.
 // A constant uses one physical value. Pointers are borrowed only during the synchronous call.
@@ -57,8 +58,8 @@ FlashLocate * flash_locate_bind(LocateLiteral literal, int32_t collation, FlashM
 FlashDualBinding * flash_locate_dual_bind(int32_t collation);
 void flash_locate_dual_drop(FlashDualBinding *);
 FlashLocate * flash_locate_dual_start(const FlashDualBinding *, FlashMemory, bool tracing);
+// Both nexts return 0 for a page and 1 for EOF; 2 is a failure that leaves its reason (BridgeFailure.h).
 int flash_locate_next(FlashLocate *, const LocatePage *, void *, LocateEmit, LocateTrace *);
 int flash_locate_dual_next(FlashLocate *, const LocateDualPage *, void *, LocateDualEmit, LocateTrace *);
-void flash_locate_report_error(const FlashLocate *);
 void flash_locate_drop(FlashLocate *);
 }

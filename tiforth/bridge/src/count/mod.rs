@@ -5,7 +5,7 @@
 mod driver;
 mod parallel;
 use super::{
-    arrays,
+    arrays, failure,
     native_error::{NativeError, slice},
     native_host, native_type,
 };
@@ -294,15 +294,14 @@ struct OutputPage {
     columns: Vec<arrays::Output>,
 }
 
+/// A quota refusal returns 1 without a reason: the host classifies it from its
+/// own allocator error. Every other error or panic leaves its reason.
 fn ffi(f: impl FnOnce() -> ResultCode) -> i32 {
     match catch_unwind(AssertUnwindSafe(f)) {
         Ok(Ok(rc)) => rc,
         Ok(Err(Error::Operator(AggregateError::Memory(MemoryError::Denied)))) => 1,
-        Ok(Err(error)) => {
-            eprintln!("scheduled COUNT: {error}");
-            FAILED
-        }
-        Err(_) => FAILED,
+        Ok(Err(error)) => failure::fail(format_args!("scheduled COUNT: {error}"), FAILED),
+        Err(panic) => failure::panicked(&*panic, FAILED),
     }
 }
 
@@ -774,7 +773,7 @@ pub unsafe extern "C" fn scheduled_count_retain(page: *const c_void) -> *mut c_v
         let batch = &unsafe { &*page.cast::<OutputPage>() }.batch;
         Box::into_raw(Box::new(batch.slice(0, 1))).cast()
     }))
-    .unwrap_or(std::ptr::null_mut())
+    .unwrap_or_else(|panic| failure::panicked(&*panic, std::ptr::null_mut()))
 }
 
 #[unsafe(no_mangle)]
@@ -790,6 +789,50 @@ pub unsafe extern "C" fn scheduled_count_drop(fragment: *mut Fragment) {
 mod tests {
     use super::*;
     use crate::dag::tests::request;
+    use crate::failure::tests::{assert_failed, take_through_abi};
+
+    unsafe extern "C" fn running(_: *mut c_void) -> bool {
+        false
+    }
+
+    #[test]
+    fn a_failed_count_call_leaves_its_reason() {
+        let status = unsafe {
+            scheduled_count_new(
+                FlashCountHost::refusing(),
+                1,
+                std::ptr::null(),
+                0,
+                std::ptr::null(),
+                0,
+                std::ptr::null(),
+                0,
+                std::ptr::null(),
+                0,
+                std::ptr::null(),
+                0,
+                false,
+                running,
+                std::ptr::null_mut(),
+            )
+        };
+        assert_eq!(status, FAILED);
+        assert_failed("scheduled COUNT: missing fragment destination");
+        assert_eq!(ffi(|| panic!("lost lane {}", 3)), FAILED);
+        assert_failed("Rust panic at the TiFlash boundary: lost lane 3");
+    }
+
+    #[test]
+    fn count_statuses_that_are_not_failures_leave_no_reason() {
+        crate::failure::take();
+        let denied = || Err(Error::Operator(AggregateError::Memory(MemoryError::Denied)));
+        assert_eq!(ffi(denied), 1);
+        assert_eq!(take_through_abi(), None);
+        for status in [0, EOF, NEED_INPUT] {
+            assert_eq!(ffi(|| Ok(status)), status);
+            assert_eq!(take_through_abi(), None);
+        }
+    }
 
     #[test]
     fn grouped_count_resolves_zone_before_any_lane_is_created() {

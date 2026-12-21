@@ -1,6 +1,6 @@
 //! A TiFlash native expression parent drives bound Rust BP Selection tasks.
 
-use super::{integer_input as input, invalid, memory};
+use super::{failure, integer_input as input, invalid, memory};
 
 use arrow_array::Int64Array;
 use arrow_schema::{ArrowError, DataType, Field, Schema, SchemaRef};
@@ -396,10 +396,10 @@ pub unsafe extern "C" fn flash_selection_binding(
     out: *mut Binding,
 ) -> bool {
     let (Some(group), Some(out)) = (unsafe { group.as_ref() }, unsafe { out.as_mut() }) else {
-        return false;
+        return failure::fail("Selection binding: missing group or output", false);
     };
     let Some(slot) = group.endpoints.slots.get(thread) else {
-        return false;
+        return failure::fail("Selection binding: unknown BP task id", false);
     };
     *out = Binding {
         executed_operator: slot.events.operator.load(Relaxed),
@@ -530,11 +530,8 @@ unsafe fn bind_from_host(
         )
     })) {
         Ok(Ok(run)) => Box::into_raw(Box::new(run)),
-        Ok(Err(err)) => {
-            eprintln!("{err}");
-            ptr::null_mut()
-        }
-        Err(_) => ptr::null_mut(),
+        Ok(Err(err)) => failure::fail(err, ptr::null_mut()),
+        Err(panic) => failure::panicked(&*panic, ptr::null_mut()),
     }
 }
 
@@ -658,17 +655,18 @@ pub unsafe extern "C" fn flash_selection_step_batch(
     max_steps: usize,
 ) -> i32 {
     let (Some(run), Some(counts)) = (unsafe { run.as_ref() }, unsafe { counts.as_mut() }) else {
-        return Step::Error as i32;
+        return failure::fail(
+            "Selection step: missing task or counters",
+            Step::Error as i32,
+        );
     };
+    // This ABI has no soft stop: every error, a native stop included, is a failure.
     match catch_unwind(AssertUnwindSafe(|| {
         run.step_batch(thread, counts, max_steps)
     })) {
         Ok(Ok(step)) => step as i32,
-        Ok(Err(err)) => {
-            eprintln!("{err}");
-            Step::Error as i32
-        }
-        Err(_) => Step::Error as i32,
+        Ok(Err(err)) => failure::fail(err, Step::Error as i32),
+        Err(panic) => failure::panicked(&*panic, Step::Error as i32),
     }
 }
 
@@ -681,7 +679,7 @@ pub unsafe extern "C" fn flash_selection_next(
     counts: *mut Counts,
 ) -> i32 {
     let (Some(run), Some(counts)) = (unsafe { run.as_ref() }, unsafe { counts.as_mut() }) else {
-        return 2;
+        return failure::fail("Selection next: missing task or counters", 2);
     };
     // This legacy ABI uses 3 for a stopped stream. Translate the typed source
     // error here before flattening outcomes into the separate Pipeline Model ABI.
@@ -697,11 +695,8 @@ pub unsafe extern "C" fn flash_selection_next(
     })) {
         Ok(Ok(status)) => status,
         Ok(Err(ArrowError::ExternalError(err))) if err.is::<NativeSoftStop>() => SOFT_STOP,
-        Ok(Err(err)) => {
-            eprintln!("{err}");
-            2
-        }
-        Err(_) => 2,
+        Ok(Err(err)) => failure::fail(err, 2),
+        Err(panic) => failure::panicked(&*panic, 2),
     }
 }
 
@@ -711,5 +706,114 @@ pub unsafe extern "C" fn flash_selection_next(
 pub unsafe extern "C" fn flash_selection_drop(run: *mut FlashSelection) {
     if !run.is_null() {
         drop(unsafe { Box::from_raw(run) });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::failure::tests::{assert_failed, take_through_abi};
+
+    /// The native read terminal answers every read with the status it holds.
+    unsafe extern "C" fn read(stream: *mut c_void, _: *mut FlashInput) -> i32 {
+        unsafe { *stream.cast::<i32>() }
+    }
+
+    unsafe extern "C" fn accept(
+        _: *mut c_void,
+        _: *const *const i64,
+        _: usize,
+        _: usize,
+        _: usize,
+    ) -> i32 {
+        0
+    }
+
+    /// Bind `a < b` over a native child whose reads all return `status`.
+    fn bound(status: &mut i32) -> *mut FlashSelection {
+        let fields = [(c"a", 0), (c"b", 1)].map(|(name, node)| FlashField {
+            name: name.as_ptr(),
+            node,
+            kind: 0,
+            nullable: 0,
+            display_width: -1,
+        });
+        let native = Terminals {
+            stream: std::ptr::from_mut(status).cast(),
+            read,
+            accept,
+        };
+        let run = unsafe {
+            flash_selection_bind(fields.as_ptr(), 2, 0, 1, native, FlashMemory::refusing())
+        };
+        assert!(!run.is_null());
+        run
+    }
+
+    #[test]
+    fn every_failed_selection_call_leaves_its_reason() {
+        let unbound = unsafe {
+            flash_selection_bind_group(
+                ptr::null(),
+                0,
+                0,
+                1,
+                ptr::null(),
+                0,
+                FlashMemory::refusing(),
+            )
+        };
+        assert!(unbound.is_null());
+        assert_failed("missing physical fields");
+
+        let mut counts = Counts::default();
+        let mut status = 2;
+        let run = bound(&mut status);
+        assert_eq!(
+            unsafe { flash_selection_step_batch(run, 0, &mut counts, 0) },
+            Step::Error as i32
+        );
+        assert_failed("expected a nonzero BP step limit");
+        assert_eq!(unsafe { flash_selection_next(run, &mut counts) }, 2);
+        assert_failed("native child read failed");
+        unsafe { flash_selection_drop(run) };
+
+        assert_eq!(
+            unsafe { flash_selection_step_batch(ptr::null(), 0, &mut counts, 1) },
+            Step::Error as i32
+        );
+        assert_failed("Selection step: missing task or counters");
+        assert_eq!(
+            unsafe { flash_selection_next(ptr::null_mut(), &mut counts) },
+            2
+        );
+        assert_failed("Selection next: missing task or counters");
+        let mut binding = MaybeUninit::uninit();
+        assert!(!unsafe { flash_selection_binding(ptr::null(), 0, binding.as_mut_ptr()) });
+        assert_failed("Selection binding: missing group or output");
+    }
+
+    #[test]
+    fn selection_eof_and_soft_stop_leave_no_reason() {
+        crate::failure::take();
+        let mut counts = Counts::default();
+        for (read_status, next_status) in [(1, 1), (SOFT_STOP, SOFT_STOP)] {
+            let mut status = read_status;
+            let run = bound(&mut status);
+            assert_eq!(
+                unsafe { flash_selection_next(run, &mut counts) },
+                next_status
+            );
+            assert_eq!(take_through_abi(), None);
+            unsafe { flash_selection_drop(run) };
+        }
+        let mut status = 1;
+        let run = bound(&mut status);
+        assert_eq!(
+            unsafe { flash_selection_step_batch(run, 0, &mut counts, 1) },
+            Step::Finished as i32
+        );
+        assert_eq!(take_through_abi(), None);
+        unsafe { flash_selection_drop(run) };
     }
 }

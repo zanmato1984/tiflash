@@ -460,7 +460,8 @@ public:
                                   delete static_cast<LiteralOwner *>(ptr);
                               }};
         fragment.reset(flash_locate_bind(literal, plan.collation, service, run.tracing));
-        require(fragment != nullptr, "could not compile the bound LOCATE BP fragment");
+        if (!fragment)
+            throw std::runtime_error(TiForthBridge::failureMessage("could not compile the bound LOCATE BP fragment"));
         if (run.tracing)
             ++run.audit->fragments;
     }
@@ -513,12 +514,17 @@ public:
             run.audit->bp.sink_pages = trace.sink_pages;
         }
         current = nullptr;
+        // The host's originating exception wins; the bridge reason is taken
+        // on this thread either way.
+        std::optional<std::string> bridge_failure;
+        if (rc == 2)
+            bridge_failure = TiForthBridge::takeFailure();
         if (account->failure)
             std::rethrow_exception(account->failure);
         if (failure)
             std::rethrow_exception(failure);
         if (rc == 2)
-            flash_locate_report_error(fragment.get());
+            throw std::runtime_error(TiForthBridge::describeFailure("LOCATE BP task failed", bridge_failure));
         require(rc == static_cast<int>(eof), "unexpected LOCATE BP task transition");
         finished = eof;
         return OperatorStatus::HAS_OUTPUT;
@@ -612,7 +618,9 @@ public:
             "dual LOCATE did not receive the originating query tracker");
         auto service = run.tracing ? memoryService<true>(account) : memoryService<false>(account);
         fragment.reset(flash_locate_dual_start(&bound, service, run.tracing));
-        require(fragment != nullptr, "could not compile the bound dual LOCATE BP fragment");
+        if (!fragment)
+            throw std::runtime_error(
+                TiForthBridge::failureMessage("could not compile the bound dual LOCATE BP fragment"));
         if (run.tracing)
             ++audit->fragments;
     }
@@ -672,12 +680,16 @@ public:
                 observation->overload_calls = {trace.overload_calls[0], trace.overload_calls[1]};
         }
         current = nullptr;
+        // As for the literal LOCATE: take the reason, prefer the host's exception.
+        std::optional<std::string> bridge_failure;
+        if (rc == 2)
+            bridge_failure = TiForthBridge::takeFailure();
         if (account->failure)
             std::rethrow_exception(account->failure);
         if (failure)
             std::rethrow_exception(failure);
         if (rc == 2)
-            flash_locate_report_error(fragment.get());
+            throw std::runtime_error(TiForthBridge::describeFailure("dual LOCATE BP task failed", bridge_failure));
         require(rc == static_cast<int>(eof), "unexpected dual LOCATE BP task transition");
         finished = eof;
         return OperatorStatus::HAS_OUTPUT;
@@ -769,7 +781,8 @@ bool selectProjection(
         const auto binding = std::make_shared<const BoundDualLocate>(std::move(*plan));
         const std::unique_ptr<FlashDualBinding, decltype(&flash_locate_dual_drop)> bound{
             flash_locate_dual_bind(binding->collation), flash_locate_dual_drop};
-        require(bound != nullptr, "could not bind both binary LOCATE functions");
+        if (!bound)
+            throw std::runtime_error(TiForthBridge::failureMessage("could not bind both binary LOCATE functions"));
         for (size_t id = 0; id < group.concurrency(); ++id)
             group.getCurBuilder(id).appendTransformOp(
                 std::make_unique<DualLocateTransform>(exec, req, run, binding, *bound, id));

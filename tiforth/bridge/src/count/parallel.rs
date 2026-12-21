@@ -286,6 +286,7 @@ mod tests {
 
     use super::*;
     use crate::count::OutputPage;
+    use crate::failure::tests::assert_failed;
 
     fn evaluate(keyed: bool, lanes: &[&[i64]]) -> Vec<RecordBatch> {
         let memory = HostMemory::new(Arc::new(SystemAllocator));
@@ -398,6 +399,39 @@ mod tests {
             }
         }
         batches
+    }
+
+    #[test]
+    fn a_rejected_parallel_count_leaves_its_reason() {
+        unsafe extern "C" fn running(_: *mut c_void) -> bool {
+            false
+        }
+        let mut fragment = std::ptr::null_mut();
+        let mut outputs = 0;
+        let status = unsafe {
+            scheduled_count_parallel_new(
+                FlashCountHost::refusing(),
+                1,
+                std::ptr::null(),
+                0,
+                std::ptr::null(),
+                0,
+                std::ptr::null(),
+                0,
+                std::ptr::null(),
+                0,
+                std::ptr::null(),
+                false,
+                0,
+                1,
+                running,
+                &mut fragment,
+                &mut outputs,
+            )
+        };
+        assert_eq!(status, crate::count::FAILED);
+        assert!(fragment.is_null());
+        assert_failed("scheduled COUNT: COUNT requires a native build lane");
     }
 
     #[test]
