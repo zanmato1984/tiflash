@@ -147,6 +147,9 @@ struct End {
     offered: Mutex<Option<Option<Batch>>>,
     output: Sink,
     declared: Declared,
+    /// The memory a Projection's working DECIMAL results are narrowed in
+    /// when they leave TiForth (`arrays::narrow_output_decimals`).
+    narrow: Option<HostMemory>,
 }
 /// The schema the host declared for the blocks it receives. Every emitted
 /// block passes `tiforth_types::slice_as_declared` before the host copies it,
@@ -205,6 +208,12 @@ impl SinkOperator<ArrowTypes> for End {
     }
     fn sink(&self, _: &Ctx, _: usize, b: Option<Batch>) -> Step {
         let b = b.ok_or_else(|| invalid("unexpected sink resumption"))?;
+        let b = match &self.narrow {
+            Some(memory) => arrays::narrow_output_decimals(&b, memory)
+                .map_err(|error| invalid(Failure::from(error)))?
+                .map_or(b, Arc::new),
+            None => b,
+        };
         let declared = self.declared.schema(b.schema_ref())?;
         let b = tiforth_types::slice_as_declared(declared, &b, 0..b.num_rows())
             .map_err(|code| invalid(format!("TiForth result block: {code:?}")))?;
@@ -343,6 +352,7 @@ pub(super) fn prepare(
         offered: Mutex::default(),
         output: Sink::DETACHED,
         declared: Declared::Input(schema.clone()),
+        narrow: None,
     });
     let pipe = Arc::new(Pipe {
         sink: Sink::DETACHED,
@@ -397,17 +407,21 @@ impl Run {
             config = config.warning_budget(budget);
         }
         let inner = prepared.operator.instance(memory.clone(), Some(config))?;
-        let declared = match prepared.operator {
-            Operator::Selection(_) => Declared::Input(prepared.schema.clone()),
-            Operator::Projection(_) => Declared::Outputs {
-                nullable: plan.output_nullable.clone(),
-                schema: OnceLock::new(),
-            },
+        let (declared, narrow) = match prepared.operator {
+            Operator::Selection(_) => (Declared::Input(prepared.schema.clone()), None),
+            Operator::Projection(_) => (
+                Declared::Outputs {
+                    nullable: plan.output_nullable.clone(),
+                    schema: OnceLock::new(),
+                },
+                Some(memory.clone()),
+            ),
         };
         let input = Arc::new(End {
             offered: Mutex::default(),
             output: sink,
             declared,
+            narrow,
         });
         let pipe = Arc::new(Pipe {
             sink,
@@ -454,6 +468,43 @@ impl Run {
             }
         }
     }
+}
+
+/// The results a run writes back, each as its output kind and values.
+#[cfg(test)]
+pub(super) type Written = Vec<(u32, Vec<Option<arrow_buffer::i256>>)>;
+
+/// The results a run of `plan` writes back for one native page, for tests
+/// of the native boundary.
+#[cfg(test)]
+pub(super) fn execute(
+    plan: &Plan,
+    columns: &[arrays::Column],
+    rows: usize,
+) -> Result<Written, Failure> {
+    unsafe extern "C" fn write(
+        state: *mut c_void,
+        outputs: *const arrays::Output,
+        width: usize,
+        rows: usize,
+    ) -> i32 {
+        let written = unsafe { &mut *state.cast::<Written>() };
+        for output in unsafe { std::slice::from_raw_parts(outputs, width) } {
+            written.push(unsafe { arrays::native::values(output, rows) });
+        }
+        0
+    }
+    let mut written = Written::new();
+    let sink = Sink {
+        state: std::ptr::from_mut(&mut written).cast(),
+        write,
+        ..Sink::DETACHED
+    };
+    let mut run = Run::start(plan, FlashMemory::system(), sink, None)?;
+    run.push(Some(arrays::native::page(columns, rows)))?;
+    run.push(None)?;
+    drop(run);
+    Ok(written)
 }
 
 #[cfg(test)]

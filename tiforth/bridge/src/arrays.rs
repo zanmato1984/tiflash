@@ -425,6 +425,83 @@ pub(crate) fn fit_aggregate_decimals(
     batch: &RecordBatch,
     memory: &HostMemory,
 ) -> Result<RecordBatch, NativeError> {
+    fit_working_decimals(batch, memory, AGGREGATE_FIT_SITE, |decimal, _, scale| {
+        decimal.round_half_up(scale).map_err(NativeError::transport)
+    })
+}
+
+/// Aggregate results fitted to their declared DECIMAL.
+const AGGREGATE_FIT_SITE: SiteId = SiteId::host(0x5185);
+/// Projection results narrowed from working words to their declared DECIMAL.
+const OUTPUT_NARROW_SITE: SiteId = SiteId::host(0x5186);
+
+/// Narrow the working DECIMAL results of a Projection to the fitted
+/// coefficients TiFlash writes back, or `None` when no result is working.
+/// TiFlash's Decimal columns keep no working header, so the native boundary
+/// is where Go's value is presented: rounded half up to its result scale,
+/// which must be the declared scale, as Go's `MyDecimal.String` rounds to
+/// `resultFrac` (types/mydecimal.go:277-282 at 455ad14a). Only hidden
+/// working digits beyond that scale are
+/// rounded away; a value whose result scale differs from the declaration or
+/// whose rounded coefficient exceeds the declared precision is an internal
+/// error, never a truncation. Working values between TiForth operators keep
+/// their words.
+pub(crate) fn narrow_output_decimals(
+    batch: &RecordBatch,
+    memory: &HostMemory,
+) -> Result<Option<RecordBatch>, NativeError> {
+    let working = batch
+        .schema_ref()
+        .fields()
+        .iter()
+        .try_fold(false, |any, field| {
+            DecimalIntermediateLayout::from_arrow_field(field)
+                .map(|layout| any || layout.is_some())
+                .map_err(NativeError::transport)
+        })?;
+    if !working {
+        return Ok(None);
+    }
+    fit_working_decimals(batch, memory, OUTPUT_NARROW_SITE, narrow_output).map(Some)
+}
+
+/// One working result at its declared DECIMAL(`precision`, `scale`).
+fn narrow_output(
+    decimal: DecimalIntermediate,
+    precision: u8,
+    scale: u8,
+) -> Result<DecimalIntermediate, NativeError> {
+    let Some((_, _, _, result_scale, _)) = decimal.words() else {
+        return Err(NativeError::transport(
+            "a working DECIMAL result is not in the words layout",
+        ));
+    };
+    if result_scale != scale {
+        return Err(NativeError::transport(format!(
+            "a working DECIMAL result at scale {result_scale} is declared DECIMAL({precision},{scale})"
+        )));
+    }
+    let rounded = decimal
+        .round_half_up(scale)
+        .map_err(NativeError::transport)?;
+    let coefficient = rounded.coefficient().map_err(NativeError::transport)?;
+    let limit = i256::from_i128(10)
+        .checked_pow(u32::from(precision))
+        .ok_or_else(|| NativeError::transport("DECIMAL precision beyond the native carrier"))?;
+    if coefficient >= limit || coefficient <= -limit {
+        return Err(NativeError::transport(format!(
+            "a working DECIMAL result is outside DECIMAL({precision},{scale})"
+        )));
+    }
+    Ok(rounded)
+}
+
+fn fit_working_decimals(
+    batch: &RecordBatch,
+    memory: &HostMemory,
+    site: SiteId,
+    fit: impl Fn(DecimalIntermediate, u8, u8) -> Result<DecimalIntermediate, NativeError> + Copy,
+) -> Result<RecordBatch, NativeError> {
     let mut fields = Vec::with_capacity(batch.num_columns());
     let mut columns = Vec::with_capacity(batch.num_columns());
     for (field, column) in batch.schema_ref().fields().iter().zip(batch.columns()) {
@@ -446,14 +523,19 @@ pub(crate) fn fit_aggregate_decimals(
             DataType::Decimal128(precision, scale) => fit_decimal::<Decimal128Type>(
                 values,
                 layout,
-                memory,
-                precision,
-                scale,
+                (memory, site),
+                (precision, scale),
+                fit,
                 i256::to_i128,
             )?,
-            DataType::Decimal256(precision, scale) => {
-                fit_decimal::<Decimal256Type>(values, layout, memory, precision, scale, Some)?
-            }
+            DataType::Decimal256(precision, scale) => fit_decimal::<Decimal256Type>(
+                values,
+                layout,
+                (memory, site),
+                (precision, scale),
+                fit,
+                Some,
+            )?,
             _ => {
                 return Err(NativeError::transport(
                     "working DECIMAL has a non-DECIMAL declaration",
@@ -470,9 +552,9 @@ pub(crate) fn fit_aggregate_decimals(
 fn fit_decimal<T: DecimalType>(
     values: &FixedSizeBinaryArray,
     layout: DecimalIntermediateLayout,
-    memory: &HostMemory,
-    precision: u8,
-    scale: i8,
+    (memory, site): (&HostMemory, SiteId),
+    (precision, scale): (u8, i8),
+    round: impl Fn(DecimalIntermediate, u8, u8) -> Result<DecimalIntermediate, NativeError>,
     fit: impl Fn(i256) -> Option<T::Native>,
 ) -> Result<ArrayRef, NativeError> {
     let sql_scale = u8::try_from(scale).map_err(NativeError::transport)?;
@@ -480,16 +562,14 @@ fn fit_decimal<T: DecimalType>(
         .and_then(|layout_storage| {
             layout_storage.try_collect(
                 memory,
-                SiteId::host(0x5185),
+                site,
                 (0..values.len()).map(|row| {
                     if values.is_null(row) {
                         return Ok(T::Native::default());
                     }
                     let decimal = DecimalIntermediate::decode(values.value(row), layout)
                         .map_err(NativeError::transport)?;
-                    let rounded = decimal
-                        .round_half_up(sql_scale)
-                        .map_err(NativeError::transport)?;
+                    let rounded = round(decimal, precision, sql_scale)?;
                     let coefficient = rounded.coefficient().map_err(NativeError::transport)?;
                     fit(coefficient).ok_or_else(|| {
                         NativeError::transport("DECIMAL coefficient exceeds native storage")
@@ -658,6 +738,73 @@ pub(crate) mod testing {
             owner: ptr::null_mut(),
             release: keep,
         }
+    }
+}
+
+/// Native pages and results as the C++ host passes them, for tests that run
+/// a bound plan end to end.
+#[cfg(test)]
+pub(crate) mod native {
+    use super::{Column, Output, Page};
+    use arrow_buffer::i256;
+    use std::ffi::c_void;
+
+    unsafe extern "C" fn keep(_: *mut c_void) {}
+
+    /// `values` holds `bytes` bytes (zero for an integer column), and a
+    /// nonzero byte of `nulls` marks a NULL row.
+    pub(crate) fn column(
+        values: *const c_void,
+        bytes: usize,
+        nulls: Option<&[u8]>,
+        integer: u32,
+    ) -> Column {
+        Column {
+            values,
+            offsets: std::ptr::null(),
+            nulls: nulls.map_or(std::ptr::null(), <[u8]>::as_ptr),
+            bytes,
+            integer,
+        }
+    }
+
+    /// The caller keeps `columns` and their buffers alive while the page is used.
+    pub(crate) fn page(columns: &[Column], rows: usize) -> Page {
+        Page {
+            columns: columns.as_ptr(),
+            width: columns.len(),
+            rows,
+            owner: std::ptr::null_mut(),
+            release: keep,
+        }
+    }
+
+    /// The written coefficients or integers of one result, by its kind:
+    /// Int64 (0), Decimal128 (13) or Decimal256 (14).
+    ///
+    /// # Safety
+    /// `output` describes `rows` values the host has not released.
+    pub(crate) unsafe fn values(output: &Output, rows: usize) -> (u32, Vec<Option<i256>>) {
+        let valid = |row: usize| {
+            output.validity.is_null() || {
+                let bit = output.valid_offset + row;
+                let byte = unsafe { *output.validity.add(bit / 8) };
+                byte & (1 << (bit % 8)) != 0
+            }
+        };
+        let values = (0..rows)
+            .map(|row| {
+                valid(row).then(|| unsafe {
+                    match output.kind {
+                        0 => i256::from_i128(i128::from(*output.values.cast::<i64>().add(row))),
+                        13 => i256::from_i128(*output.values.cast::<i128>().add(row)),
+                        14 => *output.values.cast::<i256>().add(row),
+                        kind => panic!("unexpected result kind {kind}"),
+                    }
+                })
+            })
+            .collect();
+        (output.kind, values)
     }
 }
 
@@ -935,6 +1082,157 @@ mod tests {
         assert!(values.is_null(1));
         drop(native);
         assert_eq!(host.stats().live_bytes, 0);
+    }
+
+    /// A Projection's working results, in Go's word images, narrowed at the
+    /// native boundary.
+    fn working_batch(
+        ty: tiforth_types::SqlType,
+        values: &[Option<DecimalIntermediate>],
+    ) -> RecordBatch {
+        use arrow_array::builder::FixedSizeBinaryBuilder;
+        let field = DecimalIntermediateLayout::Words
+            .arrow_field("0", true, ty)
+            .unwrap();
+        let mut builder = FixedSizeBinaryBuilder::new(DecimalIntermediate::WIDTH as i32);
+        for value in values {
+            match value {
+                Some(value) => builder.append_value(value.encode()).unwrap(),
+                None => builder.append_null(),
+            }
+        }
+        RecordBatch::try_new(
+            Arc::new(Schema::new(vec![field])),
+            vec![Arc::new(builder.finish())],
+        )
+        .unwrap()
+    }
+
+    fn decimal_type(precision: u8, scale: u8) -> tiforth_types::SqlType {
+        tiforth_types::SqlType::new(SqlKind::Decimal { precision, scale }).unwrap()
+    }
+
+    fn words(
+        negative: bool,
+        integer: u8,
+        fraction: u8,
+        result: u8,
+        words: &[u32],
+    ) -> DecimalIntermediate {
+        let mut image = [0; 9];
+        image[..words.len()].copy_from_slice(words);
+        DecimalIntermediate::from_words(negative, integer, fraction, result, image).unwrap()
+    }
+
+    #[test]
+    fn working_outputs_narrow_to_the_declared_decimal() {
+        let host = TestHost::new(1 << 20);
+        // CAST(-1000000000 AS DECIMAL(20,0)): Go's FromInt image, nine
+        // integer digits per word.
+        let batch = working_batch(
+            decimal_type(20, 0),
+            &[
+                Some(words(true, 18, 0, 0, &[1, 0])),
+                None,
+                Some(words(false, 9, 0, 0, &[0])),
+            ],
+        );
+        let native = narrow_output_decimals(&batch, &host.memory())
+            .unwrap()
+            .unwrap();
+        let values = native.column(0).as_primitive::<Decimal128Type>();
+        assert_eq!(values.data_type(), &DataType::Decimal128(20, 0));
+        assert_eq!(values.value(0), -1_000_000_000);
+        assert!(values.is_null(1));
+        assert_eq!(values.value(2), 0);
+        drop(native);
+        // DECIMAL(15,4) quotients: Go keeps nine fraction digits with
+        // resultFrac 4 and presents them with Round(4, ModeHalfUp), so
+        // 1/6 = 0.166666666 is 0.1667 and an exact half (hidden 5 then
+        // zeros) rounds away from zero for either sign.
+        let cases: [(bool, u8, &[u32], i128); 10] = [
+            (false, 0, &[166_666_666], 1667),
+            (true, 0, &[166_666_666], -1667),
+            (false, 0, &[166_650_000], 1667),
+            (true, 0, &[166_650_000], -1667),
+            (false, 0, &[166_649_999], 1666),
+            (true, 0, &[166_649_999], -1666),
+            (false, 9, &[2, 499_950_000], 25000),
+            (true, 9, &[2, 499_950_000], -25000),
+            (false, 9, &[9, 999_950_000], 100_000),
+            (true, 9, &[9, 999_950_000], -100_000),
+        ];
+        let batch = working_batch(
+            decimal_type(15, 4),
+            &cases
+                .iter()
+                .map(|&(negative, integer, image, _)| Some(words(negative, integer, 9, 4, image)))
+                .collect::<Vec<_>>(),
+        );
+        let native = narrow_output_decimals(&batch, &host.memory())
+            .unwrap()
+            .unwrap();
+        let values = native.column(0).as_primitive::<Decimal128Type>();
+        for (row, &(_, _, image, expected)) in cases.iter().enumerate() {
+            assert_eq!(values.value(row), expected, "{image:?}");
+        }
+        drop(native);
+        // A wide declaration narrows to Decimal256.
+        let batch = working_batch(
+            decimal_type(65, 30),
+            &[Some(words(false, 9, 30, 30, &[7, 0, 0, 0, 0]))],
+        );
+        let native = narrow_output_decimals(&batch, &host.memory())
+            .unwrap()
+            .unwrap();
+        let values = native.column(0).as_primitive::<Decimal256Type>();
+        assert_eq!(values.data_type(), &DataType::Decimal256(65, 30));
+        assert_eq!(
+            values.value(0),
+            i256::from_i128(7) * i256::from_i128(10).checked_pow(30).unwrap()
+        );
+        drop(native);
+        assert_eq!(host.stats().live_bytes, 0);
+    }
+
+    #[test]
+    fn working_outputs_outside_the_declaration_are_internal_errors() {
+        let host = TestHost::new(1 << 20);
+        for (ty, value) in [
+            // Six integer digits under DECIMAL(5,0).
+            (decimal_type(5, 0), words(false, 9, 0, 0, &[123_456])),
+            // 99999.99995 rounds to 100000.0000 under DECIMAL(9,4).
+            (
+                decimal_type(9, 4),
+                words(false, 9, 9, 4, &[99_999, 999_950_000]),
+            ),
+            // A result scale other than the declared one.
+            (
+                decimal_type(10, 2),
+                words(false, 9, 3, 3, &[1, 500_000_000]),
+            ),
+        ] {
+            let batch = working_batch(ty, &[Some(value)]);
+            assert!(
+                matches!(
+                    narrow_output_decimals(&batch, &host.memory()),
+                    Err(NativeError::Transport(_))
+                ),
+                "{ty:?} {value:?}"
+            );
+        }
+        assert_eq!(host.stats().live_bytes, 0);
+        // A batch without a working result is left as it is.
+        let plain = RecordBatch::try_new(
+            Arc::new(Schema::new(vec![Field::new("0", DataType::Int64, true)])),
+            vec![Arc::new(PrimitiveArray::<Int64Type>::from(vec![1]))],
+        )
+        .unwrap();
+        assert!(
+            narrow_output_decimals(&plain, &host.memory())
+                .unwrap()
+                .is_none()
+        );
     }
 
     #[test]
