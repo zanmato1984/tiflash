@@ -59,6 +59,8 @@ std::map<const PipelineExecutorContext *, Run *> executors;
 // fixture traces still own their own Run and can only see their own Context.
 Run * registeredQuery(const Context & ctx, const PipelineExecutorContext & exec)
 {
+    if (!TiForthBound::registered(ctx))
+        return nullptr;
     std::lock_guard lock(queries_mutex);
     const auto entry = queries.find(&ctx);
     if (entry == queries.end())
@@ -529,16 +531,20 @@ public:
 protected:
     ExecTaskStatus executeImpl() override
     {
-        Poco::JSON::Object record;
-        record.set("host", "tiflash");
-        record.set("stmt", TiForthBound::routeStatement(run.ctx));
-        record.set("plan_id", run.bound_executor_id);
-        record.set("operator", "Aggregation");
-        record.set("engine", "tiforth");
-        record.set("switch", "on");
-        std::ostringstream line;
-        record.stringify(line);
-        LOG_INFO(run.ctx.getDAGContext()->log, "TiForth executor route {}", line.str());
+        if (TiForthBound::routeReceipt(run.ctx))
+        {
+            Poco::JSON::Object record;
+            record.set("host", "tiflash");
+            record.set("stmt", TiForthBound::routeStatement(run.ctx));
+            record.set("plan_id", run.bound_executor_id);
+            record.set("operator", "Aggregation");
+            record.set("engine", "tiforth");
+            record.set("switch", "on");
+            std::ostringstream line;
+            record.stringify(line);
+            TiForthBound::probeRecord(line.str());
+            LOG_INFO(run.ctx.getDAGContext()->log, "TiForth executor route {}", line.str());
+        }
         const CountWorkerScope worker(run.parallel_inputs, CountWorker::Merge, partition);
         checkParallel(run, scheduled_count_parallel_merge(run.parallel_fragment.get(), partition), "merge");
         return ExecTaskStatus::FINISHED;
@@ -1493,6 +1499,8 @@ void declineRoute(
     ++run.native_aggregates;
     run.native_aggregate_ids.push_back(executor_id);
     run.declines.push_back({executor_id, decline.code, cause});
+    if (!TiForthBound::routeReceipt(ctx))
+        return;
     Json record;
     record.set("host", "tiflash");
     record.set("stmt", TiForthBound::routeStatement(ctx));
@@ -1503,6 +1511,7 @@ void declineRoute(
     record.set("cause", cause);
     std::ostringstream line;
     record.stringify(line);
+    TiForthBound::probeRecord(line.str());
     LOG_INFO(log, "TiForth executor decline {}", line.str());
 }
 
@@ -1762,7 +1771,8 @@ bool bindBuild(
 {
     auto * query = registeredQuery(ctx, exec);
     auto * run = query ? query : active.load();
-    const auto original_input = group.getCurrentHeader();
+    // Without TiForth state the native build copies no header for TiForth.
+    const auto original_input = run ? group.getCurrentHeader() : Block{};
     if (query && query->enabled && final
         && hasUnboundFinalSum(originalAggregation(ctx, executor_id), original_input, aggregates, aggregate_call_names))
     {

@@ -44,22 +44,23 @@ void PhysicalAggregationBuild::buildPipelineExecGroupImpl(
 
     Block before_agg_header;
     size_t concurrency = group_builder.concurrency();
-    if (TiForthCount::bindBuild(
-            context,
-            exec_context,
-            group_builder,
-            log,
-            executor_id,
-            aggregate_context.get(),
-            before_agg_actions,
-            before_agg_header,
-            aggregation_keys,
-            aggregate_descriptions,
-            aggregation_collators,
-            key_ref_agg_func,
-            agg_func_ref_key,
-            is_final_agg,
-            &aggregate_call_names))
+    aggregate_context->tiforth_bound = TiForthCount::bindBuild(
+        context,
+        exec_context,
+        group_builder,
+        log,
+        executor_id,
+        aggregate_context.get(),
+        before_agg_actions,
+        before_agg_header,
+        aggregation_keys,
+        aggregate_descriptions,
+        aggregation_collators,
+        key_ref_agg_func,
+        agg_func_ref_key,
+        is_final_agg,
+        &aggregate_call_names);
+    if (aggregate_context->tiforth_bound)
         return;
     SpillConfig spill_config(
         context.getTemporaryPath(),
@@ -106,7 +107,8 @@ EventPtr PhysicalAggregationBuild::doSinkComplete(PipelineExecutorContext & exec
     SCOPE_EXIT({ aggregate_context.reset(); });
 
     EventPtr merge_event;
-    if (TiForthCount::finishBuild(exec_context, aggregate_context.get(), &merge_event))
+    if (aggregate_context->tiforth_bound
+        && TiForthCount::finishBuild(exec_context, aggregate_context.get(), &merge_event))
         return merge_event;
 
     aggregate_context->getAggSpillContext()->finishSpillableStage();

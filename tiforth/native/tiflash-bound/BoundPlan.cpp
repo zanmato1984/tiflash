@@ -1,6 +1,7 @@
 #include "BoundPlan.h"
 #include "DagSettings.h"
 #include "NativeBlock.h"
+#include "RouteLog.h"
 
 #include <Common/Exception.h>
 #include <DataTypes/DataTypeArray.h>
@@ -32,7 +33,8 @@ struct RegistrationInfo
     bool enabled;
     std::optional<FullReadWarnings> full_read;
 };
-std::map<const Context *, RegistrationInfo> registered;
+std::map<const Context *, RegistrationInfo> registrations;
+std::atomic<ReceiptProbe *> receipt_probe{nullptr};
 
 using Expressions = google::protobuf::RepeatedPtrField<tipb::Expr>;
 bool hasLogicalGuard(const tipb::Expr & node)
@@ -436,8 +438,8 @@ PhysicalPlanNodePtr plan(
     std::optional<FullReadWarnings> full_read;
     {
         std::lock_guard lock(registration_mutex);
-        auto it = registered.find(&ctx);
-        if (it == registered.end() || !it->second.enabled)
+        auto it = registrations.find(&ctx);
+        if (it == registrations.end() || !it->second.enabled)
             return {};
         audit = it->second.audit;
         full_read = it->second.full_read;
@@ -666,26 +668,64 @@ Registration::Registration(
     {
         std::lock_guard lock(registration_mutex);
         TiForthBlocks::require(
-            registered.emplace(&ctx, RegistrationInfo{&observation, on, full_read}).second,
+            registrations.emplace(&ctx, RegistrationInfo{&observation, on, full_read}).second,
             "duplicate bound registration");
     }
+    if (auto * probe = receipt_probe.load())
+        ++probe->registrations;
 }
 Registration::~Registration()
 {
     std::lock_guard lock(registration_mutex);
-    registered.erase(query);
+    registrations.erase(query);
+}
+bool registered(const Context & ctx)
+{
+#ifdef TIFORTH_SERVER_ADAPTER
+    const auto * dag = ctx.getDAGContext();
+    return dag && dag->tiforth.registered();
+#else
+    static_cast<void>(ctx);
+    return true;
+#endif
+}
+bool routeReceipt(const Context & ctx)
+{
+#ifdef TIFORTH_SERVER_ADAPTER
+    const auto * dag = ctx.getDAGContext();
+    return dag && dag->tiforth.route_receipt;
+#else
+    static_cast<void>(ctx);
+    return true;
+#endif
+}
+void installReceiptProbe(ReceiptProbe * probe)
+{
+    receipt_probe.store(probe);
+}
+void probeRecord(const String & record)
+{
+    if (auto * probe = receipt_probe.load())
+    {
+        std::lock_guard lock(probe->mutex);
+        probe->records.push_back(record);
+    }
 }
 bool enabled(const Context & ctx)
 {
+    if (!registered(ctx))
+        return false;
     std::lock_guard lock(registration_mutex);
-    const auto it = registered.find(&ctx);
-    return it != registered.end() && it->second.enabled;
+    const auto it = registrations.find(&ctx);
+    return it != registrations.end() && it->second.enabled;
 }
 std::optional<RouteDecision> routeDecision(const Context & ctx, const String & id)
 {
+    if (!registered(ctx))
+        return {};
     std::lock_guard lock(registration_mutex);
-    const auto registration = registered.find(&ctx);
-    if (registration == registered.end())
+    const auto registration = registrations.find(&ctx);
+    if (registration == registrations.end())
         return {};
     auto & audit = *registration->second.audit;
     std::lock_guard stages_lock(audit.stages_mutex);
@@ -702,8 +742,10 @@ std::optional<RouteDecision> routeDecision(const Context & ctx, const String & i
 }
 void declineStage(const Context & ctx, const String & id, const String & source, const String & text, const char * inventory)
 {
+    if (!registered(ctx))
+        return;
     std::lock_guard lock(registration_mutex);
-    if (const auto it = registered.find(&ctx); it != registered.end())
+    if (const auto it = registrations.find(&ctx); it != registrations.end())
         it->second.audit->recordStage(
             id, {.submissions = 1, .catalog_decline = text, .decline_source = source, .native_reason = inventory});
 }
@@ -718,8 +760,10 @@ String declineCause(const String & source, const String & text)
 }
 void nativeCompute(const Context & ctx, const String & id)
 {
+    if (!registered(ctx))
+        return;
     std::lock_guard lock(registration_mutex);
-    if (const auto it = registered.find(&ctx); it != registered.end())
+    if (const auto it = registrations.find(&ctx); it != registrations.end())
     {
         it->second.audit->recordStage(id, {.native = 1});
         ++it->second.audit->native_calls;
@@ -747,12 +791,12 @@ PhysicalPlanNodePtr planProjection(
     const String & req,
     const tipb::Projection & p,
     const PhysicalPlanNodePtr & child)
-{ return plan(ctx, id, req, p.exprs(), p.SerializeAsString(), child, false); }
+{ return registered(ctx) ? plan(ctx, id, req, p.exprs(), p.SerializeAsString(), child, false) : nullptr; }
 PhysicalPlanNodePtr planFilter(
     const Context & ctx,
     const String & id,
     const String & req,
     const tipb::Selection & p,
     const PhysicalPlanNodePtr & child)
-{ return plan(ctx, id, req, p.conditions(), p.SerializeAsString(), child, true); }
+{ return registered(ctx) ? plan(ctx, id, req, p.conditions(), p.SerializeAsString(), child, true) : nullptr; }
 } // namespace DB::TiForthBound

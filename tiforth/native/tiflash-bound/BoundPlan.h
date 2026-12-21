@@ -109,6 +109,20 @@ public:
 private:
     const Context * query;
 };
+// Whether the query may hold a Registration. The server reads the state its
+// DAGContext took from the settings before planning, without a lock (C-1).
+// Fixtures register directly and always consult the registry.
+bool registered(const Context &);
+// Test seam: while installed, counts the Registrations constructed and keeps
+// a copy of each route record written to the receipt.
+struct ReceiptProbe
+{
+    std::atomic_size_t registrations{0};
+    std::mutex mutex;
+    std::vector<String> records;
+};
+void installReceiptProbe(ReceiptProbe *);
+void probeRecord(const String &);
 bool enabled(const Context &);
 struct RouteDecision
 {

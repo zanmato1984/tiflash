@@ -1906,6 +1906,7 @@ TEST_F(AggExecutorTestRunner, TiForthRawCountInFinalMode)
     for (const bool on : tiforthTestModes())
     {
         context.context->setSetting("tiforth_enabled", Field(UInt64(on)));
+        context.context->setSetting("tiforth_route_receipt", Field(UInt64{1}));
         ASSERT_COLUMNS_EQ_R(executeStreams(request, 1), expected);
     }
 }
@@ -1952,6 +1953,7 @@ try
         {
             SCOPED_TRACE(fmt::format("{} switch {}", reason, on));
             context.context->setSetting("tiforth_enabled", Field(UInt64(on)));
+            context.context->setSetting("tiforth_route_receipt", Field(UInt64{1}));
             context.context->getClientInfo().current_query_id
                 = fmt::format("AggExecutorTestRunner.TiForthDeclinedBindingRunsNatively.route:{}", ++statement);
             DAGContext dag(*request, "tiforth_declined_binding", 1);
@@ -2011,6 +2013,7 @@ try
             {
                 SCOPED_TRACE(fmt::format("{} switch {} lanes {}", shape, on, lanes));
                 context.context->setSetting("tiforth_enabled", Field(UInt64(on)));
+                context.context->setSetting("tiforth_route_receipt", Field(UInt64{1}));
                 context.context->getClientInfo().current_query_id
                     = fmt::format("AggExecutorTestRunner.TiForthDecimalMinMax.route:{}", ++statement);
                 DAGContext dag(*request, "tiforth_decimal_min_max", lanes);
@@ -2089,6 +2092,7 @@ try
             {
                 SCOPED_TRACE(fmt::format("{} switch {} lanes {}", shape, on, lanes));
                 context.context->setSetting("tiforth_enabled", Field(UInt64(on)));
+                context.context->setSetting("tiforth_route_receipt", Field(UInt64{1}));
                 context.context->getClientInfo().current_query_id
                     = fmt::format("AggExecutorTestRunner.TiForthValueMinMax.route:{}", ++statement);
                 DAGContext dag(*request, "tiforth_value_min_max", lanes);
@@ -2145,6 +2149,7 @@ try
         {
             SCOPED_TRACE(fmt::format("lanes {} limit {}", lanes, limit));
             context.context->setSetting("tiforth_enabled", Field(UInt64{1}));
+            context.context->setSetting("tiforth_route_receipt", Field(UInt64{1}));
             context.context->setSetting("max_memory_usage", Field(limit));
             context.context->getClientInfo().current_query_id
                 = fmt::format("AggExecutorTestRunner.TiForthQuotaRefusalIsTheMemoryLimitError:{}", ++statement);
@@ -2203,6 +2208,7 @@ TEST_F(AggExecutorTestRunner, TiForthConcurrentCounts)
             query.setCurrentQueryId(id);
             query.setSetting("enable_resource_control", Field(UInt64{1}));
             query.setSetting("tiforth_enabled", Field(UInt64(on)));
+            query.setSetting("tiforth_route_receipt", Field(UInt64{1}));
             TiFlashTestEnv::setUpTestContext(query, &dag, context.mockStorage(), TestType::EXECUTOR_TEST);
         };
         setup(first, first_dag, "tiforth-count-all");
@@ -2253,6 +2259,7 @@ TEST_F(AggExecutorTestRunner, TiForthBlockingCountBuildLanes)
         query.setCurrentQueryId(id);
         query.setSetting("enable_resource_control", Field(UInt64{1}));
         query.setSetting("tiforth_enabled", Field(UInt64(on)));
+        query.setSetting("tiforth_route_receipt", Field(UInt64{1}));
         TiFlashTestEnv::setUpTestContext(query, &dag, context.mockStorage(), TestType::EXECUTOR_TEST);
         auto executor = queryExecute(query, true);
         Rows rows;
@@ -2308,6 +2315,7 @@ TEST_F(AggExecutorTestRunner, TiForthBlockingCountBackpressureAndCancel)
             query.setCurrentQueryId(id);
             query.setSetting("enable_resource_control", Field(UInt64{1}));
             query.setSetting("tiforth_enabled", Field(UInt64{1}));
+            query.setSetting("tiforth_route_receipt", Field(UInt64{1}));
             query.setSetting("max_block_size", Field(UInt64{4}));
             TiFlashTestEnv::setUpTestContext(query, &dag, context.mockStorage(), TestType::EXECUTOR_TEST);
 

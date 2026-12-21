@@ -95,7 +95,9 @@ void addRecord(
         record.set("cause", cause);
     std::ostringstream json;
     record.stringify(json);
-    executor.addRouteRecord(std::move(json).str());
+    auto line = std::move(json).str();
+    probeRecord(line);
+    executor.addRouteRecord(std::move(line));
 }
 } // namespace
 

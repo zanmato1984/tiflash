@@ -154,12 +154,15 @@ std::optional<QueryExecutorPtr> executeAsPipeline(Context & context, bool intern
 
     /// query level memory tracker
     auto memory_tracker = prepareQueryLevelMemoryTracker(context, dag_context, internal);
-    const bool tiforth_enabled = context.getSettingsRef().tiforth_enabled;
+    // Read the TiForth switch and route receipt once, before planning.
+    const auto & settings = context.getSettingsRef();
+    dag_context.tiforth = {.enabled = settings.tiforth_enabled, .route_receipt = settings.tiforth_route_receipt};
+    const bool tiforth_enabled = dag_context.tiforth.enabled;
     if (tiforth_enabled && !memory_tracker)
     {
         const auto & server = context.getServerInfo();
         const auto capacity = server ? server->memory_info.capacity : 0;
-        memory_tracker = MemoryTracker::create(context.getSettingsRef().max_memory_usage.getActualBytes(capacity));
+        memory_tracker = MemoryTracker::create(settings.max_memory_usage.getActualBytes(capacity));
     }
 
     FAIL_POINT_TRIGGER_EXCEPTION(FailPoints::random_interpreter_failpoint);
@@ -194,13 +197,24 @@ std::optional<QueryExecutorPtr> executeAsPipeline(Context & context, bool intern
         register_spill = [&dag_context](const OperatorSpillContextPtr & operator_spill_context) {
             dag_context.registerOperatorSpillContext(operator_spill_context);
         };
-    auto executor = std::make_unique<RegisteredPipelineExecutor>(
-        memory_tracker,
-        dag_context.isInAutoSpillMode() ? dag_context.getAutoSpillTrigger() : nullptr,
-        register_spill,
-        context,
-        logger->identifier(),
-        tiforth_enabled);
+    auto * spill_trigger = dag_context.isInAutoSpillMode() ? dag_context.getAutoSpillTrigger() : nullptr;
+    // With the switch and the receipt off the query pays nothing for TiForth.
+    std::unique_ptr<PipelineExecutor> executor;
+    if (dag_context.tiforth.registered())
+        executor = std::make_unique<RegisteredPipelineExecutor>(
+            memory_tracker,
+            spill_trigger,
+            register_spill,
+            context,
+            logger->identifier(),
+            tiforth_enabled);
+    else
+        executor = std::make_unique<PipelineExecutor>(
+            memory_tracker,
+            spill_trigger,
+            register_spill,
+            context,
+            logger->identifier());
     if (likely(!internal))
         LOG_INFO(logger, fmt::format("Query pipeline:\n{}", executor->toString()));
     return {std::move(executor)};

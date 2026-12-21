@@ -299,7 +299,9 @@ void PhysicalAggregation::buildPipelineExecGroupImpl(
     RUNTIME_CHECK(
         fine_grained_shuffle.enabled() || (auto_pass_through_switcher.enabled() && !aggregation_keys.empty()));
 
-    const auto original_input = group_builder.getCurrentHeader();
+    // Only a query holding TiForth state copies the input header for it.
+    const auto * dag = context.getDAGContext();
+    const auto original_input = dag && dag->tiforth.registered() ? group_builder.getCurrentHeader() : Block{};
     executeExpression(exec_context, group_builder, before_agg_actions, log);
 
     Block before_agg_header = group_builder.getCurrentHeader();

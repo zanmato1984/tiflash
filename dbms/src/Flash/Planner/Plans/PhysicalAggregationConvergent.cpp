@@ -33,7 +33,14 @@ void PhysicalAggregationConvergent::buildPipelineExecGroupImpl(
 
     assert(aggregate_context);
     bool folded_projection = false;
-    if (TiForthCount::bindResult(exec_context, group_builder, log->identifier(), aggregate_context.get(), expr_after_agg, folded_projection))
+    if (aggregate_context->tiforth_bound
+        && TiForthCount::bindResult(
+            exec_context,
+            group_builder,
+            log->identifier(),
+            aggregate_context.get(),
+            expr_after_agg,
+            folded_projection))
     {
         if (!folded_projection)
             executeExpression(exec_context, group_builder, expr_after_agg, log);
