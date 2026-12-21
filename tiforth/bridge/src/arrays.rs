@@ -592,6 +592,51 @@ pub fn output(array: &ArrayRef) -> Result<Output, NativeError> {
     })
 }
 
+/// Native pages built by tests in other modules. The test owns every
+/// borrowed buffer and keeps it alive until the bridge releases the page.
+#[cfg(test)]
+pub(crate) mod testing {
+    use super::{Column, Page};
+    use std::{ffi::c_void, ptr};
+
+    unsafe extern "C" fn keep(_: *mut c_void) {}
+
+    /// A native BIGINT column: Int64 words and an optional null map, one
+    /// byte per row, nonzero for NULL.
+    pub(crate) fn bigints(values: &[i64], nulls: Option<&[u8]>) -> Column {
+        Column {
+            values: values.as_ptr().cast(),
+            offsets: ptr::null(),
+            nulls: nulls.map_or(ptr::null(), <[u8]>::as_ptr),
+            bytes: 0,
+            integer: 4,
+        }
+    }
+
+    /// A native DECIMAL column of any width: TiFlash's 32-byte two's
+    /// complement coefficients (NativeBlock.h, packDecimalColumn).
+    pub(crate) fn decimals(coefficients: &[[u8; 32]], nulls: Option<&[u8]>) -> Column {
+        Column {
+            values: coefficients.as_ptr().cast(),
+            offsets: ptr::null(),
+            nulls: nulls.map_or(ptr::null(), <[u8]>::as_ptr),
+            bytes: size_of_val(coefficients),
+            integer: 0,
+        }
+    }
+
+    /// A page of `columns`; the bridge takes it over when it is offered.
+    pub(crate) fn page(columns: &[Column], rows: usize) -> Page {
+        Page {
+            columns: columns.as_ptr(),
+            width: columns.len(),
+            rows,
+            owner: ptr::null_mut(),
+            release: keep,
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

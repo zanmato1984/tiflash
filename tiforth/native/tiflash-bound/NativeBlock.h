@@ -6,6 +6,7 @@
 #include <Columns/ColumnNullable.h>
 #include <Columns/ColumnString.h>
 #include <Columns/ColumnsNumber.h>
+#include <Common/Decimal.h>
 #include <Core/Block.h>
 #include <DataTypes/DataTypeDecimal.h>
 #include <DataTypes/DataTypeNullable.h>
@@ -74,6 +75,13 @@ inline std::optional<Field> decimalField(const BoundFlashOutput & column, const 
         coefficient = -coefficient;
     const auto native = removeNullable(type);
     const auto scale = getDecimalScale(*native, 0);
+    if (!native->isDecimal())
+        throw std::logic_error("a DECIMAL result has a non-DECIMAL native column");
+    // A result leaves the bridge fitted to its declared precision; narrowing
+    // it into the native column must not lose digits.
+    const auto max = DecimalMaxValue::get(getDecimalPrecision(*native, 0));
+    if (coefficient > max || coefficient < -max)
+        throw std::logic_error("internal error: a TiForth DECIMAL result exceeds its native precision");
     switch (native->getTypeId())
     {
         case TypeIndex::Decimal32: return decimalValue<Decimal32>(coefficient, scale);

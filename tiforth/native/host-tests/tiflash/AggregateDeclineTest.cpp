@@ -21,9 +21,11 @@ namespace DB::tests
 // contract is an internal error, never a SQL rejection.
 //
 // This fixture build's planner hands the binding no aggregate call names
-// (host.patch), so only COUNT forms bind. gtest_aggregation_executor.cpp
-// covers the server's named MIN/MAX DECIMAL decline (F23) and a bridge
-// decline of the ForceStreaming phase (F21) with the same route record.
+// (host.patch), so only COUNT forms bind, and a DECIMAL MIN/MAX declines for
+// its phase or call, not its type. gtest_aggregation_executor.cpp covers the
+// server's named DECIMAL MIN/MAX, which binds on TiForth, a DECIMAL grouping
+// key (F22) and a bridge decline of the ForceStreaming phase (F21) with the
+// same route record.
 class TiForthAggregateDeclineTest : public TiForthHostTest
 {
 protected:

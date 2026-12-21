@@ -1157,9 +1157,15 @@ std::vector<CountCall> bindAggregates(
                     && expr.children_size() == 1 && desc.arguments.size() == 1
                     && desc.function->getName() == (is_min ? "min" : "max"),
                 "F23", "an unsupported native MIN/MAX descriptor");
-            // The partial and complete MIN/MAX state has the same value type.
+            // The partial, final and complete MIN/MAX state has the same value
+            // type, and TiForth orders exactly the values the bridge carries:
+            // integers, strings under their collation, FLOAT and DOUBLE,
+            // DECIMAL of any width by value (as working words), and DATE and
+            // DATETIME by their packed civil words, as native MIN/MAX does.
             const auto type = removeNullable(input.getByPosition(desc.arguments.front()).type);
-            declineBinding((type->isInteger() || type->isString() || type->getTypeId() == TypeIndex::Float64)
+            const auto id = type->getTypeId();
+            declineBinding((type->isInteger() || type->isString() || type->isDecimal() || id == TypeIndex::Float32
+                               || id == TypeIndex::Float64 || id == TypeIndex::MyDate || id == TypeIndex::MyDateTime)
                     && type->equals(*removeNullable(desc.function->getReturnType())),
                 "F23", "a MIN/MAX value without a bound native ordering");
             if (type->isString())

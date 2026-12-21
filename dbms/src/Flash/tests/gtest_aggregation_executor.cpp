@@ -67,6 +67,50 @@ public:
         return {false, true};
     }
 
+    // A nullable DECIMAL(10,2) column d with an INT key g, for TiForth's DECIMAL
+    // bindings. The mock column descriptor has no DECIMAL precision: declare
+    // the request's precision with declareDecimal.
+    void addTiForthDecimalTable()
+    {
+        context.addMockTable(
+            {db_name, "tiforth_decimal"},
+            {{"g", TiDB::TP::TypeLong}, {"d", TiDB::TP::TypeNewDecimal}},
+            {toNullableVec<Int32>("g", {1, 1, 2, 2, {}, 3, 3}),
+             createColumn<Nullable<Decimal64>>(
+                 std::make_tuple(10, 2),
+                 {"1.50", "-2.25", {}, "99999999.99", "-99999999.99", {}, {}},
+                 "d")});
+    }
+
+    // Declare DECIMAL(10,2) on the scan and the aggregate the way TiDB does,
+    // matching the stored column.
+    static std::shared_ptr<tipb::DAGRequest> declareDecimal(std::shared_ptr<tipb::DAGRequest> request)
+    {
+        const auto declare = [](tipb::FieldType * type) {
+            if (type->tp() != TiDB::TypeNewDecimal)
+                return;
+            type->set_flen(10);
+            type->set_decimal(2);
+        };
+        auto * aggregation = request->mutable_root_executor()->mutable_aggregation();
+        for (auto & call : *aggregation->mutable_agg_func())
+        {
+            declare(call.mutable_field_type());
+            for (auto & argument : *call.mutable_children())
+                declare(argument.mutable_field_type());
+        }
+        for (auto & key : *aggregation->mutable_group_by())
+            declare(key.mutable_field_type());
+        for (auto & column : *aggregation->mutable_child()->mutable_tbl_scan()->mutable_columns())
+        {
+            if (column.tp() != TiDB::TypeNewDecimal)
+                continue;
+            column.set_columnlen(10);
+            column.set_decimal(2);
+        }
+        return request;
+    }
+
     void initializeContext() override
     {
         ExecutorTest::initializeContext();
@@ -1702,13 +1746,12 @@ TEST_F(AggExecutorTestRunner, TiForthRawCountInFinalMode)
 TEST_F(AggExecutorTestRunner, TiForthDeclinedBindingRunsNatively)
 try
 {
-    // TiForth binds no DECIMAL MIN/MAX ordering (F23) and no DECIMAL grouping
-    // key (F22). Native ForceStreaming passes a MAX through, which TiForth's
-    // streaming partial aggregate does not: the bridge declines the execution
-    // phase while constructing the fragment (F21). With the switch on, each aggregate
-    // declines before its route is committed and runs natively, instead of
-    // failing the statement, and its route record carries the inventory code
-    // and the decline.
+    // TiForth binds no DECIMAL grouping key (F22). Native ForceStreaming passes
+    // a MAX through, which TiForth's streaming partial aggregate does not: the
+    // bridge declines the execution phase while constructing the fragment
+    // (F21). With the switch on, each aggregate declines before its route is
+    // committed and runs natively, instead of failing the statement, and its
+    // route record carries the inventory code and the decline.
     const auto streaming = context.scan(db_name, table_types)
                                .aggregation(
                                    {Max(col(types_col_name[5]))},
@@ -1720,51 +1763,10 @@ try
                                .build(context);
     streaming->mutable_root_executor()->mutable_aggregation()->mutable_agg_func(0)->set_aggfuncmode(
         tipb::AggFunctionMode::Partial1Mode);
-    // The mock column descriptor has no DECIMAL precision. Declare DECIMAL(10,2)
-    // on the scan and the aggregate the way TiDB does, matching the stored column.
-    context.addMockTable(
-        {db_name, "tiforth_decimal"},
-        {{"g", TiDB::TP::TypeLong}, {"d", TiDB::TP::TypeNewDecimal}},
-        {toNullableVec<Int32>("g", {1, 1, 2, 2, {}}),
-         createColumn<Nullable<Decimal64>>(
-             std::make_tuple(10, 2),
-             {"1.50", "-2.25", {}, "99999999.99", "-99999999.99"},
-             "d")});
-    const auto decimal = [](std::shared_ptr<tipb::DAGRequest> request) {
-        const auto declare = [](tipb::FieldType * type) {
-            if (type->tp() != TiDB::TypeNewDecimal)
-                return;
-            type->set_flen(10);
-            type->set_decimal(2);
-        };
-        auto * aggregation = request->mutable_root_executor()->mutable_aggregation();
-        for (auto & call : *aggregation->mutable_agg_func())
-        {
-            declare(call.mutable_field_type());
-            for (auto & argument : *call.mutable_children())
-                declare(argument.mutable_field_type());
-        }
-        for (auto & key : *aggregation->mutable_group_by())
-            declare(key.mutable_field_type());
-        for (auto & column : *aggregation->mutable_child()->mutable_tbl_scan()->mutable_columns())
-        {
-            if (column.tp() != TiDB::TypeNewDecimal)
-                continue;
-            column.set_columnlen(10);
-            column.set_decimal(2);
-        }
-        return request;
-    };
+    addTiForthDecimalTable();
     const std::vector<std::tuple<std::shared_ptr<tipb::DAGRequest>, String, String>> cases{
-        {decimal(context.scan(db_name, "tiforth_decimal")
-                     .aggregation({Max(col("d")), Min(col("d"))}, {col("g")})
-                     .build(context)),
-         "F23",
-         "tiflash_aggregate_binding: a MIN/MAX value without a bound native ordering"},
-        {decimal(context.scan(db_name, "tiforth_decimal").aggregation({Max(col("d")), Min(col("d"))}, {}).build(context)),
-         "F23",
-         "tiflash_aggregate_binding: a MIN/MAX value without a bound native ordering"},
-        {decimal(context.scan(db_name, "tiforth_decimal").aggregation({Count(col("g"))}, {col("d")}).build(context)),
+        {declareDecimal(
+             context.scan(db_name, "tiforth_decimal").aggregation({Count(col("g"))}, {col("d")}).build(context)),
          "F22",
          "tiflash_aggregate_binding: a grouping key without bound native equality"},
         {streaming,
@@ -1799,6 +1801,69 @@ try
             EXPECT_EQ(route->cause, on ? cause : String{});
             executor.reset();
             ASSERT_COLUMNS_EQ_UR(expected, vstackBlocks(std::move(blocks)).getColumnsWithTypeAndName());
+        }
+    }
+}
+CATCH
+
+TEST_F(AggExecutorTestRunner, TiForthDecimalMinMax)
+try
+{
+    // TiForth binds DECIMAL MIN/MAX by value over working words and returns
+    // the argument's native DECIMAL. With the switch on, the aggregate runs on
+    // TiForth (its route is enabled with no native reason or decline) grouped
+    // and ungrouped, in the complete and partial phases, on one or several
+    // build lanes, including NULLs, an all-NULL group and the DECIMAL(10,2)
+    // extremes, and returns the stream executor's result.
+    addTiForthDecimalTable();
+    const auto partial = [](std::shared_ptr<tipb::DAGRequest> request) {
+        for (auto & call : *request->mutable_root_executor()->mutable_aggregation()->mutable_agg_func())
+            call.set_aggfuncmode(tipb::AggFunctionMode::Partial1Mode);
+        return request;
+    };
+    const auto min_max = [&](MockAstVec keys) {
+        return declareDecimal(
+            context.scan(db_name, "tiforth_decimal").aggregation({Max(col("d")), Min(col("d"))}, keys).build(context));
+    };
+    const std::vector<std::pair<String, std::shared_ptr<tipb::DAGRequest>>> cases{
+        {"grouped", min_max({col("g")})},
+        {"ungrouped", min_max({})},
+        {"grouped partial", partial(min_max({col("g")}))},
+        {"ungrouped partial", partial(min_max({}))},
+    };
+    size_t statement = 0;
+    for (const auto & [shape, request] : cases)
+    {
+        // The stream executor never routes to TiForth.
+        enablePipeline(false);
+        const auto expected = executeStreams(request, 1);
+        enablePipeline(true);
+        for (const bool on : tiforthTestModes())
+        {
+            for (const size_t lanes : {1, 4})
+            {
+                SCOPED_TRACE(fmt::format("{} switch {} lanes {}", shape, on, lanes));
+                context.context->setSetting("tiforth_enabled", Field(UInt64(on)));
+                context.context->getClientInfo().current_query_id
+                    = fmt::format("AggExecutorTestRunner.TiForthDecimalMinMax.route:{}", ++statement);
+                DAGContext dag(*request, "tiforth_decimal_min_max", lanes);
+                TiFlashTestEnv::setUpTestContext(
+                    *context.context,
+                    &dag,
+                    context.mockStorage(),
+                    TestType::EXECUTOR_TEST);
+                Blocks blocks;
+                auto executor = queryExecute(*context.context, /*internal=*/true);
+                executor->execute([&blocks](const Block & block) { blocks.push_back(block); }).verify();
+                const auto route
+                    = TiForthBound::routeDecision(*context.context, request->root_executor().executor_id());
+                ASSERT_TRUE(route.has_value());
+                EXPECT_EQ(route->enabled, on);
+                EXPECT_EQ(route->native_reason, String{});
+                EXPECT_EQ(route->cause, String{});
+                executor.reset();
+                ASSERT_COLUMNS_EQ_UR(expected, vstackBlocks(std::move(blocks)).getColumnsWithTypeAndName());
+            }
         }
     }
 }

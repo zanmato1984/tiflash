@@ -2,6 +2,8 @@
 //! input terminal. TiFlash's build-complete event runs the frontend, and the
 //! dependent source pulls one page from the parked BP output task per read.
 
+#[cfg(test)]
+mod decimal_extrema;
 mod driver;
 mod parallel;
 use super::{
@@ -495,9 +497,6 @@ unsafe fn bind_count(
         .iter()
         .map(|call| unsafe { call.resolve(mode) })
         .collect::<Result<Vec<_>, _>>()?;
-    let fit_decimal_results = calls
-        .iter()
-        .any(|call| matches!(call, AggregateCall::Decimal(_)));
     let outputs = output_groups
         .iter()
         .copied()
@@ -534,22 +533,24 @@ unsafe fn bind_count(
             _ => 0,
         })
         .collect();
-    // A DECIMAL aggregate input crosses as working words (arrays.rs); every
-    // other slot keeps its SQL default. The Arrow schema comes from the same
-    // bound layouts, so the operator checks the storage it is handed.
+    // A DECIMAL SUM, MIN or MAX input crosses as working words (arrays.rs),
+    // and MIN/MAX compare those words by value; every other slot keeps its
+    // SQL default. The Arrow schema comes from the same bound layouts, so the
+    // operator checks the storage it is handed.
     let layouts: Vec<_> = fields
         .iter()
         .enumerate()
         .map(|(slot, field)| {
             let aggregate_decimal = matches!(field.sql_type.kind, SqlKind::Decimal { .. })
-                && calls.iter().any(|call| {
-                    let AggregateCall::Decimal(aggregate) = call else {
-                        return false;
-                    };
-                    match aggregate.input {
+                && calls.iter().any(|call| match call {
+                    AggregateCall::Decimal(aggregate) => match aggregate.input {
                         DecimalAggregateInput::Values(input) => input == slot,
                         DecimalAggregateInput::Partials { sum, .. } => sum == slot,
+                    },
+                    AggregateCall::Min { argument } | AggregateCall::Max { argument } => {
+                        *argument == slot
                     }
+                    _ => false,
                 });
             if aggregate_decimal {
                 PhysicalLayout::DecimalIntermediate(DecimalIntermediateLayout::Words)
@@ -558,6 +559,14 @@ unsafe fn bind_count(
             }
         })
         .collect();
+    // A working DECIMAL result, a SUM's or a MIN/MAX's, leaves as the native
+    // DECIMAL of its declared precision and scale (arrays.rs).
+    let fit_decimal_results = calls
+        .iter()
+        .any(|call| matches!(call, AggregateCall::Decimal(_)))
+        || layouts
+            .iter()
+            .any(|layout| matches!(layout, PhysicalLayout::DecimalIntermediate(_)));
     let logical = LogicalSchema::new(&fields)
         .and_then(|logical| logical.with_layouts(&layouts))
         .map_err(AggregateError::from)?;
