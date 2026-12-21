@@ -912,10 +912,12 @@ mod tests {
         assert_eq!(failure.text, JSON_UNQUOTE_DECLINE.to_string());
     }
 
-    /// The shared walk supplies the decoder's consumer: a FromBinary under a
-    /// string CAST has no conversion policy on the pushed-down wire.
+    /// A pushed-down FromBinary carries no conversion policy on the wire, even
+    /// under a string CAST: Go's coprocessor decoder rebuilds it with the
+    /// strict default (`distsql_builtin.go:1120`), so the shared binding binds
+    /// it the same way instead of declining (TiForth cde1deca).
     #[test]
-    fn from_binary_under_a_string_cast_is_declined() {
+    fn from_binary_under_a_string_cast_binds_with_the_strict_policy() {
         let blob = FieldType {
             tp: 0xfc,
             flags: 0,
@@ -934,11 +936,7 @@ mod tests {
             node(varchar, CALL, 0, b"FromBinary\0", &[0]),
             node(varchar, CALL, 0, b"CastStringAsString\0", &[1]),
         ];
-        let failure = unsafe { bind(&[blob], &exprs, &[2], false, &dag()) }
-            .err()
-            .expect("declined");
-        assert_eq!(failure.origin, b"tiforth_catalog_decline\0");
-        assert_eq!(failure.text, Decline::Policy.to_string());
+        assert!(unsafe { bind(&[blob], &exprs, &[2], false, &dag()) }.is_ok());
     }
 
     fn decimal(width: i32, scale: i32, flags: i32) -> FieldType {
