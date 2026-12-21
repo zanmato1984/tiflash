@@ -1014,22 +1014,192 @@ mod tests {
                 ])
             )]
         );
-        // DECIMAL UNSIGNED stays native: SqlType does not record the flag
-        // under which Go converts a signed operand through uint64.
+    }
+
+    static IN_UNION_FALSE: [u8; 2] = [0x08, 0x00];
+    static IN_UNION_TRUE: [u8; 2] = [0x08, 0x01];
+
+    fn cast_int_as_decimal(result: FieldType, operand: usize, in_union: &'static [u8; 2]) -> Expr {
+        let operands: &'static [usize] = match operand {
+            0 => &[0],
+            1 => &[1],
+            _ => unreachable!(),
+        };
+        let mut cast = node(result, CALL, 0, b"CastIntAsDecimal\0", operands);
+        cast.bytes = in_union.as_ptr();
+        cast.size = in_union.len();
+        cast
+    }
+
+    /// Go's CastIntAsDecimal under a DECIMAL UNSIGNED target
+    /// (builtin_cast.go:1055-1067): an unsigned operand keeps its value, a
+    /// signed one converts through uint64, and inside a UNION a negative
+    /// signed one is 0. The working result is written as TiFlash's plain
+    /// Decimal128, values above i64::MAX included (#refine:#175).
+    #[test]
+    fn unsigned_cast_int_as_decimal_root_is_written_as_a_fitted_decimal() {
+        let target = decimal(20, 0, 128 | UNSIGNED);
+        let unsigned = FieldType {
+            collate: -63,
+            ..bigint(128 | UNSIGNED)
+        };
         let exprs = [
-            node(source, COLUMN, 0, b"", &[]),
+            node(unsigned, COLUMN, 0, b"", &[]),
+            cast_int_as_decimal(target, 0, &IN_UNION_FALSE),
+        ];
+        let plan = unsafe { bind(&[unsigned], &exprs, &[1], false, &dag()) }
+            .unwrap_or_else(|failure| panic!("{failure:?}"));
+        assert_eq!(plan.outputs[0].1.physical_layout(), WORDS);
+        let values = [u64::MAX, 0, 1 << 63, 42];
+        let nulls = [0, 0, 0, 1];
+        let columns = [crate::arrays::native::column(
+            values.as_ptr().cast(),
+            0,
+            Some(&nulls),
+            8,
+        )];
+        let output = super::super::stream::execute(&plan, &columns, values.len())
+            .unwrap_or_else(|failure| panic!("{failure:?}"));
+        assert_eq!(
+            output,
+            [(
+                13,
+                written(&[Some(i128::from(u64::MAX)), Some(0), Some(1 << 63), None])
+            )]
+        );
+
+        let signed = FieldType {
+            collate: -63,
+            ..bigint(128)
+        };
+        let values = [-1, i64::MIN, 0, 7];
+        let columns = [crate::arrays::native::column(
+            values.as_ptr().cast(),
+            0,
+            None,
+            4,
+        )];
+        for (in_union, expected) in [
+            (&IN_UNION_FALSE, [i128::from(u64::MAX), 1 << 63, 0, 7]),
+            (&IN_UNION_TRUE, [0, 0, 0, 7]),
+        ] {
+            let exprs = [
+                node(signed, COLUMN, 0, b"", &[]),
+                cast_int_as_decimal(target, 0, in_union),
+            ];
+            let plan = unsafe { bind(&[signed], &exprs, &[1], false, &dag()) }
+                .unwrap_or_else(|failure| panic!("{failure:?}"));
+            let output = super::super::stream::execute(&plan, &columns, values.len())
+                .unwrap_or_else(|failure| panic!("{failure:?}"));
+            assert_eq!(output, [(13, written(&expected.map(Some)))], "{in_union:?}");
+        }
+    }
+
+    /// `u % d` with `u` BIGINT UNSIGNED and `d` DECIMAL(2,1): Go wraps `u`
+    /// in CastIntAsDecimal to DECIMAL(20,0) UNSIGNED (WrapWithCastAsDecimal,
+    /// builtin_cast.go:2736-2765) and declares ModDecimal DECIMAL(20,1)
+    /// UNSIGNED, the left operand's flag (builtin_arithmetic.go:983-1028).
+    /// The shared mapper admits both declarations; TiForth has no
+    /// ModDecimal, so the plan is a catalog decline that TiFlash plans
+    /// natively, not an error.
+    #[test]
+    fn mod_decimal_of_an_unsigned_operand_is_a_catalog_decline() {
+        let u = FieldType {
+            collate: -63,
+            ..bigint(128 | UNSIGNED)
+        };
+        let d = decimal(2, 1, 128);
+        let exprs = [
+            node(u, COLUMN, 0, b"", &[]),
+            node(d, COLUMN, 1, b"", &[]),
+            cast_int_as_decimal(decimal(20, 0, 128 | UNSIGNED), 0, &IN_UNION_FALSE),
             node(
-                decimal(20, 0, 128 | UNSIGNED),
+                decimal(20, 1, 128 | UNSIGNED),
                 CALL,
                 0,
-                b"CastIntAsDecimal\0",
-                &[0],
+                b"ModDecimal\0",
+                &[2, 1],
             ),
         ];
-        let failure = unsafe { bind(&[source], &exprs, &[1], false, &dag()) }
+        // The unsigned cast operand alone binds.
+        unsafe { bind(&[u, d], &exprs[..3], &[2], false, &dag()) }
+            .unwrap_or_else(|failure| panic!("{failure:?}"));
+        let failure = unsafe { bind(&[u, d], &exprs, &[3], false, &dag()) }
             .err()
             .expect("declined");
-        assert_eq!(failure.text, Decline::FieldType(0xf6).to_string());
+        assert_eq!(failure.origin, b"tiforth_catalog_decline\0");
+        assert!(
+            failure.text.to_ascii_lowercase().contains("moddecimal"),
+            "{}",
+            failure.text
+        );
+    }
+
+    /// IF and CASE WHEN with DECIMAL UNSIGNED arms declare DECIMAL UNSIGNED
+    /// (Go `InferType4ControlFuncs`, builtin_control.go:242-282): the value
+    /// passes through and is written as TiFlash's plain Decimal128, values
+    /// above i64::MAX included.
+    #[test]
+    fn unsigned_decimal_branches_are_written_as_fitted_decimals() {
+        let condition = FieldType {
+            collate: -63,
+            ..bigint(128)
+        };
+        let u = FieldType {
+            collate: -63,
+            ..bigint(128 | UNSIGNED)
+        };
+        let d = decimal(20, 0, 128 | UNSIGNED);
+        let max = i128::from(u64::MAX);
+        let conditions = [1_i64, 0, 1, 0];
+        let left = coefficients(&[max, 1, 2, 3]);
+        let right = coefficients(&[4, max, 5, 6]);
+        let nulls = [0, 0, 1, 0];
+
+        // IF(c, d1, d2) over two DECIMAL(20,0) UNSIGNED columns.
+        let exprs = [
+            node(condition, COLUMN, 0, b"", &[]),
+            node(d, COLUMN, 1, b"", &[]),
+            node(d, COLUMN, 2, b"", &[]),
+            node(d, CALL, 0, b"IfDecimal\0", &[0, 1, 2]),
+        ];
+        let plan = unsafe { bind(&[condition, d, d], &exprs, &[3], false, &dag()) }
+            .unwrap_or_else(|failure| panic!("{failure:?}"));
+        let columns = [
+            crate::arrays::native::column(conditions.as_ptr().cast(), 0, None, 4),
+            decimal_column(&left, Some(&nulls)),
+            decimal_column(&right, None),
+        ];
+        let output = super::super::stream::execute(&plan, &columns, conditions.len())
+            .unwrap_or_else(|failure| panic!("{failure:?}"));
+        assert_eq!(
+            output,
+            [(13, written(&[Some(max), Some(max), None, Some(6)]))]
+        );
+
+        // CASE WHEN c THEN u ELSE d END: Go casts the BIGINT UNSIGNED arm
+        // to DECIMAL(20,0) UNSIGNED (WrapWithCastAsDecimal).
+        let exprs = [
+            node(condition, COLUMN, 0, b"", &[]),
+            node(u, COLUMN, 1, b"", &[]),
+            node(d, COLUMN, 2, b"", &[]),
+            cast_int_as_decimal(d, 1, &IN_UNION_FALSE),
+            node(d, CALL, 0, b"CaseWhenDecimal\0", &[0, 3, 2]),
+        ];
+        let plan = unsafe { bind(&[condition, u, d], &exprs, &[4], false, &dag()) }
+            .unwrap_or_else(|failure| panic!("{failure:?}"));
+        let unsigned = [u64::MAX, 1, 2, 3];
+        let columns = [
+            crate::arrays::native::column(conditions.as_ptr().cast(), 0, None, 4),
+            crate::arrays::native::column(unsigned.as_ptr().cast(), 0, Some(&nulls), 8),
+            decimal_column(&right, None),
+        ];
+        let output = super::super::stream::execute(&plan, &columns, conditions.len())
+            .unwrap_or_else(|failure| panic!("{failure:?}"));
+        assert_eq!(
+            output,
+            [(13, written(&[Some(max), Some(max), None, Some(6)]))]
+        );
     }
 
     /// Go's working quotient and product, presented at their declared scale.

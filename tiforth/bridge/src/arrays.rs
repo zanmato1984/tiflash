@@ -949,11 +949,7 @@ mod tests {
             ..column(&coefficients, 0, Some(&null_map))
         };
         let layout = DecimalIntermediateLayout::Words;
-        let ty = SqlType::new(SqlKind::Decimal {
-            precision: 41,
-            scale: 3,
-        })
-        .unwrap();
+        let ty = SqlType::new(SqlKind::decimal(41, 3)).unwrap();
         let field = layout.arrow_field("input", true, ty).unwrap();
         let schema = Arc::new(Schema::new(vec![field]));
         let page = Arc::new(Page {
@@ -986,11 +982,7 @@ mod tests {
         use tiforth_types::{SqlKind, SqlType};
 
         let layout = DecimalIntermediateLayout::Words;
-        let ty = SqlType::new(SqlKind::Decimal {
-            precision: 41,
-            scale: 2,
-        })
-        .unwrap();
+        let ty = SqlType::new(SqlKind::decimal(41, 2)).unwrap();
         let field = layout.arrow_field("sum", true, ty).unwrap();
         let mut values = FixedSizeBinaryBuilder::new(DecimalIntermediate::WIDTH as i32);
         let coefficient = i256::from_i128(-18_446_744_073_709_551_616_125);
@@ -1040,7 +1032,7 @@ mod tests {
     }
 
     fn decimal_type(precision: u8, scale: u8) -> tiforth_types::SqlType {
-        tiforth_types::SqlType::new(SqlKind::Decimal { precision, scale }).unwrap()
+        tiforth_types::SqlType::new(SqlKind::decimal(precision, scale)).unwrap()
     }
 
     fn words(
