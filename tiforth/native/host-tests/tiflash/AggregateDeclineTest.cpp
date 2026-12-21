@@ -32,19 +32,19 @@ protected:
     void SetUp() override
     {
         TiForthHostTest::SetUp();
-        using D = DecimalField<Decimal32>;
         context.addMockTable(
             "tiforth",
             "decline",
             {{"g", TiDB::TP::TypeLongLong, false},
              {"v", TiDB::TP::TypeLongLong, true},
-             {"d", TiDB::TP::TypeDecimal, true},
+             {"d", TiDB::TP::TypeNewDecimal, true},
              {"s", TiDB::TP::TypeString, true}},
             {toVec<Int64>("g", {7, 7, 8, 7, 9, 8, 9, 7}),
              toNullableVec<Int64>("v", {9, {}, 3, 4, {}, 8, 2, 1}),
-             toNullableVec<Decimal32>(
-                 "d",
-                 ColumnWithNullableDecimal{D(55, 1), {}, D(-24, 1), D(40, 1), D(-40, 1), {}, D(55, 1), D(0, 1)}),
+             createColumn<Nullable<Decimal32>>(
+                 std::make_tuple(9, 1),
+                 {"5.5", {}, "-2.4", "4.0", "-4.0", {}, "5.5", "0.0"},
+                 "d"),
              toNullableVec<String>("s", {"a", "b", {}, "a", "c", "b", {}, "c"})});
     }
 
@@ -130,9 +130,35 @@ protected:
         report("aggregate_decline/" + id, modes);
     }
 
+    // The mock column descriptor carries no DECIMAL precision. Declare the
+    // stored DECIMAL(9,1) on the scan, keys and calls the way TiDB does, so
+    // planning reaches the aggregate binding.
     std::shared_ptr<tipb::DAGRequest> aggregate(MockAstVec functions, MockAstVec keys)
     {
-        return context.scan("tiforth", "decline").aggregation(functions, keys).build(context);
+        auto request = context.scan("tiforth", "decline").aggregation(functions, keys).build(context);
+        const auto declare = [](tipb::FieldType * type) {
+            if (type->tp() != TiDB::TypeNewDecimal)
+                return;
+            type->set_flen(9);
+            type->set_decimal(1);
+        };
+        auto * aggregation = request->mutable_root_executor()->mutable_aggregation();
+        for (auto & call : *aggregation->mutable_agg_func())
+        {
+            declare(call.mutable_field_type());
+            for (auto & argument : *call.mutable_children())
+                declare(argument.mutable_field_type());
+        }
+        for (auto & key : *aggregation->mutable_group_by())
+            declare(key.mutable_field_type());
+        for (auto & column : *aggregation->mutable_child()->mutable_tbl_scan()->mutable_columns())
+        {
+            if (column.tp() != TiDB::TypeNewDecimal)
+                continue;
+            column.set_columnlen(9);
+            column.set_decimal(1);
+        }
+        return request;
     }
 };
 
