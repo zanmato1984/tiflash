@@ -58,6 +58,54 @@ impl FlashCountHost {
     }
 }
 
+#[cfg(test)]
+impl FlashCountHost {
+    /// A host that grants every request from the system allocator, for
+    /// entry points that allocate while binding.
+    pub(crate) fn granting() -> Self {
+        // Release does not carry the alignment, so every grant uses one.
+        fn layout(size: usize) -> std::alloc::Layout {
+            std::alloc::Layout::from_size_align(size.max(1), 64).unwrap()
+        }
+        unsafe extern "C" fn grant(
+            _: *mut c_void,
+            size: usize,
+            align: usize,
+            _: usize,
+            _: u16,
+            _: u16,
+            out: *mut *mut c_void,
+        ) -> i32 {
+            assert!(align <= 64);
+            // SAFETY: the layout has a nonzero size.
+            let raw = unsafe { std::alloc::alloc(layout(size)) };
+            if raw.is_null() {
+                return 2;
+            }
+            unsafe { out.write(raw.cast()) };
+            OK
+        }
+        unsafe extern "C" fn release(
+            _: *mut c_void,
+            pointer: *mut c_void,
+            size: usize,
+            _: usize,
+            _: u16,
+            _: u16,
+        ) {
+            // SAFETY: `grant` allocated this pointer with the same layout.
+            unsafe { std::alloc::dealloc(pointer.cast(), layout(size)) }
+        }
+        unsafe extern "C" fn release_origin(_: *mut c_void) {}
+        Self {
+            origin: ptr::null_mut(),
+            allocate: grant,
+            release,
+            release_origin,
+        }
+    }
+}
+
 impl Drop for FlashCountHost {
     fn drop(&mut self) {
         // SAFETY: the last owning Rust reference releases the C++ service.

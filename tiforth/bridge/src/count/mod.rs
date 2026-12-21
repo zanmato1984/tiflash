@@ -37,7 +37,8 @@ use tiforth_operator::{
     scalar_agg::{ScalarAgg, ScalarAggEmptyInput, ScalarAggPlan},
 };
 use tiforth_types::{
-    DecimalIntermediateLayout, LogicalField, LogicalSchema, SqlKind, mysql::FieldPurpose,
+    DecimalIntermediateLayout, LogicalField, LogicalSchema, PhysicalLayout, SqlKind,
+    mysql::FieldPurpose,
 };
 
 use driver::Stage;
@@ -408,35 +409,38 @@ unsafe fn bind_count(
             _ => 0,
         })
         .collect();
+    // A DECIMAL aggregate input crosses as working words (arrays.rs); every
+    // other slot keeps its SQL default. The Arrow schema comes from the same
+    // bound layouts, so the operator checks the storage it is handed.
+    let layouts: Vec<_> = fields
+        .iter()
+        .enumerate()
+        .map(|(slot, field)| {
+            let aggregate_decimal = matches!(field.sql_type.kind, SqlKind::Decimal { .. })
+                && calls.iter().any(|call| {
+                    let AggregateCall::Decimal(aggregate) = call else {
+                        return false;
+                    };
+                    match aggregate.input {
+                        DecimalAggregateInput::Values(input) => input == slot,
+                        DecimalAggregateInput::Partials { sum, .. } => sum == slot,
+                    }
+                });
+            if aggregate_decimal {
+                PhysicalLayout::DecimalIntermediate(DecimalIntermediateLayout::Words)
+            } else {
+                PhysicalLayout::Default
+            }
+        })
+        .collect();
+    let logical = LogicalSchema::new(&fields)
+        .and_then(|logical| logical.with_layouts(&layouts))
+        .map_err(AggregateError::from)?;
     let schema = Arc::new(Schema::new(
-        fields
-            .iter()
-            .enumerate()
-            .map(|(slot, field)| {
-                let aggregate_decimal = matches!(field.sql_type.kind, SqlKind::Decimal { .. })
-                    && calls.iter().any(|call| {
-                        let AggregateCall::Decimal(aggregate) = call else {
-                            return false;
-                        };
-                        match aggregate.input {
-                            DecimalAggregateInput::Values(input) => input == slot,
-                            DecimalAggregateInput::Partials { sum, .. } => sum == slot,
-                        }
-                    });
-                if aggregate_decimal {
-                    DecimalIntermediateLayout::Words.arrow_field(
-                        field.name,
-                        field.nullable,
-                        field.sql_type,
-                    )
-                } else {
-                    field.sql_type.arrow_field(field.name, field.nullable)
-                }
-                .map_err(AggregateError::from)
-            })
+        (0..fields.len())
+            .map(|slot| logical.arrow_field(slot).map_err(AggregateError::from))
             .collect::<Result<Vec<_>, _>>()?,
     ));
-    let logical = LogicalSchema::new(&fields).map_err(AggregateError::from)?;
     let host = Arc::new(host);
     if execution > 2 {
         return Err(Error::InvalidInput("unknown scheduled aggregation route"));
@@ -831,6 +835,66 @@ mod tests {
         for status in [0, EOF, NEED_INPUT] {
             assert_eq!(ffi(|| Ok(status)), status);
             assert_eq!(take_through_abi(), None);
+        }
+    }
+
+    /// A DECIMAL SUM input crosses as working words (arrays.rs), so the
+    /// logical schema handed to HashAgg/ScalarAgg must bind the same layout.
+    /// Both MPP stages hit this: the partial SUM over a column and the final
+    /// SUM over the partial sums from ExchangeReceiver.
+    #[test]
+    fn decimal_sum_binds_the_working_word_layout_it_imports() {
+        let field = |tp, flags, width, decimal| native_type::FieldType {
+            tp,
+            flags,
+            width,
+            decimal,
+            collate: 63,
+            array: 0,
+        };
+        // BIGINT NOT NULL group key, nullable DECIMAL(42,0) partial sum.
+        let input = [field(8, 1, 20, 0), field(246, 0, 42, 0)];
+        let arguments = [1usize];
+        let calls = [CountCall {
+            kind: 9,
+            arguments: arguments.as_ptr(),
+            width: 1,
+            output_type: field(246, 0, 65, 0),
+        }];
+        let zone = CountZone(CivilTimeZone::UTC);
+        for (groups, final_agg) in [
+            (&[0usize][..], true),
+            (&[0], false),
+            (&[], true),
+            (&[], false),
+        ] {
+            crate::failure::take();
+            let mut fragment = std::ptr::null_mut();
+            let status = unsafe {
+                scheduled_count_new(
+                    FlashCountHost::granting(),
+                    1,
+                    input.as_ptr(),
+                    input.len(),
+                    groups.as_ptr(),
+                    groups.len(),
+                    groups.as_ptr(),
+                    groups.len(),
+                    calls.as_ptr(),
+                    calls.len(),
+                    &zone,
+                    0,
+                    final_agg,
+                    running,
+                    &mut fragment,
+                )
+            };
+            assert_eq!(
+                (status, take_through_abi()),
+                (0, None),
+                "groups {groups:?} final {final_agg}"
+            );
+            unsafe { scheduled_count_drop(fragment) };
         }
     }
 
