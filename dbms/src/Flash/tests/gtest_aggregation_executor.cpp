@@ -12,6 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+#include <Common/TiFlashException.h>
 #include <Common/TiFlashMetrics.h>
 #include <Core/BlockUtils.h>
 #include <DataTypes/DataTypeString.h>
@@ -22,6 +23,7 @@
 #include <TestUtils/ExecutorTestUtils.h>
 #include <TestUtils/mockExecutor.h>
 #include <TiDB/Decode/TypeMapping.h>
+#include <ext/scope_guard.h>
 
 #include "../../../../tiforth/native/tiflash-bound/BoundPlan.h"
 
@@ -1865,6 +1867,73 @@ try
                 ASSERT_COLUMNS_EQ_UR(expected, vstackBlocks(std::move(blocks)).getColumnsWithTypeAndName());
             }
         }
+    }
+}
+CATCH
+
+// Under any memory limit, a TiForth GROUP BY either completes or fails with
+// TiFlash's own memory-limit error, wherever the quota refuses: in the hash
+// table, in a grouping key's encoding or in an aggregate state. A refusal
+// TiForth wraps in another error is still the host's refusal, never an
+// internal error.
+TEST_F(AggExecutorTestRunner, TiForthQuotaRefusalIsTheMemoryLimitError)
+try
+{
+    if (std::getenv("TIFLASH_TEST_TIFORTH") && !context.context->getSettingsRef().tiforth_enabled)
+        return;
+    std::vector<String> keys;
+    for (size_t key = 0; key < 512; ++key)
+        keys.push_back(fmt::format("{:064}", key));
+    context.addMockTable(
+        {"test_db", "tiforth_quota_keys"},
+        {{"k", TiDB::TP::TypeString, false}},
+        {toVec<String>("k", keys)});
+    const auto request = context.scan("test_db", "tiforth_quota_keys")
+                             .aggregation({Count(lit(Field(UInt64{1})))}, {col("k")})
+                             .build(context);
+    SCOPE_EXIT({ context.context->setSetting("max_memory_usage", Field(UInt64{0})); });
+    size_t statement = 0;
+    for (const size_t lanes : {1, 4})
+    {
+        size_t refused = 0, completed = 0;
+        for (UInt64 limit = 4096; limit <= (UInt64{64} << 20); limit *= 2)
+        {
+            SCOPED_TRACE(fmt::format("lanes {} limit {}", lanes, limit));
+            context.context->setSetting("tiforth_enabled", Field(UInt64{1}));
+            context.context->setSetting("max_memory_usage", Field(limit));
+            context.context->getClientInfo().current_query_id
+                = fmt::format("AggExecutorTestRunner.TiForthQuotaRefusalIsTheMemoryLimitError:{}", ++statement);
+            DAGContext dag(*request, "tiforth_quota_refusal", lanes);
+            TiFlashTestEnv::setUpTestContext(*context.context, &dag, context.mockStorage(), TestType::EXECUTOR_TEST);
+            try
+            {
+                size_t rows = 0;
+                auto executor = queryExecute(*context.context, /*internal=*/true);
+                executor->execute([&rows](const Block & block) { rows += block.rows(); }).verify();
+                executor.reset();
+                EXPECT_EQ(rows, keys.size());
+                const auto route
+                    = TiForthBound::routeDecision(*context.context, request->root_executor().executor_id());
+                ASSERT_TRUE(route.has_value());
+                EXPECT_TRUE(route->enabled);
+                ++completed;
+            }
+            catch (const TiFlashException & e)
+            {
+                EXPECT_TRUE(e.getError().is(Errors::Coprocessor::MemoryLimitExceeded)) << e.displayText();
+                ++refused;
+            }
+            catch (const Exception & e)
+            {
+                ADD_FAILURE() << "not the memory-limit error: " << e.displayText();
+            }
+            catch (const std::exception & e)
+            {
+                ADD_FAILURE() << "not the memory-limit error: " << e.what();
+            }
+        }
+        EXPECT_GT(refused, 0);
+        EXPECT_GT(completed, 0);
     }
 }
 CATCH
