@@ -7,22 +7,50 @@
 //! reject a null handle. Statuses that are not failures (EOF, more input, a
 //! soft stop, a native quota refusal the host classifies itself) record
 //! nothing.
+//!
+//! A fragment constructor also classifies its failure ([`FailureKind`]), so
+//! the host can tell a capability TiForth declines, which it runs natively
+//! before committing the route, from a broken request, which is an internal
+//! error. Every other failure is an [`FailureKind::Error`].
 
 use std::any::Any;
 use std::cell::Cell;
 use std::ffi::{c_char, c_void};
 use std::fmt::Display;
 
+/// How a failure relates to the host's request. The values cross the C ABI
+/// (BridgeFailure.h, `FailureKind`).
+#[repr(u32)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum FailureKind {
+    /// An execution or host failure: the statement fails.
+    Error = 0,
+    /// TiForth does not support the request: the host may run it natively.
+    Decline = 1,
+    /// The host's request broke the bridge contract: an internal error.
+    Mismatch = 2,
+}
+
+struct Failure {
+    kind: FailureKind,
+    reason: String,
+}
+
 thread_local! {
-    static LAST: Cell<Option<String>> = const { Cell::new(None) };
+    static LAST: Cell<Option<Failure>> = const { Cell::new(None) };
 }
 
 /// Record `reason` as this thread's failure, replacing any reason no caller
 /// took, and return the entry point's failure `status`.
 pub(crate) fn fail<T>(reason: impl Display, status: T) -> T {
+    fail_as(FailureKind::Error, reason, status)
+}
+
+/// [`fail`] with the failure's `kind`.
+pub(crate) fn fail_as<T>(kind: FailureKind, reason: impl Display, status: T) -> T {
     let reason = reason.to_string();
     // During thread teardown there is no caller left to take the reason.
-    let _ = LAST.try_with(|last| last.set(Some(reason)));
+    let _ = LAST.try_with(|last| last.set(Some(Failure { kind, reason })));
     status
 }
 
@@ -44,7 +72,15 @@ pub(crate) fn panicked<T>(payload: &(dyn Any + Send), status: T) -> T {
 
 /// Remove and return this thread's pending failure.
 pub(crate) fn take() -> Option<String> {
-    LAST.try_with(Cell::take).ok().flatten()
+    take_classified().map(|(_, reason)| reason)
+}
+
+/// Remove and return this thread's pending failure with its kind.
+pub(crate) fn take_classified() -> Option<(FailureKind, String)> {
+    LAST.try_with(Cell::take)
+        .ok()
+        .flatten()
+        .map(|failure| (failure.kind, failure.reason))
 }
 
 /// Pass the reason left by the last failed bridge call on this thread to
@@ -63,6 +99,23 @@ pub unsafe extern "C" fn tiforth_bridge_take_failure(
         return false;
     };
     unsafe { write(state, reason.as_ptr().cast(), reason.len()) };
+    true
+}
+
+/// As [`tiforth_bridge_take_failure`], and `write` also receives the
+/// failure's [`FailureKind`] as its `u32` value.
+///
+/// # Safety
+/// As for [`tiforth_bridge_take_failure`].
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tiforth_bridge_take_classified_failure(
+    state: *mut c_void,
+    write: unsafe extern "C" fn(*mut c_void, u32, *const c_char, usize),
+) -> bool {
+    let Some((kind, reason)) = take_classified() else {
+        return false;
+    };
+    unsafe { write(state, kind as u32, reason.as_ptr().cast(), reason.len()) };
     true
 }
 
@@ -86,6 +139,23 @@ pub(crate) mod tests {
         out
     }
 
+    /// Take this thread's failure and its kind through the exported C ABI.
+    pub(crate) fn take_classified_through_abi() -> Option<(u32, String)> {
+        unsafe extern "C" fn copy(state: *mut c_void, kind: u32, text: *const c_char, len: usize) {
+            let bytes = unsafe { std::slice::from_raw_parts(text.cast::<u8>(), len) };
+            unsafe {
+                *state.cast::<Option<(u32, String)>>() =
+                    Some((kind, String::from_utf8_lossy(bytes).into()))
+            };
+        }
+        let mut out = None;
+        let pending = unsafe {
+            tiforth_bridge_take_classified_failure(std::ptr::from_mut(&mut out).cast(), copy)
+        };
+        assert_eq!(pending, out.is_some());
+        out
+    }
+
     /// Assert that the last call left a reason containing `expected`, and that
     /// taking it consumed it.
     pub(crate) fn assert_failed(expected: &str) {
@@ -97,6 +167,18 @@ pub(crate) mod tests {
         assert_eq!(take_through_abi(), None);
     }
 
+    /// As [`assert_failed`], and the failure has `kind`.
+    pub(crate) fn assert_failed_as(kind: FailureKind, expected: &str) {
+        let (taken, reason) =
+            take_classified_through_abi().expect("a failed bridge call left no reason");
+        assert_eq!(taken, kind as u32, "reason {reason:?}");
+        assert!(
+            reason.contains(expected),
+            "reason {reason:?} lacks {expected:?}"
+        );
+        assert_eq!(take_classified_through_abi(), None);
+    }
+
     #[test]
     fn a_failure_is_taken_once_and_the_latest_wins() {
         take();
@@ -104,6 +186,31 @@ pub(crate) mod tests {
         assert_eq!(fail("first", 2), 2);
         assert!(fail("second", std::ptr::null_mut::<u8>()).is_null());
         assert_failed("second");
+    }
+
+    #[test]
+    fn a_failure_keeps_its_kind_through_either_taker() {
+        take();
+        assert_eq!(take_classified_through_abi(), None);
+        // An unclassified failure is an execution error.
+        fail("running", 2);
+        assert_failed_as(FailureKind::Error, "running");
+        for kind in [FailureKind::Decline, FailureKind::Mismatch] {
+            assert_eq!(fail_as(kind, format_args!("constructing {kind:?}"), 2), 2);
+            assert_failed_as(kind, &format!("constructing {kind:?}"));
+        }
+        assert_eq!(
+            (
+                FailureKind::Error as u32,
+                FailureKind::Decline as u32,
+                FailureKind::Mismatch as u32
+            ),
+            (0, 1, 2)
+        );
+        // The unclassified taker consumes a classified failure too.
+        fail_as(FailureKind::Decline, "declined", 2);
+        assert_failed("declined");
+        assert_eq!(take_classified_through_abi(), None);
     }
 
     #[test]

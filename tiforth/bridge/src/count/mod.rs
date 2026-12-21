@@ -22,6 +22,7 @@ use broken_pipeline::{
     CompileError, OpOutput, PipelineTypes, SharedPipeOp, SharedResumer, SharedSinkOp, SinkOperator,
     SourceOperator, TaskContext, TaskStatus,
 };
+use failure::FailureKind;
 use native_host::FlashCountHost;
 use tiforth_functions::{
     aggregate::{
@@ -29,6 +30,7 @@ use tiforth_functions::{
         DecimalAggregateOutput,
     },
     cast::CivilTimeZone,
+    sql_key::SqlKeyError,
 };
 use tiforth_memory::{HostMemory, MemoryError};
 use tiforth_operator::{
@@ -306,6 +308,54 @@ fn ffi(f: impl FnOnce() -> ResultCode) -> i32 {
     }
 }
 
+/// Operator plan refusals that mean the host's declared input disagrees with
+/// the Arrow input it described, not a capability TiForth lacks.
+const CONTRACT_PLANS: &[&str] = &[
+    "physical and logical input widths differ",
+    "Arrow input does not match the logical declaration",
+];
+
+/// How a fragment constructor's failure relates to the host's request. The
+/// host has already checked its plan, so an operator that refuses to bind a
+/// call, a key or an execution shape declines a capability, and the host
+/// runs that aggregate natively. A malformed request, or an input that
+/// disagrees with its declaration (such as `TypeLayoutMismatch`), breaks the
+/// host contract. Memory, cancellation and the rest stay errors.
+fn construction_kind(error: &Error) -> FailureKind {
+    match error {
+        Error::Operator(AggregateError::Plan(message)) if !CONTRACT_PLANS.contains(message) => {
+            FailureKind::Decline
+        }
+        Error::Operator(AggregateError::Key(SqlKeyError::Collation(_))) => FailureKind::Decline,
+        Error::Operator(
+            AggregateError::Plan(_)
+            | AggregateError::PlanField { .. }
+            | AggregateError::Input(_)
+            | AggregateError::Key(SqlKeyError::Input(_)),
+        )
+        | Error::InvalidInput(_)
+        | Error::InvalidState(_)
+        | Error::Compile(_)
+        | Error::Protocol(_) => FailureKind::Mismatch,
+        _ => FailureKind::Error,
+    }
+}
+
+/// [`ffi`] for a fragment constructor: its failure also leaves the
+/// [`construction_kind`], which the host reads before committing a route.
+fn construct(f: impl FnOnce() -> ResultCode) -> i32 {
+    match catch_unwind(AssertUnwindSafe(f)) {
+        Ok(Ok(rc)) => rc,
+        Ok(Err(Error::Operator(AggregateError::Memory(MemoryError::Denied)))) => 1,
+        Ok(Err(error)) => failure::fail_as(
+            construction_kind(&error),
+            format_args!("scheduled COUNT: {error}"),
+            FAILED,
+        ),
+        Err(panic) => failure::panicked(&*panic, FAILED),
+    }
+}
+
 /// Borrowed by each native lane only while constructing its fragment.
 pub struct CountZone(CivilTimeZone);
 
@@ -541,7 +591,7 @@ pub unsafe extern "C" fn scheduled_count_new(
     cancelled: unsafe extern "C" fn(*mut c_void) -> bool,
     out: *mut *mut Fragment,
 ) -> i32 {
-    ffi(|| {
+    construct(|| {
         let out = NonNull::new(out).ok_or(Error::InvalidInput("missing fragment destination"))?;
         let binding = CountBinding {
             input: unsafe { slice(input, input_width)? },
@@ -793,10 +843,115 @@ pub unsafe extern "C" fn scheduled_count_drop(fragment: *mut Fragment) {
 mod tests {
     use super::*;
     use crate::dag::tests::request;
-    use crate::failure::tests::{assert_failed, take_through_abi};
+    use crate::failure::tests::{assert_failed, assert_failed_as, take_through_abi};
 
     unsafe extern "C" fn running(_: *mut c_void) -> bool {
         false
+    }
+
+    /// A constructor classifies its failure before the host commits a route:
+    /// an execution shape TiForth does not bind declines, and a request the
+    /// host should never send breaks the contract.
+    #[test]
+    fn a_failed_construction_says_whether_it_declined() {
+        let field = |tp, flags| native_type::FieldType {
+            tp,
+            flags,
+            width: 20,
+            decimal: 0,
+            collate: 63,
+            array: 0,
+        };
+        // BIGINT NOT NULL group key and a nullable BIGINT value.
+        let input = [field(8, 1), field(8, 0)];
+        let groups = [0usize];
+        let arguments = [1usize];
+        let call = |kind| CountCall {
+            kind,
+            arguments: arguments.as_ptr(),
+            width: 1,
+            output_type: field(8, 0),
+        };
+        let zone = CountZone(CivilTimeZone::UTC);
+        let start = |calls: &[CountCall], execution| {
+            crate::failure::take();
+            let mut fragment = std::ptr::null_mut();
+            let status = unsafe {
+                scheduled_count_new(
+                    FlashCountHost::granting(),
+                    1,
+                    input.as_ptr(),
+                    input.len(),
+                    groups.as_ptr(),
+                    groups.len(),
+                    groups.as_ptr(),
+                    groups.len(),
+                    calls.as_ptr(),
+                    calls.len(),
+                    &zone,
+                    execution,
+                    false,
+                    running,
+                    &mut fragment,
+                )
+            };
+            if !fragment.is_null() {
+                unsafe { scheduled_count_drop(fragment) };
+            }
+            status
+        };
+        // Native ForceStreaming (2) passes any aggregate through; TiForth's
+        // streams only COUNT subtotals, so a MAX there is a decline.
+        assert_eq!(start(&[call(6)], 2), FAILED);
+        assert_failed_as(
+            FailureKind::Decline,
+            "ForceStreaming requires grouped scalar COUNT partial rows",
+        );
+        // The same MAX binds in a blocking aggregate.
+        assert_eq!(start(&[call(6)], 0), 0);
+        assert_eq!(take_through_abi(), None);
+        // No host binding sends an unknown call kind.
+        assert_eq!(start(&[call(99)], 0), FAILED);
+        assert_failed_as(FailureKind::Mismatch, "invalid native aggregate arguments");
+    }
+
+    #[test]
+    fn construction_kinds_follow_the_operator_error() {
+        let operator = |error| construction_kind(&Error::Operator(error));
+        assert_eq!(
+            operator(AggregateError::Plan(
+                "MIN/MAX of a 64-bit integer uses words"
+            )),
+            FailureKind::Decline
+        );
+        for &message in CONTRACT_PLANS {
+            assert_eq!(
+                operator(AggregateError::Plan(message)),
+                FailureKind::Mismatch
+            );
+        }
+        assert_eq!(
+            operator(AggregateError::PlanField {
+                message: "Arrow input does not match the logical declaration",
+                cause: tiforth_types::ErrorCode::TypeLayoutMismatch,
+            }),
+            FailureKind::Mismatch
+        );
+        assert_eq!(
+            operator(AggregateError::Input(
+                tiforth_types::ErrorCode::TypeLayoutMismatch
+            )),
+            FailureKind::Mismatch
+        );
+        assert_eq!(
+            operator(AggregateError::Memory(MemoryError::Denied)),
+            FailureKind::Error
+        );
+        assert_eq!(
+            construction_kind(&Error::InvalidInput("missing fragment destination")),
+            FailureKind::Mismatch
+        );
+        assert_eq!(construction_kind(&Error::Cancelled), FailureKind::Error);
     }
 
     #[test]
@@ -821,7 +976,10 @@ mod tests {
             )
         };
         assert_eq!(status, FAILED);
-        assert_failed("scheduled COUNT: missing fragment destination");
+        assert_failed_as(
+            FailureKind::Mismatch,
+            "scheduled COUNT: missing fragment destination",
+        );
         assert_eq!(ffi(|| panic!("lost lane {}", 3)), FAILED);
         assert_failed("Rust panic at the TiFlash boundary: lost lane 3");
     }

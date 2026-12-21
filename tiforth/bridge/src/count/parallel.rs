@@ -13,7 +13,8 @@ use broken_pipeline::{PipelineExec, SharedSinkOp, TaskStatus, traits::arrow::Bat
 use super::driver::{self, DataTasks};
 use super::{
     CountBinding, CountCall, CountOperator, CountZone, EOF, Error, Fragment, NativeInput, Page,
-    ResultCode, Terminals, Types, arrays, bind_count, export_page, ffi, native_type, slice,
+    ResultCode, Terminals, Types, arrays, bind_count, construct, export_page, ffi, native_type,
+    slice,
 };
 use crate::native_host::FlashCountHost;
 
@@ -200,7 +201,7 @@ pub unsafe extern "C" fn scheduled_count_parallel_new(
     out: &mut *mut ParallelFragment,
     output_count: &mut usize,
 ) -> i32 {
-    ffi(|| {
+    construct(|| {
         let lanes = NonZeroUsize::new(lanes)
             .ok_or(Error::InvalidInput("COUNT requires a native build lane"))?;
         let partitions = NonZeroUsize::new(partitions.min(lanes.get()))
