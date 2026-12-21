@@ -19,16 +19,21 @@
 
 extern "C" {
 struct CountFragment;
+struct ParallelCountFragment;
 struct CountZone;
 CountZone * scheduled_count_zone(BoundFlashDagSettings, bool, BoundFlashMessage);
 void scheduled_count_drop_zone(CountZone *);
 enum class CountExecution : uint32_t { Breaker, Local, Streaming };
-enum class CountKind : uint32_t { Rows, Null, Column, Distinct };
+enum class CountKind : uint32_t
+{
+    Rows, Null, Column, Distinct, Subtotal, Min, Max, FirstRow, RawApproxDistinct, DecimalSum, SumInt,
+};
 struct CountCall
 {
     CountKind kind;
     const size_t * arguments;
     size_t width;
+    BoundFlashType output_type{};
 };
 struct CountPage
 {
@@ -43,8 +48,32 @@ struct CountStats
     size_t borrowed, merges, reads, runnable_inputs;
 };
 int scheduled_count_new(FlashCountHost, size_t, const BoundFlashType *, size_t, const size_t *, size_t,
-                        const CountCall *, size_t, const CountZone *, CountExecution, bool, bool (*)(void *), CountFragment **);
+                        const size_t *, size_t, const CountCall *, size_t, const CountZone *, CountExecution,
+                        bool, bool (*)(void *), CountFragment **);
 int scheduled_count_offer(CountFragment *, const BoundFlashPage *);
+int scheduled_count_parallel_new(
+    FlashCountHost,
+    size_t,
+    const BoundFlashType *,
+    size_t,
+    const size_t *,
+    size_t,
+    const size_t *,
+    size_t,
+    const CountCall *,
+    size_t,
+    const CountZone *,
+    bool,
+    size_t,
+    size_t,
+    bool (*)(void *),
+    ParallelCountFragment **,
+    size_t *);
+int scheduled_count_parallel_offer(const ParallelCountFragment *, size_t, const BoundFlashPage *);
+int scheduled_count_parallel_merge(const ParallelCountFragment *, size_t);
+int scheduled_count_parallel_publish(const ParallelCountFragment *);
+int scheduled_count_parallel_read(const ParallelCountFragment *, size_t, CountPage *);
+void scheduled_count_parallel_drop(ParallelCountFragment *);
 int scheduled_count_transform(CountFragment *, const BoundFlashPage *);
 int scheduled_count_seal(CountFragment *);
 int scheduled_count_merge(CountFragment *);
@@ -123,11 +152,18 @@ struct Run
     std::vector<String> submitted_aggregations;
     std::mutex branches_mutex;
     std::map<const AggregateContext *, std::unique_ptr<Run>> branches;
+    std::vector<std::unique_ptr<Run>> transforms;
     std::shared_ptr<Audit> audit = std::make_shared<Audit>();
     // Declared before the fragment so any unfinished BP input drops first.
     bool pending_input = false;
     Names input_names;
+    ColumnNumbers prehashed_input;
     std::unique_ptr<CountFragment, decltype(&scheduled_count_drop)> fragment{nullptr, scheduled_count_drop};
+    std::unique_ptr<ParallelCountFragment, decltype(&scheduled_count_parallel_drop)> parallel_fragment{
+        nullptr,
+        scheduled_count_parallel_drop};
+    void * parallel_origin = nullptr;
+    size_t parallel_inputs = 0, parallel_outputs = 0;
     std::unique_ptr<void, decltype(&flash_count_slice_drop)> retained{nullptr, flash_count_slice_drop};
     std::unique_ptr<TiForthGroupedCount::RetainedTrackerChain> retained_native_origin;
     Block retained_native;
@@ -180,6 +216,8 @@ struct Run
 };
 
 extern std::atomic<Run *> active;
+void registerQuery(Run &);
+void unregisterQuery(Run &);
 extern std::atomic_bool tracing;
 String threadId();
 void appendRows(const Block &, Rows &);

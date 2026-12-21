@@ -30,6 +30,7 @@ public:
         const PlanPtr & plan,
         const Names & names,
         const Block & result_,
+        bool carries_row_count_,
         bool split_oversized_input_,
         const std::optional<BoundFlashWarningBudget> & warning_budget,
         std::shared_ptr<ParentLimit> demand_,
@@ -38,6 +39,7 @@ public:
         , ctx(ctx_)
         , input_names(names)
         , result(result_)
+        , carries_row_count(carries_row_count_)
         , split_oversized_input(split_oversized_input_)
         , demand(std::move(demand_))
         , audit(audit_)
@@ -56,9 +58,15 @@ public:
             audit.recordFailure(failure);
             failure.check(false);
         }
+        for (size_t slot = 0; slot < result.columns(); ++slot)
+            if (const auto & column = result.getByPosition(slot).column; column && column->isColumnConst())
+                constant_outputs.push_back(slot);
         ++audit.started;
     }
     String getName() const override { return "TiForthBoundExpressionTransformOp"; }
+#ifdef TIFORTH_SERVER_ADAPTER
+    bool isTiForthExecutor() const override { return true; }
+#endif
     void transformHeaderImpl(Block & b) override { b = result; }
     OperatorStatus tryOutputImpl(Block & block) override
     {
@@ -99,8 +107,7 @@ public:
             ++audit.eof;
             return OperatorStatus::HAS_OUTPUT;
         }
-        output = result.cloneEmptyColumns();
-        emitted = 0;
+        resetOutput();
         if (demand)
         {
             for (size_t i = 0; i < block.rows() && demand->remaining; ++i)
@@ -112,11 +119,35 @@ public:
         }
         else
             push(std::move(block));
-        block = result.cloneWithColumns(std::move(output));
+        block = finishOutput();
         return OperatorStatus::HAS_OUTPUT;
     }
 
 private:
+    void resetOutput()
+    {
+        output = result.cloneEmptyColumns();
+        for (const auto slot : constant_outputs)
+            output[slot] = result.getByPosition(slot).type->createColumn();
+        emitted = 0;
+    }
+
+    Block finishOutput()
+    {
+        if (carries_row_count)
+            output.front()->insertManyDefaults(emitted);
+        // The bridge writes Arrow values. Restore TiFlash's constant column
+        // representation using an emitted value, never the planner's value.
+        for (const auto slot : constant_outputs)
+        {
+            if (emitted)
+                output[slot] = ColumnConst::create(output[slot]->cut(0, 1), emitted);
+            else
+                output[slot] = result.getByPosition(slot).column->cloneEmpty();
+        }
+        return result.cloneWithColumns(std::move(output));
+    }
+
     bool exceedsArrowOffsets(const Block & block) const
     {
         constexpr size_t bound = std::numeric_limits<Int32>::max();
@@ -149,8 +180,7 @@ private:
                 return OperatorStatus::HAS_OUTPUT;
             }
         }
-        output = result.cloneEmptyColumns();
-        emitted = 0;
+        resetOutput();
         while (next_row < pending.rows())
         {
             pushRow(pending, next_row++);
@@ -160,7 +190,7 @@ private:
                     --demand->remaining;
                 if (next_row == pending.rows())
                     pending = {};
-                block = result.cloneWithColumns(std::move(output));
+                block = finishOutput();
                 return OperatorStatus::HAS_OUTPUT;
             }
         }
@@ -206,7 +236,8 @@ private:
         auto & self = *static_cast<Transform *>(raw);
         try
         {
-            TiForthBlocks::require(width == self.output.size(), "bound output width changed");
+            const size_t expected_width = self.carries_row_count ? 0 : self.output.size();
+            TiForthBlocks::require(width == expected_width, "bound output width changed");
             for (size_t j = 0; j < width; ++j)
             {
                 const auto & c = cols[j];
@@ -228,6 +259,11 @@ private:
                         dest.insert(*value);
                         continue;
                     }
+                    if (auto value = decimalField(c, self.result.getByPosition(j).type, i))
+                    {
+                        dest.insert(*value);
+                        continue;
+                    }
                     switch (c.kind)
                     {
                     case 2:
@@ -238,6 +274,9 @@ private:
                     }
                     case 3:
                         dest.insert(Field(static_cast<const Float64 *>(c.values)[i]));
+                        break;
+                    case 12:
+                        dest.insert(Field(static_cast<Float64>(static_cast<const Float32 *>(c.values)[i])));
                         break;
                     case 4:
                     {
@@ -301,6 +340,7 @@ private:
     Context & ctx;
     Names input_names;
     Block result;
+    bool carries_row_count;
     bool split_oversized_input;
     Block pending;
     size_t next_row = 0;
@@ -308,6 +348,7 @@ private:
     Observation & audit;
     std::shared_ptr<TiForthBlocks::Account> account;
     std::unique_ptr<BoundFlashTask, decltype(&tiflash_drop_task)> task{nullptr, tiflash_drop_task};
+    ColumnNumbers constant_outputs;
     MutableColumns output;
     size_t emitted = 0;
     std::exception_ptr callback_error;
@@ -323,6 +364,7 @@ void install(
     const PlanPtr & plan,
     const Names & inputs,
     const Block & result,
+    bool carries_row_count,
     bool split_oversized_input,
     const std::optional<BoundFlashWarningBudget> & warning_budget,
     const std::shared_ptr<ParentLimit> & demand,
@@ -330,7 +372,9 @@ void install(
 {
     group.transform([&](auto & builder) {
         builder.appendTransformOp(
-            std::make_unique<Transform>(exec, req, ctx, plan, inputs, result, split_oversized_input, warning_budget, demand, audit));
+            std::make_unique<Transform>(
+                exec, req, ctx, plan, inputs, result, carries_row_count, split_oversized_input,
+                warning_budget, demand, audit));
         audit.recordStage(executor_id, {.opens = 1});
     });
 }

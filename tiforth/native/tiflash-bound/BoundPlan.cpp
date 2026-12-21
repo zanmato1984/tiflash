@@ -5,8 +5,10 @@
 #include <Common/Exception.h>
 #include <DataTypes/DataTypeArray.h>
 #include <DataTypes/DataTypeNullable.h>
+#include <DataTypes/DataTypesNumber.h>
 #include <Flash/Coprocessor/DAGCodec.h>
 #include <Flash/Coprocessor/DAGContext.h>
+#include <Flash/Coprocessor/DAGUtils.h>
 #include <Flash/Coprocessor/DAGExpressionAnalyzer.h>
 #include <Flash/Planner/FinalizeHelper.h>
 #include <Flash/Planner/PhysicalPlanHelper.h>
@@ -90,6 +92,7 @@ BoundFlashField describeField(const tipb::FieldType & f)
 struct Encoding
 {
     std::vector<BoundFlashType> fields;
+    std::vector<bool> copied_civil;
     std::vector<BoundFlashExpr> exprs;
     std::deque<std::vector<size_t>> children;
 
@@ -112,6 +115,13 @@ struct Encoding
             // A reference without its own declaration reads the child slot's.
             if (!e.has_field_type())
                 item.field = {fields[item.number], "", 0};
+            else if (!copied_civil.empty() && copied_civil[item.number])
+            {
+                auto carrier = fields[item.number];
+                carrier.flags = (carrier.flags & ~TiDB::ColumnFlagNotNull)
+                    | (static_cast<int32_t>(e.field_type().flag()) & TiDB::ColumnFlagNotNull);
+                item.field = {carrier, "", 0};
+            }
             break;
         case tipb::Int64:
             item.tag = 1;
@@ -161,7 +171,7 @@ struct Encoding
 // vector offsets and string offsets also need their corresponding carriers.
 enum class InputLayout
 {
-    Signed, Unsigned, Float, Double, Bytes, Date, DateTime, Duration, Vector, Unsupported,
+    Signed, Unsigned, Float, Double, Decimal, Bytes, Date, DateTime, Duration, Vector, Unsupported,
 };
 
 InputLayout nativeLayout(const DataTypePtr & data)
@@ -175,6 +185,8 @@ InputLayout nativeLayout(const DataTypePtr & data)
         return InputLayout::Unsigned;
     case TypeIndex::Float32: return InputLayout::Float;
     case TypeIndex::Float64: return InputLayout::Double;
+    case TypeIndex::Decimal32: case TypeIndex::Decimal64: case TypeIndex::Decimal128: case TypeIndex::Decimal256:
+        return InputLayout::Decimal;
     case TypeIndex::String: return InputLayout::Bytes;
     case TypeIndex::MyDate: return InputLayout::Date;
     case TypeIndex::MyDateTime: return InputLayout::DateTime;
@@ -200,6 +212,7 @@ InputLayout bindingLayout(const BoundFlashType & field)
         return field.flags & TiDB::ColumnFlagUnsigned ? InputLayout::Unsigned : InputLayout::Signed;
     case TiDB::TypeFloat: return InputLayout::Float;
     case TiDB::TypeDouble: return InputLayout::Double;
+    case TiDB::TypeNewDecimal: return InputLayout::Decimal;
     case TiDB::TypeVarchar: case TiDB::TypeTinyBlob: case TiDB::TypeMediumBlob:
     case TiDB::TypeLongBlob: case TiDB::TypeBlob: case TiDB::TypeVarString: case TiDB::TypeString:
         return InputLayout::Bytes;
@@ -221,6 +234,11 @@ InputLayout bindingLayout(const BoundFlashType & field)
 bool sameInputLayout(const DataTypePtr & native, const BoundFlashType & bound)
 {
     const auto expected = bindingLayout(bound);
+    if (expected == InputLayout::Decimal)
+    {
+        const auto type = removeNullable(native);
+        return type->isDecimal() && bound.decimal == static_cast<int32_t>(getDecimalScale(*type, 0));
+    }
     return expected != InputLayout::Unsupported && expected == nativeLayout(native);
 }
 
@@ -245,6 +263,8 @@ bool compatibleDeclarations(const BoundFlashType & source, const BoundFlashType 
     {
     case InputLayout::Bytes:
         return source.collate == ref.collate;
+    case InputLayout::Decimal:
+        return source.decimal == ref.decimal && source.width == ref.width;
     case InputLayout::DateTime:
     case InputLayout::Duration:
         return source.tp == ref.tp && std::max(0, source.decimal) == std::max(0, ref.decimal);
@@ -297,10 +317,18 @@ public:
         , sample(std::move(output))
         , plan(std::move(plan_))
         , is_filter(filter_)
+        , carries_row_count(!sample.columns())
         , observation(observation_)
     {
         for (const auto & f : child->getSchema())
             input_names.emplace_back(f.name);
+        // A TiFlash Block with no columns signals EOF. Keep an internal
+        // column for row counts without advertising it as a logical field.
+        if (carries_row_count)
+        {
+            auto type = std::make_shared<DataTypeUInt8>();
+            sample.insert({type->createColumn(), type, "tiforth_" + id + "_row_count"});
+        }
         // Each operator evaluates a whole input block. A row's error fails its
         // block before any of its rows reach the parent, as natively and as a
         // TiDB chunk does; the client sees a prefix of the reference rows.
@@ -382,11 +410,12 @@ private:
     {
         install(
             exec, group, ctx, log->identifier(), execId(), plan, input_names, sample,
-            split_oversized_input, warning_budget, demand, observation);
+            carries_row_count, split_oversized_input, warning_budget, demand, observation);
     }
     Block sample;
     PlanPtr plan;
     bool is_filter;
+    bool carries_row_count;
     bool split_oversized_input = false;
     std::optional<BoundFlashWarningBudget> warning_budget;
     std::shared_ptr<ParentLimit> demand;
@@ -435,19 +464,41 @@ PhysicalPlanNodePtr plan(
         return true;
     });
     if (mismatched_scan_width)
+    {
+        audit->recordStage(id, {.native_reason = "F06"});
         return {};
+    }
     auto fields = resolveInputFields(child_schema, std::move(source), roots);
     if (!fields)
+    {
+        audit->recordStage(id, {.native_reason = "F07"});
         return {};
+    }
     encoded.fields = std::move(*fields);
+    if (!filter && std::all_of(roots.begin(), roots.end(), [](const auto & expr) { return expr.tp() == tipb::ColumnRef; }))
+    {
+        // A projection of column references only copies native words. Keep
+        // its SQL result types below, and use UInt64 to transport civil words
+        // without decoding them as calendar values.
+        encoded.copied_civil.resize(encoded.fields.size());
+        for (size_t i = 0; i < encoded.fields.size(); ++i)
+        {
+            auto & field = encoded.fields[i];
+            if (field.tp == TiDB::TypeDate || field.tp == TiDB::TypeDatetime || field.tp == TiDB::TypeTimestamp)
+            {
+                encoded.copied_civil[i] = true;
+                const int32_t flags = (field.flags & TiDB::ColumnFlagNotNull) | TiDB::ColumnFlagUnsigned;
+                field = {TiDB::TypeLongLong, flags, -1, -1, 0, 0};
+            }
+        }
+    }
     audit->recordStage(id, {.submissions = 1});
     ++audit->submissions;
     audit->plans.push_back(wire);
-    // The operator is still native here, so every refusal of the plan keeps
-    // it native rather than failing the statement. The reason and the side
-    // that refused are recorded.
-    const auto decline = [&](const String & source, const String & reason) {
-        audit->recordStage(id, {.catalog_decline = reason, .decline_source = source});
+    // Record capabilities that the adapter explicitly declines. Errors from
+    // the bridge or local preparation fail the statement.
+    const auto decline = [&](const String & source, const String & reason, const char * inventory) {
+        audit->recordStage(id, {.catalog_decline = reason, .decline_source = source, .native_reason = inventory});
         return PhysicalPlanNodePtr{};
     };
     std::vector<size_t> outputs;
@@ -458,11 +509,11 @@ PhysicalPlanNodePtr plan(
     }
     catch (const std::logic_error & e)
     {
-        return decline("host_encoding", e.what());
+        return decline("host_encoding", e.what(), "F08");
     }
     catch (const DB::Exception & e)
     {
-        return decline("host_encoding", e.message());
+        return decline("host_encoding", e.message(), "F08");
     }
     // A Projection result's native type, taken from its tipb declaration.
     std::vector<DataTypePtr> result_types;
@@ -475,7 +526,7 @@ PhysicalPlanNodePtr plan(
         }
         catch (const DB::Exception & e)
         {
-            return decline("host_result_type", e.message());
+            return decline("host_result_type", e.message(), "F09");
         }
     }
     Failure failure;
@@ -491,15 +542,15 @@ PhysicalPlanNodePtr plan(
         failure.receiver());
     if (!handle)
     {
-        if (failure.origin == "tiforth_catalog_decline" || failure.origin == "host_adapter_decline")
-            return decline(failure.origin, failure.message);
+        if (failure.origin == "tiforth_catalog_decline")
+            return decline(failure.origin, failure.message, "F11");
         audit->recordFailure(failure);
         failure.check(false);
     }
     PlanPtr bound(handle, tiflash_drop_plan);
     Block result;
     if (filter)
-        result = child->getSampleBlock().cloneEmpty();
+        result = child_schema.empty() ? Block{} : child->getSampleBlock().cloneEmpty();
     else
     {
         // Preserve real TiFlash field names when the stock analyzer knows the operation.
@@ -518,10 +569,20 @@ PhysicalPlanNodePtr plan(
             {
                 name = "tiforth_" + id + "_" + std::to_string(i);
             }
+            const auto & type = result_types[static_cast<size_t>(i)];
+            const auto & native_sample = actions->getSampleBlock();
+            ColumnPtr column;
+            if ((isLiteralExpr(e) || e.tp() == tipb::ColumnRef) && native_sample.has(name))
+            {
+                const auto & native = native_sample.getByName(name);
+                if (native.column && native.column->isColumnConst() && type->equals(*native.type))
+                    column = native.column->cloneEmpty();
+            }
+            if (!column)
+                column = type->createColumn();
             if (result.has(name))
                 name += "_tiforth_" + std::to_string(i);
-            const auto & type = result_types[static_cast<size_t>(i)];
-            result.insert({type->createColumn(), type, name});
+            result.insert({std::move(column), type, name});
         }
     }
     auto physical = std::make_shared<PhysicalBound>(id, req, child, std::move(result), std::move(bound), filter, *audit);
@@ -560,6 +621,8 @@ std::optional<std::vector<BoundFlashType>> resolveInputFields(
             tp = TiDB::TypeFloat;
         else if (type == TypeIndex::Float64)
             tp = TiDB::TypeDouble;
+        else if (native->isDecimal())
+            tp = TiDB::TypeNewDecimal;
         else if (type == TypeIndex::MyDate)
             tp = TiDB::TypeDate;
         else if (type == TypeIndex::MyDateTime)
@@ -576,7 +639,9 @@ std::optional<std::vector<BoundFlashType>> resolveInputFields(
             tp = TiDB::TypeLong;
         const int flags = (field.type->isNullable() ? 0 : TiDB::ColumnFlagNotNull)
             | (native->isUnsignedInteger() ? TiDB::ColumnFlagUnsigned : 0);
-        auto declared = source[slot].value_or(BoundFlashType{tp, flags, -1, 0, 63, 0});
+        const auto width = native->isDecimal() ? static_cast<int32_t>(getDecimalPrecision(*native, 0)) : -1;
+        const auto scale = native->isDecimal() ? static_cast<int32_t>(getDecimalScale(*native, 0)) : 0;
+        auto declared = source[slot].value_or(BoundFlashType{tp, flags, width, scale, 63, 0});
         if (!sameInputLayout(field.type, declared))
             return {};
         if (field.type->isNullable())
@@ -615,6 +680,19 @@ bool enabled(const Context & ctx)
     std::lock_guard lock(registration_mutex);
     const auto it = registered.find(&ctx);
     return it != registered.end() && it->second.enabled;
+}
+std::optional<RouteDecision> routeDecision(const Context & ctx, const String & id)
+{
+    std::lock_guard lock(registration_mutex);
+    const auto registration = registered.find(&ctx);
+    if (registration == registered.end())
+        return {};
+    auto & audit = *registration->second.audit;
+    std::lock_guard stages_lock(audit.stages_mutex);
+    const auto stage = audit.stages.find(id);
+    if (stage == audit.stages.end())
+        return RouteDecision{registration->second.enabled, {}};
+    return RouteDecision{registration->second.enabled, stage->second.native_reason};
 }
 void nativeCompute(const Context & ctx, const String & id)
 {

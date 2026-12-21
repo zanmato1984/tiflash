@@ -67,11 +67,14 @@ impl Sink {
     };
 }
 pub(super) fn display(condition: ReportedCondition<'_>) -> Result<Vec<u8>, KernelError> {
+    let [limit, actual] = condition.template.signed_args;
     if condition.template.template_id == 1406
         && condition.template.mysql_code == 1406
         && condition.template.sqlstate == *b"22001"
+        && condition.byte_args.is_empty()
+        && limit >= 0
+        && limit < actual
     {
-        let [limit, actual] = condition.template.signed_args;
         return Ok(format!("Data Too Long, field len {limit}, data len {actual}").into_bytes());
     }
     if let Some(integer) = IntegerCondition::from_report(condition) {
@@ -463,6 +466,49 @@ mod tests {
     fn block(values: Vec<Option<i64>>) -> RecordBatch {
         let schema = Arc::new(Schema::new(vec![Field::new("0", DataType::Int64, true)]));
         RecordBatch::try_new(schema, vec![Arc::new(Int64Array::from(values))]).unwrap()
+    }
+
+    #[test]
+    fn renders_data_too_long_with_full_character_count() {
+        for (signed_args, expected) in [
+            ([3, 4], "Data Too Long, field len 3, data len 4"),
+            ([6, 26], "Data Too Long, field len 6, data len 26"),
+        ] {
+            let condition = ReportedCondition {
+                template: tiforth_types::statement::SqlCondition {
+                    mysql_code: 1406,
+                    sqlstate: *b"22001",
+                    template_id: 1406,
+                    signed_args,
+                },
+                byte_args: &[],
+            };
+            assert_eq!(display(condition).unwrap(), expected.as_bytes());
+        }
+    }
+
+    #[test]
+    fn rejects_inconsistent_data_too_long_arguments() {
+        for (signed_args, byte_args) in [
+            ([-1, 26], &[][..]),
+            ([26, 26], &[][..]),
+            ([27, 26], &[][..]),
+            ([21, 26], &[b"unexpected".as_slice()][..]),
+        ] {
+            let condition = ReportedCondition {
+                template: tiforth_types::statement::SqlCondition {
+                    mysql_code: 1406,
+                    sqlstate: *b"22001",
+                    template_id: 1406,
+                    signed_args,
+                },
+                byte_args,
+            };
+            assert!(matches!(
+                display(condition),
+                Err(KernelError::DiagnosticSink)
+            ));
+        }
     }
 
     #[test]

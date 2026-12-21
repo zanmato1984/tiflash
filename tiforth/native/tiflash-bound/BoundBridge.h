@@ -51,9 +51,8 @@ struct BoundFlashMessage
     void (*write)(void *, uint16_t code, const char * sqlstate, const char * origin, const char * text, size_t bytes);
 };
 struct BoundFlashPlan;
-// A null plan with origin "tiforth_catalog_decline" (the shared binding
-// declined) or "host_adapter_decline" (the bridge could not describe the
-// plan) leaves the operator native; any other origin is an error.
+// A null plan with origin "tiforth_catalog_decline" leaves the operator
+// native. Other failures must reach the caller.
 BoundFlashPlan * tiflash_bind_plan(
     const BoundFlashType *,
     size_t width,

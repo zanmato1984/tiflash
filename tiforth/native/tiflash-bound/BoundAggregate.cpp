@@ -9,8 +9,10 @@ struct AggregateRegistration::State
 {
     State(const Context & query, bool enabled)
         : run(query, enabled, false, 0)
-    { count::require(!count::active.exchange(&run), "overlapping grouped-count registration"); }
-    ~State() { count::active = nullptr; }
+    {
+        count::registerQuery(run);
+    }
+    ~State() { count::unregisterQuery(run); }
     count::Run run;
     bool observed = false;
 };
@@ -46,6 +48,8 @@ void AggregateRegistration::observe(Observation & audit)
     };
     record(state->run);
     for (const auto & [_, child] : state->run.branches)
+        record(*child);
+    for (const auto & child : state->run.transforms)
         record(*child);
 }
 } // namespace DB::TiForthBound

@@ -1,5 +1,6 @@
 #pragma once
 #include <Flash/Pipeline/Exec/PipelineExecBuilder.h>
+#include <Flash/Pipeline/Schedule/Events/Event.h>
 #include <Interpreters/Aggregator.h>
 #include <Interpreters/ExpressionActions.h>
 
@@ -35,13 +36,15 @@ bool bindBuild(
     const std::unordered_map<String, TiDB::TiDBCollatorPtr> & collators,
     const KeyRefAggFuncMap &,
     const AggFuncRefKeyMap &,
-    bool final);
+    bool final,
+    const Names * aggregate_call_names = nullptr);
 bool bindTransform(
     const Context &, PipelineExecutorContext &, PipelineExecGroupBuilder &, const LoggerPtr &, const String &,
     bool local, bool streaming, bool final, const Block &, const Block &, const Names &, const AggregateDescriptions &,
-    const std::unordered_map<String, TiDB::TiDBCollatorPtr> &, const KeyRefAggFuncMap &, const AggFuncRefKeyMap &);
+    const std::unordered_map<String, TiDB::TiDBCollatorPtr> &, const KeyRefAggFuncMap &, const AggFuncRefKeyMap &,
+    const Names * aggregate_call_names = nullptr);
 bool projectResult(PipelineExecutorContext &, PipelineExecGroupBuilder &, const ExpressionActionsPtr &);
-bool finishBuild(PipelineExecutorContext &, const AggregateContext *);
+bool finishBuild(PipelineExecutorContext &, const AggregateContext *, EventPtr * = nullptr);
 bool bindResult(
     PipelineExecutorContext &, PipelineExecGroupBuilder &, const String &, const AggregateContext *,
     const ExpressionActionsPtr &, bool & folded_projection);

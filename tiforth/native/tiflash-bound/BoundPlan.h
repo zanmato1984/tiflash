@@ -31,6 +31,7 @@ struct Observation
         // Why the operator stayed native after a bind attempt, and which side
         // refused it: the shared binding, the bridge or the C++ encoder.
         String catalog_decline, decline_source;
+        String native_reason;
     };
     std::map<String, Stage> stages;
     std::map<String, std::pair<String, UInt64>> parent_limits;
@@ -43,6 +44,8 @@ struct Observation
         stage.submissions += delta.submissions;
         stage.opens += delta.opens;
         stage.native += delta.native;
+        if (!delta.native_reason.empty())
+            stage.native_reason = std::move(delta.native_reason);
         if (!delta.catalog_decline.empty())
         {
             stage.catalog_decline = std::move(delta.catalog_decline);
@@ -103,6 +106,12 @@ private:
     const Context * query;
 };
 bool enabled(const Context &);
+struct RouteDecision
+{
+    bool enabled;
+    String native_reason;
+};
+std::optional<RouteDecision> routeDecision(const Context &, const String & id);
 // How an admitted input column reaches TiForth (#bootstrap:#130). TiFlash
 // stores integers at their declared width, so the bridge borrows the native
 // buffer. A carrier of another width is copied once into the declared width,
@@ -142,6 +151,7 @@ void install(
     const PlanPtr &,
     const Names & input_names,
     const Block & result,
+    bool carries_row_count,
     bool split_oversized_input,
     const std::optional<BoundFlashWarningBudget> &,
     const std::shared_ptr<ParentLimit> &,

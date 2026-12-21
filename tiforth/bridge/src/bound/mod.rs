@@ -72,20 +72,6 @@ impl Failure {
             text,
         }
     }
-    /// Binding is the plan stage: the host still holds its native operator,
-    /// so this bridge's own failure there keeps the plan native too. A call
-    /// that would wait for session services stays an error, as in TiKV, and
-    /// so does a panic, which `Message::run` reports outside this mapping.
-    fn at_bind(self) -> Self {
-        if self.origin == b"host_adapter\0" {
-            Self {
-                origin: b"host_adapter_decline\0",
-                ..self
-            }
-        } else {
-            self
-        }
-    }
 }
 impl std::fmt::Display for Failure {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -173,18 +159,14 @@ pub unsafe extern "C" fn tiflash_bind_plan(
     dag: crate::dag::DagSettings,
     msg: Message,
 ) -> *mut plan::Plan {
-    msg.run(|| {
-        let at_bind = |error: NativeError| Failure::from(error).at_bind();
-        unsafe {
-            plan::bind(
-                slice(fields, width).map_err(at_bind)?,
-                slice(exprs, nodes).map_err(at_bind)?,
-                slice(roots, outputs).map_err(at_bind)?,
-                filter,
-                &dag,
-            )
-        }
-        .map_err(Failure::at_bind)
+    msg.run(|| unsafe {
+        plan::bind(
+            slice(fields, width)?,
+            slice(exprs, nodes)?,
+            slice(roots, outputs)?,
+            filter,
+            &dag,
+        )
     })
     .map_or(ptr::null_mut(), |p| Box::into_raw(Box::new(p)))
 }

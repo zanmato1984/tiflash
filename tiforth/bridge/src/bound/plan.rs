@@ -69,13 +69,12 @@ const BINARY_LITERAL: u32 = 8;
 /// importer already reads TiFlash's Enum16 words as TiForth's UInt16
 /// ordinal, see `arrays::native_storage`.
 const INPUT_CODES: &[i32] = &[
-    1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 0xe1, 15, 0xf9, 0xfa, 0xfb, 0xfc, 0xfd, 0xfe,
+    1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 0xe1, 15, 0xf6, 0xf9, 0xfa, 0xfb, 0xfc, 0xfd, 0xfe,
 ];
-/// The declarations `arrays::output` writes back to TiFlash: FLOAT
-/// (Float32), NULL, TIME (Duration) and VECTOR (List) have no result
-/// transport (`every_carried_declaration_is_written_or_declined`).
+/// The declarations `arrays::output` writes back to TiFlash. NULL, TIME
+/// (Duration) and VECTOR (List) have no result transport.
 const OUTPUT_CODES: &[i32] = &[
-    1, 2, 3, 5, 7, 8, 9, 10, 12, 15, 0xf9, 0xfa, 0xfb, 0xfc, 0xfd, 0xfe,
+    1, 2, 3, 4, 5, 7, 8, 9, 10, 12, 15, 0xf6, 0xf9, 0xfa, 0xfb, 0xfc, 0xfd, 0xfe,
 ];
 const TIFLASH_CARRIERS: CarrierSupport =
     CarrierSupport::new(INPUT_CODES, false, DecimalCarrier::Fitted).with_output_codes(OUTPUT_CODES);
@@ -101,8 +100,7 @@ pub struct Plan {
     /// host-receipt check applies it to every emitted block, see
     /// docs/requirements.md#declared-not-null-at-host-receipt.
     pub output_nullable: Vec<bool>,
-    /// Everything an execution needs that can fail, built while the host
-    /// can still keep its native operator.
+    /// Everything an execution needs that can fail, checked during planning.
     pub prepared: Prepared,
 }
 
@@ -331,8 +329,9 @@ impl HostTree for Tree<'_> {
     }
 }
 
-/// Bind the host's plan. Every refusal here happens while the host still
-/// holds its native operator (`Failure::at_bind`).
+/// Bind and prepare the plan. A catalog decline can leave the operator
+/// native. Invalid bridge input and failures preparing a bound plan fail
+/// the statement.
 pub unsafe fn bind(
     source: &[FieldType],
     exprs: &[Expr],
@@ -426,6 +425,61 @@ mod tests {
         DagSettings::default()
     }
 
+    #[test]
+    fn ffi_distinguishes_invalid_plan_from_unsupported_carrier() {
+        unsafe extern "C" fn report(
+            state: *mut std::ffi::c_void,
+            code: u16,
+            sqlstate: *const c_char,
+            origin: *const c_char,
+            text: *const c_char,
+            len: usize,
+        ) {
+            let captured = unsafe { &mut *state.cast::<Option<(u16, String, String, String)>>() };
+            let sqlstate = unsafe { std::slice::from_raw_parts(sqlstate.cast::<u8>(), 5) };
+            let origin = unsafe { CStr::from_ptr(origin) }.to_string_lossy();
+            let text = unsafe { std::slice::from_raw_parts(text.cast::<u8>(), len) };
+            *captured = Some((
+                code,
+                String::from_utf8_lossy(sqlstate).into_owned(),
+                origin.into_owned(),
+                String::from_utf8_lossy(text).into_owned(),
+            ));
+        }
+
+        let mut field = bigint(0);
+        for (code, expected_origin, expected_text) in [
+            (8, "host_adapter", "missing output"),
+            (247, "tiforth_catalog_decline", "field type code 247"),
+        ] {
+            field.tp = code;
+            let mut failure: Option<(u16, String, String, String)> = None;
+            let msg = super::super::Message {
+                state: std::ptr::from_mut(&mut failure).cast(),
+                write: report,
+            };
+            let plan = unsafe {
+                super::super::tiflash_bind_plan(
+                    &field,
+                    1,
+                    std::ptr::null(),
+                    0,
+                    &0,
+                    1,
+                    false,
+                    dag(),
+                    msg,
+                )
+            };
+            assert!(plan.is_null());
+            let (code, sqlstate, origin, text) = failure.expect("bind diagnostic");
+            assert_eq!(code, 0);
+            assert_eq!(sqlstate, "HY000");
+            assert_eq!(origin, expected_origin);
+            assert!(text.contains(expected_text), "{text}");
+        }
+    }
+
     fn node(
         ty: FieldType,
         tag: u32,
@@ -472,8 +526,7 @@ mod tests {
             unsafe { bind(&input, &exprs, &[0], filter, &bad) }.unwrap();
             let error = unsafe { bind(&input, &exprs, &[0], filter, &invalid) }
                 .err()
-                .unwrap()
-                .at_bind();
+                .unwrap();
             assert_eq!(error.origin, b"statement_settings\0");
             assert_eq!(
                 error.text,
@@ -481,8 +534,7 @@ mod tests {
             );
             let error = unsafe { bind(&[time], &cast, &[1], filter, &bad) }
                 .err()
-                .unwrap()
-                .at_bind();
+                .unwrap();
             assert_eq!(error.origin, b"statement_settings\0");
             assert_eq!(error.text, Decline::Statement("time zone name").to_string());
         }
@@ -789,8 +841,8 @@ mod tests {
                 let ty = FieldType {
                     tp: code,
                     flags,
-                    width: -1,
-                    decimal: -1,
+                    width: if code == 0xf6 { 41 } else { -1 },
+                    decimal: if code == 0xf6 { 3 } else { -1 },
                     collate: -46,
                     array: 0,
                 };
