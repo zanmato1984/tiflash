@@ -12,11 +12,13 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+#include <Common/MemoryTracker.h>
 #include <Common/TiFlashException.h>
 #include <Common/TiFlashMetrics.h>
 #include <Core/BlockUtils.h>
 #include <DataTypes/DataTypeString.h>
 #include <Flash/Coprocessor/AggregationInterpreterHelper.h>
+#include <Flash/Executor/PipelineExecutorContext.h>
 #include <Flash/executeQuery.h>
 #include <Interpreters/Context.h>
 #include <TestUtils/ColumnGenerator.h>
@@ -26,6 +28,7 @@
 #include <ext/scope_guard.h>
 
 #include "../../../../tiforth/native/tiflash-bound/BoundPlan.h"
+#include "../../../../tiforth/native/tiflash-pipeline-count/Testing.h"
 
 #include <algorithm>
 #include <array>
@@ -2032,6 +2035,52 @@ TEST_F(AggExecutorTestRunner, TiForthBlockingCountBuildLanes)
             EXPECT_TRUE(run(*empty_grouped, true, on, lanes, "empty-grouped").empty());
             EXPECT_EQ(run(*empty_scalar, false, on, lanes, "empty-scalar"), (Rows{{0, 0}}));
         }
+    }
+}
+
+// A quota refusal TiForth can recover from (by spilling) is not the query's
+// error: a later bridge failure reports its own reason. Only when the bridge
+// gives up on the refusal itself (status 1) is the refusal the query's error.
+TEST(TiForthCountAllocation, RecoverableRefusalIsNotTheQueryError)
+{
+    for (const bool parallel : {false, true})
+    {
+        SCOPED_TRACE(fmt::format("parallel {}", parallel));
+        auto tracker = MemoryTracker::create(1024);
+        PipelineExecutorContext exec("tiforth-count-refusal", "", tracker);
+        const auto reason_of = [](std::exception_ptr failure) -> String {
+            try
+            {
+                std::rethrow_exception(failure);
+            }
+            catch (const TiFlashException & e)
+            {
+                return e.getError().is(Errors::Coprocessor::MemoryLimitExceeded) ? "refusal" : "other TiFlash error";
+            }
+            catch (const std::runtime_error & e)
+            {
+                return e.what();
+            }
+            catch (...)
+            {
+                return "unexpected";
+            }
+        };
+
+        int allocation = -1;
+        auto failure
+            = TiForthCount::testing::refusedThenFailed(exec, parallel, 4096, 2, "failed after spilling", allocation);
+        EXPECT_EQ(allocation, 1);
+        EXPECT_NE(reason_of(failure).find("failed after spilling"), String::npos) << reason_of(failure);
+
+        failure = TiForthCount::testing::refusedThenFailed(exec, parallel, 4096, 1, "", allocation);
+        EXPECT_EQ(allocation, 1);
+        EXPECT_EQ(reason_of(failure), "refusal");
+
+        failure = TiForthCount::testing::refusedThenFailed(exec, parallel, 64, 2, "failed without a refusal", allocation);
+        EXPECT_EQ(allocation, 0);
+        EXPECT_NE(reason_of(failure).find("failed without a refusal"), String::npos) << reason_of(failure);
+        EXPECT_EQ(tracker->get(), 0);
     }
 }
 

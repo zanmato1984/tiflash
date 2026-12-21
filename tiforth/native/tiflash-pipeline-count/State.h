@@ -127,7 +127,10 @@ struct Audit
 #endif
     size_t off_thread_keys = 0, off_thread_counts = 0;
     std::thread::id producer, last_consumer;
-    std::exception_ptr error;
+    // The host's own failure. A quota refusal is not one: TiForth may spill
+    // and go on, so the latest refusal is kept apart and reported only when
+    // the bridge itself fails on it (status 1).
+    std::exception_ptr error, refusal;
     const char * failure_phase = nullptr;
 };
 

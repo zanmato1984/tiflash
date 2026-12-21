@@ -36,6 +36,7 @@
 #include "../tiflash/BridgeFailure.h"
 #include "../tiflash/RetainedTrackerChain.h"
 #include "State.h"
+#include "Testing.h"
 
 namespace DB::TiForthCount
 {
@@ -127,9 +128,9 @@ int allocate(void * ptr, size_t bytes, size_t align, size_t charge, uint16_t ver
     }
     catch (const TiFlashException & e)
     {
-        origin.audit->error = std::current_exception();
         if (e.getError().is(Errors::Coprocessor::MemoryLimitExceeded))
         {
+            origin.audit->refusal = std::current_exception();
             origin.audit->denied_version = version;
             origin.audit->denied_site = site;
             origin.audit->denied_charge = charge;
@@ -139,6 +140,7 @@ int allocate(void * ptr, size_t bytes, size_t align, size_t charge, uint16_t ver
 #endif
             return 1;
         }
+        origin.audit->error = std::current_exception();
         return 2;
     }
     catch (...)
@@ -191,9 +193,11 @@ void close(Run & run)
 [[noreturn]] void failBridge(const Audit & audit, int rc, const char * phase, const std::optional<std::string> & reason)
 {
     if (audit.error)
-    {
-        require((rc == 1) == (audit.denied_version != 0), "bridge lost native error classification");
         std::rethrow_exception(audit.error);
+    if (rc == 1)
+    {
+        require(audit.refusal && audit.denied_version != 0, "bridge lost native error classification");
+        std::rethrow_exception(audit.refusal);
     }
     if (!reason)
         throw std::logic_error(
@@ -318,7 +322,8 @@ struct ParallelCountOrigin
     const size_t lanes;
     std::unique_ptr<Charge[]> charges;
     std::mutex error_mutex;
-    std::exception_ptr error;
+    // As Audit::error and Audit::refusal.
+    std::exception_ptr error, refusal;
 };
 
 struct CountGrant
@@ -373,23 +378,27 @@ int allocateParallel(
     catch (...)
     {
         const auto error = std::current_exception();
-        {
-            std::lock_guard lock(origin.error_mutex);
-            if (!origin.error)
-                origin.error = error;
-        }
+        bool refused = false;
         try
         {
             std::rethrow_exception(error);
         }
         catch (const TiFlashException & ex)
         {
-            return ex.getError().is(Errors::Coprocessor::MemoryLimitExceeded) ? 1 : 2;
+            refused = ex.getError().is(Errors::Coprocessor::MemoryLimitExceeded);
         }
         catch (...)
         {
-            return 2;
         }
+        std::lock_guard lock(origin.error_mutex);
+        if (refused)
+        {
+            origin.refusal = error;
+            return 1;
+        }
+        if (!origin.error)
+            origin.error = error;
+        return 2;
     }
 }
 
@@ -451,21 +460,38 @@ std::exception_ptr parallelError(ParallelCountOrigin & origin)
     return origin.error;
 }
 
+std::exception_ptr parallelRefusal(ParallelCountOrigin & origin)
+{
+    std::lock_guard account(origin.error_mutex);
+    return origin.refusal;
+}
+
 // As failBridge, for a multi-lane fragment.
 [[noreturn]] void failParallel(
-    const Run & run, int status, const char * phase, const std::optional<std::string> & reason)
+    ParallelCountOrigin * origin, int status, const char * phase, const std::optional<std::string> & reason)
 {
-    std::exception_ptr error;
-    if (run.parallel_origin)
-        error = parallelError(*static_cast<ParallelCountOrigin *>(run.parallel_origin));
-    if (error)
-        std::rethrow_exception(error);
+    if (origin)
+    {
+        if (auto error = parallelError(*origin))
+            std::rethrow_exception(error);
+        if (status == 1)
+        {
+            auto refusal = parallelRefusal(*origin);
+            require(static_cast<bool>(refusal), "multi-lane COUNT bridge lost native error classification");
+            std::rethrow_exception(refusal);
+        }
+    }
     if (!reason)
         throw std::logic_error(
             "internal error: TiForth multi-lane COUNT bridge returned " + std::to_string(status) + " at " + phase
             + " without a reason");
     throw std::runtime_error(
         TiForthBridge::describeFailure(std::string("scheduled multi-lane COUNT failed at ") + phase, reason));
+}
+[[noreturn]] void failParallel(
+    const Run & run, int status, const char * phase, const std::optional<std::string> & reason)
+{
+    failParallel(static_cast<ParallelCountOrigin *>(run.parallel_origin), status, phase, reason);
 }
 
 void checkParallel(const Run & run, int status, const char * phase)
@@ -1727,6 +1753,50 @@ bool installBuild(
     return true;
 }
 } // namespace
+
+#ifdef TIFORTH_SERVER_ADAPTER
+namespace testing
+{
+std::exception_ptr refusedThenFailed(
+    PipelineExecutorContext & exec,
+    bool parallel,
+    size_t charge,
+    int bridge_status,
+    const std::string & bridge_reason,
+    int & allocation_status)
+{
+    std::optional<std::string> reason;
+    if (bridge_status != 1)
+        reason = bridge_reason;
+    void * data = nullptr;
+    try
+    {
+        if (parallel)
+        {
+            auto origin = std::make_shared<ParallelCountOrigin>(exec, Logger::get(), 1);
+            auto handle = std::make_unique<std::shared_ptr<ParallelCountOrigin>>(origin);
+            {
+                CountWorkerScope worker(1, CountWorker::Build, 0);
+                allocation_status = allocateParallel(handle.get(), 64, 8, charge, 1, 0x4f10, &data);
+            }
+            if (allocation_status == 0)
+                releaseParallel(handle.get(), data, 64, charge, 1, 0x4f10);
+            failParallel(origin.get(), bridge_status, "test", reason);
+        }
+        auto audit = std::make_shared<Audit>();
+        Origin origin(exec.getMemoryTracker(), audit, exec, false);
+        allocation_status = allocate(&origin, 64, 8, charge, 1, 0x4f10, &data);
+        if (allocation_status == 0)
+            release(&origin, data, 64, charge, 1, 0x4f10);
+        failBridge(*audit, bridge_status, "test", reason);
+    }
+    catch (...)
+    {
+        return std::current_exception();
+    }
+}
+} // namespace testing
+#endif
 
 void registerQuery(Run & run)
 {

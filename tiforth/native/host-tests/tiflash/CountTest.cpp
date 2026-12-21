@@ -165,7 +165,8 @@ TEST_F(TiForthCountTest, GroupsQuotaRecoveryAndRetainedOwner)
                         const auto & error = *flash;
                         if (!error.getError().is(Errors::Coprocessor::MemoryLimitExceeded))
                             throw;
-                        EXPECT_EQ(exception, run.audit->error);
+                        EXPECT_EQ(exception, run.audit->refusal);
+                        EXPECT_FALSE(run.audit->error);
                         diagnostic = error.displayText();
                     }
                 }, &tracker);
