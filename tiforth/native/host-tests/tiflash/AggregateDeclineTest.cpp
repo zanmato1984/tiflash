@@ -223,9 +223,14 @@ TEST_F(TiForthAggregateDeclineTest, MultipleBuildLanesRunNatively)
 
 TEST_F(TiForthAggregateDeclineTest, StringDistinctCountRunsNatively)
 {
+    // The mock binder compiles no countDistinct call: it drops it from the
+    // aggregation. Mark a COUNT DISTINCT the way TiDB sends it.
+    const auto request = aggregate({Count(col("s"))}, {col("g")});
+    for (auto & call : *request->mutable_root_executor()->mutable_aggregation()->mutable_agg_func())
+        call.set_has_distinct(true);
     expectDecline(
         "distinct_string",
-        *aggregate({CountDistinct(col("s"))}, {col("g")}),
+        *request,
         "F25",
         "tiflash_aggregate_binding: a DISTINCT key type without a native equality proof",
         1,
