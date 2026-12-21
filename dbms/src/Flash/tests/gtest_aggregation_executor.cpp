@@ -1720,20 +1720,51 @@ try
                                .build(context);
     streaming->mutable_root_executor()->mutable_aggregation()->mutable_agg_func(0)->set_aggfuncmode(
         tipb::AggFunctionMode::Partial1Mode);
+    // The mock column descriptor has no DECIMAL precision. Declare DECIMAL(10,2)
+    // on the scan and the aggregate the way TiDB does, matching the stored column.
+    context.addMockTable(
+        {db_name, "tiforth_decimal"},
+        {{"g", TiDB::TP::TypeLong}, {"d", TiDB::TP::TypeNewDecimal}},
+        {toNullableVec<Int32>("g", {1, 1, 2, 2, {}}),
+         createColumn<Nullable<Decimal64>>(
+             std::make_tuple(10, 2),
+             {"1.50", "-2.25", {}, "99999999.99", "-99999999.99"},
+             "d")});
+    const auto decimal = [](std::shared_ptr<tipb::DAGRequest> request) {
+        const auto declare = [](tipb::FieldType * type) {
+            if (type->tp() != TiDB::TypeNewDecimal)
+                return;
+            type->set_flen(10);
+            type->set_decimal(2);
+        };
+        auto * aggregation = request->mutable_root_executor()->mutable_aggregation();
+        for (auto & call : *aggregation->mutable_agg_func())
+        {
+            declare(call.mutable_field_type());
+            for (auto & argument : *call.mutable_children())
+                declare(argument.mutable_field_type());
+        }
+        for (auto & key : *aggregation->mutable_group_by())
+            declare(key.mutable_field_type());
+        for (auto & column : *aggregation->mutable_child()->mutable_tbl_scan()->mutable_columns())
+        {
+            if (column.tp() != TiDB::TypeNewDecimal)
+                continue;
+            column.set_columnlen(10);
+            column.set_decimal(2);
+        }
+        return request;
+    };
     const std::vector<std::tuple<std::shared_ptr<tipb::DAGRequest>, String, String>> cases{
-        {context.scan(db_name, table_types)
-             .aggregation({Max(col(types_col_name[1])), Min(col(types_col_name[1]))}, {col(types_col_name[5])})
-             .build(context),
+        {decimal(context.scan(db_name, "tiforth_decimal")
+                     .aggregation({Max(col("d")), Min(col("d"))}, {col("g")})
+                     .build(context)),
          "F23",
          "tiflash_aggregate_binding: a MIN/MAX value without a bound native ordering"},
-        {context.scan(db_name, table_types)
-             .aggregation({Max(col(types_col_name[1])), Min(col(types_col_name[1]))}, {})
-             .build(context),
+        {decimal(context.scan(db_name, "tiforth_decimal").aggregation({Max(col("d")), Min(col("d"))}, {}).build(context)),
          "F23",
          "tiflash_aggregate_binding: a MIN/MAX value without a bound native ordering"},
-        {context.scan(db_name, table_types)
-             .aggregation({Count(col(types_col_name[0]))}, {col(types_col_name[1])})
-             .build(context),
+        {decimal(context.scan(db_name, "tiforth_decimal").aggregation({Count(col("g"))}, {col("d")}).build(context)),
          "F22",
          "tiflash_aggregate_binding: a grouping key without bound native equality"},
         {streaming,
