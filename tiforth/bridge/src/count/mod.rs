@@ -36,7 +36,9 @@ use tiforth_operator::{
     hash_agg::{HashAgg, HashAggColumn, HashAggOutput, HashAggPlan},
     scalar_agg::{ScalarAgg, ScalarAggEmptyInput, ScalarAggPlan},
 };
-use tiforth_types::{LogicalField, LogicalSchema, SqlKind, mysql::FieldPurpose};
+use tiforth_types::{
+    DecimalIntermediateLayout, LogicalField, LogicalSchema, SqlKind, mysql::FieldPurpose,
+};
 
 use driver::Stage;
 type ResultCode = Result<i32, Error>;
@@ -410,10 +412,28 @@ unsafe fn bind_count(
     let schema = Arc::new(Schema::new(
         fields
             .iter()
-            .map(|f| {
-                f.sql_type
-                    .arrow_field(f.name, f.nullable)
-                    .map_err(AggregateError::from)
+            .enumerate()
+            .map(|(slot, field)| {
+                let aggregate_decimal = matches!(field.sql_type.kind, SqlKind::Decimal { .. })
+                    && calls.iter().any(|call| {
+                        let AggregateCall::Decimal(aggregate) = call else {
+                            return false;
+                        };
+                        match aggregate.input {
+                            DecimalAggregateInput::Values(input) => input == slot,
+                            DecimalAggregateInput::Partials { sum, .. } => sum == slot,
+                        }
+                    });
+                if aggregate_decimal {
+                    DecimalIntermediateLayout::Words.arrow_field(
+                        field.name,
+                        field.nullable,
+                        field.sql_type,
+                    )
+                } else {
+                    field.sql_type.arrow_field(field.name, field.nullable)
+                }
+                .map_err(AggregateError::from)
             })
             .collect::<Result<Vec<_>, _>>()?,
     ));

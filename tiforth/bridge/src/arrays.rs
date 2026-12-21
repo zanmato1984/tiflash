@@ -18,7 +18,7 @@ use tiforth_memory::{
 };
 use tiforth_types::{
     DateTimeValue, DecimalIntermediate, DecimalIntermediateLayout, IntegerStorage, IntegerWord,
-    with_integer_storage,
+    SqlKind, with_integer_storage,
 };
 
 // Host sites of the converting integer handoff (#bootstrap:#130). TiFlash
@@ -170,13 +170,62 @@ fn convert<N: IntegerWord, D: IntegerWord>(
     Ok(Arc::new(PrimitiveArray::<D>::new(stored.freeze(), nulls)))
 }
 const DECIMAL_IMPORT_SITE: SiteId = SiteId::host(0x5184);
-const DECIMAL_WORD_BYTES: usize = 32;
+const DECIMAL_COEFFICIENT_BYTES: usize = 32;
 
-fn decimal_words(col: &Column, rows: usize) -> Result<&[[u8; DECIMAL_WORD_BYTES]], NativeError> {
-    if rows.checked_mul(DECIMAL_WORD_BYTES) != Some(col.bytes) {
+fn decimal_coefficients(
+    col: &Column,
+    rows: usize,
+) -> Result<&[[u8; DECIMAL_COEFFICIENT_BYTES]], NativeError> {
+    if rows.checked_mul(DECIMAL_COEFFICIENT_BYTES) != Some(col.bytes) {
         return Err(NativeError::transport("wrong native DECIMAL payload width"));
     }
-    unsafe { slice(col.values.cast::<[u8; DECIMAL_WORD_BYTES]>(), rows) }
+    unsafe { slice(col.values.cast::<[u8; DECIMAL_COEFFICIENT_BYTES]>(), rows) }
+}
+
+fn import_decimal_intermediate(
+    column: &Column,
+    field: &arrow_schema::Field,
+    rows: usize,
+    nulls: Option<NullBuffer>,
+    memory: &HostMemory,
+) -> Result<FixedSizeBinaryArray, NativeError> {
+    let Some((layout, ty)) =
+        DecimalIntermediateLayout::from_arrow_field(field).map_err(NativeError::transport)?
+    else {
+        return Err(NativeError::transport(
+            "unsupported native fixed-width column",
+        ));
+    };
+    let SqlKind::Decimal { scale, .. } = ty.kind else {
+        return Err(NativeError::transport(
+            "non-DECIMAL intermediate declaration",
+        ));
+    };
+    let coefficients = decimal_coefficients(column, rows)?;
+    let width = DecimalIntermediate::WIDTH;
+    let bytes = rows
+        .checked_mul(width)
+        .ok_or_else(|| NativeError::transport("oversized native DECIMAL column"))?;
+    let allocation = RetainedLayout::new(bytes, 1, 0).map_err(NativeError::memory)?;
+    let mut values = memory
+        .try_allocate(allocation, DECIMAL_IMPORT_SITE)
+        .map_err(NativeError::memory)?;
+    for (row, (destination, coefficient)) in values
+        .as_mut_slice()
+        .chunks_exact_mut(width)
+        .zip(coefficients)
+        .enumerate()
+    {
+        if nulls.as_ref().is_some_and(|valid| !valid.is_valid(row)) {
+            continue;
+        }
+        let decimal =
+            DecimalIntermediate::from_fitted(i256::from_le_bytes(*coefficient), scale, layout)
+                .map_err(NativeError::transport)?;
+        destination.copy_from_slice(&decimal.encode());
+    }
+    FixedSizeBinaryArray::try_new(width as i32, freeze_allocation(values), nulls)
+        .map_err(NativeError::transport)
 }
 
 pub fn import(
@@ -223,7 +272,7 @@ pub fn import(
         }
         let array: ArrayRef = match dtype {
             DataType::Decimal128(precision, scale) => {
-                let words = decimal_words(col, n)?;
+                let words = decimal_coefficients(col, n)?;
                 let (stored, overflow) = ScalarLayout::<i128>::try_new(n, 0)
                     .and_then(|layout| {
                         layout.try_collect(
@@ -250,7 +299,7 @@ pub fn import(
                 )
             }
             DataType::Decimal256(precision, scale) => {
-                let words = decimal_words(col, n)?;
+                let words = decimal_coefficients(col, n)?;
                 let (stored, _) = ScalarLayout::<i256>::try_new(n, 0)
                     .and_then(|layout| {
                         layout.try_collect(
@@ -268,6 +317,13 @@ pub fn import(
                         .map_err(NativeError::transport)?,
                 )
             }
+            DataType::FixedSizeBinary(_) => Arc::new(import_decimal_intermediate(
+                col,
+                schema.field(i),
+                n,
+                nulls,
+                memory,
+            )?),
             DataType::Float32 => Arc::new(Float32Array::new(
                 buffer(col.values.cast::<f32>(), n, &page)?.into(),
                 nulls,
@@ -703,7 +759,7 @@ mod tests {
         let host = TestHost::new(1 << 20);
         let small = [
             i256::from_i128(-12345).to_le_bytes(),
-            [0; DECIMAL_WORD_BYTES],
+            [0; DECIMAL_COEFFICIENT_BYTES],
         ];
         let wide_coeff = i256::from_i128(u64::MAX as i128 + 1);
         let wide = [wide_coeff.to_le_bytes(), (-wide_coeff).to_le_bytes()];
@@ -729,6 +785,50 @@ mod tests {
             assert_eq!(batch.column(slot).data_type(), &types[slot]);
             assert_eq!(output(batch.column(slot)).unwrap().kind, kind);
         }
+        drop(batch);
+        assert_eq!(host.stats().live_bytes, 0);
+    }
+
+    #[test]
+    fn decimal_aggregate_inputs_use_metered_working_words() {
+        use tiforth_types::SqlType;
+
+        let host = TestHost::new(1 << 20);
+        let coefficient = i256::from_i128(-18_446_744_073_709_551_616_125);
+        let coefficients = [coefficient.to_le_bytes(), i256::MIN.to_le_bytes()];
+        let null_map = [0, 1];
+        let column = Column {
+            bytes: size_of_val(&coefficients),
+            ..column(&coefficients, 0, Some(&null_map))
+        };
+        let layout = DecimalIntermediateLayout::Words;
+        let ty = SqlType::new(SqlKind::Decimal {
+            precision: 41,
+            scale: 3,
+        })
+        .unwrap();
+        let field = layout.arrow_field("input", true, ty).unwrap();
+        let schema = Arc::new(Schema::new(vec![field]));
+        let page = Arc::new(Page {
+            columns: &column,
+            width: 1,
+            rows: 2,
+            owner: ptr::null_mut(),
+            release: keep,
+        });
+        let batch = import(page, &schema, &host.memory(), &[0]).unwrap();
+        let values = batch
+            .column(0)
+            .as_any()
+            .downcast_ref::<FixedSizeBinaryArray>()
+            .unwrap();
+        let decimal = DecimalIntermediate::decode(values.value(0), layout).unwrap();
+        assert_eq!(
+            decimal,
+            DecimalIntermediate::from_fitted(coefficient, 3, layout).unwrap()
+        );
+        assert!(values.is_null(1));
+        assert_eq!(host.stats().last_site, Some(DECIMAL_IMPORT_SITE));
         drop(batch);
         assert_eq!(host.stats().live_bytes, 0);
     }
