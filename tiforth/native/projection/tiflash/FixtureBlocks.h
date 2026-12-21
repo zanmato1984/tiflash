@@ -1,5 +1,6 @@
 #pragma once
 #include <Core/Block.h>
+#include <Common/FieldVisitors.h>
 #include <Common/hex.h>
 #include <DataTypes/DataTypeNullable.h>
 #include <Poco/JSON/Array.h>
@@ -50,6 +51,11 @@ inline void appendRows(const Block & block, Array & output)
                     appendFloat(*values, item.safeGet<Float64>());
                 row->add(values);
             }
+            else if (
+                val.getType() == Field::Types::Decimal32 || val.getType() == Field::Types::Decimal64
+                || val.getType() == Field::Types::Decimal128 || val.getType() == Field::Types::Decimal256)
+                // The decimal text at the column's scale, e.g. "-2.4" for DECIMAL(9,1).
+                row->add(applyVisitor(FieldVisitorToString(false), val));
             else
                 row->add(static_cast<Poco::UInt64>(val.safeGet<UInt64>()));
         }
