@@ -23,7 +23,7 @@ namespace DB::tests
 // This fixture build's planner hands the binding no aggregate call names
 // (host.patch), so only COUNT forms bind. gtest_aggregation_executor.cpp
 // covers the server's named MIN/MAX DECIMAL decline (F23) and a bridge
-// decline (F25) with the same route record.
+// decline of the ForceStreaming phase (F21) with the same route record.
 class TiForthAggregateDeclineTest : public TiForthHostTest
 {
 protected:

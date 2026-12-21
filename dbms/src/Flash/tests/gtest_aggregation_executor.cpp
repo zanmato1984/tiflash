@@ -1704,8 +1704,8 @@ try
 {
     // TiForth binds no DECIMAL MIN/MAX ordering (F23) and no DECIMAL grouping
     // key (F22). Native ForceStreaming passes a MAX through, which TiForth's
-    // streaming partial aggregate does not: the bridge declines it while
-    // constructing the fragment (F25). With the switch on, each aggregate
+    // streaming partial aggregate does not: the bridge declines the execution
+    // phase while constructing the fragment (F21). With the switch on, each aggregate
     // declines before its route is committed and runs natively, instead of
     // failing the statement, and its route record carries the inventory code
     // and the decline.
@@ -1768,7 +1768,7 @@ try
          "F22",
          "tiflash_aggregate_binding: a grouping key without bound native equality"},
         {streaming,
-         "F25",
+         "F21",
          "tiforth_aggregate_decline: scheduled COUNT: HashAgg: ForceStreaming requires grouped scalar COUNT partial "
          "rows"},
     };

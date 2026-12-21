@@ -1432,10 +1432,13 @@ Prepared bindPrepared(
 
 // A fragment constructor runs before its route is committed, so take its
 // failure now. A capability the bridge declines (FailureKind::Decline) runs
-// the aggregate natively; a request that broke the bridge contract is an
-// internal error. Any other reason is returned for the caller to report once
-// the route is committed, as before; the host's own error (such as a quota
-// refusal) wins over the bridge's classification.
+// the aggregate natively, with the inventory code of the part of the request
+// it declined (DeclineScope): the execution phase or mode F21, a grouping key
+// F22, an aggregate function or its value type F23, a COUNT form F25. A
+// request that broke the bridge contract, or a kind or scope the bridge could
+// not classify, is an internal error. Any other reason is returned for the
+// caller to report once the route is committed, as before; the host's own
+// error (such as a quota refusal) wins over the bridge's classification.
 std::optional<std::string> takeInitializationFailure(int status, bool host_error, const char * phase)
 {
     if (status == 0 || status == 1)
@@ -1444,11 +1447,28 @@ std::optional<std::string> takeInitializationFailure(int status, bool host_error
     if (!failure)
         return {};
     if (!host_error && failure->kind == TiForthBridge::FailureKind::Decline)
-        throw BindingDecline(
-            "F25",
-            "tiforth_aggregate_decline",
-            failure->reason.empty() ? "the bridge declined a construction whose reason could not be copied"
-                                    : failure->reason);
+    {
+        const String source = "tiforth_aggregate_decline";
+        const String reason = failure->reason.empty()
+            ? "the bridge declined a construction whose reason could not be copied"
+            : failure->reason;
+        switch (failure->scope)
+        {
+            case TiForthBridge::DeclineScope::Phase:
+                throw BindingDecline("F21", source, reason);
+            case TiForthBridge::DeclineScope::Key:
+                throw BindingDecline("F22", source, reason);
+            case TiForthBridge::DeclineScope::Function:
+                throw BindingDecline("F23", source, reason);
+            case TiForthBridge::DeclineScope::Count:
+                throw BindingDecline("F25", source, reason);
+            case TiForthBridge::DeclineScope::None:
+                break;
+        }
+        throw std::logic_error(
+            "internal error: TiForth aggregate bridge decline without a scope at " + std::string(phase) + ": "
+            + failure->reason);
+    }
     if (!host_error && failure->kind == TiForthBridge::FailureKind::Mismatch)
         throw std::logic_error(
             "internal error: TiForth aggregate bridge contract mismatch at " + std::string(phase) + ": "

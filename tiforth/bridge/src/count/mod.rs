@@ -22,19 +22,20 @@ use broken_pipeline::{
     CompileError, OpOutput, PipelineTypes, SharedPipeOp, SharedResumer, SharedSinkOp, SinkOperator,
     SourceOperator, TaskContext, TaskStatus,
 };
-use failure::FailureKind;
+use failure::{DeclineScope, FailureKind};
 use native_host::FlashCountHost;
 use tiforth_functions::{
     aggregate::{
-        AggregateCall, CountArgument, CountMode, DecimalAggregate, DecimalAggregateInput,
-        DecimalAggregateOutput,
+        self as functions, Aggregate, AggregateCall, Binder, CountArgument, CountMode,
+        DecimalAggregate, DecimalAggregateInput, DecimalAggregateOutput, DistinctCountError,
+        GroupConcatError,
     },
     cast::CivilTimeZone,
     sql_key::SqlKeyError,
 };
 use tiforth_memory::{HostMemory, MemoryError};
 use tiforth_operator::{
-    aggregate::AggregateError,
+    aggregate::{AggregateError, AggregateErrorKind},
     hash_agg::{HashAgg, HashAggColumn, HashAggOutput, HashAggPlan},
     scalar_agg::{ScalarAgg, ScalarAggEmptyInput, ScalarAggPlan},
 };
@@ -54,6 +55,12 @@ pub(crate) enum Error {
     InvalidInput(&'static str),
     InvalidState(&'static str),
     Operator(AggregateError),
+    /// TiForth refused one step of binding a fragment, which binds `scope`
+    /// of the host's request.
+    Bind {
+        scope: DeclineScope,
+        error: AggregateError,
+    },
     Transport(String),
     Cancelled,
     /// BP's `compile` rejected a pipeline this driver built.
@@ -66,7 +73,7 @@ impl std::fmt::Display for Error {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::InvalidInput(message) | Self::InvalidState(message) => f.write_str(message),
-            Self::Operator(error) => error.fmt(f),
+            Self::Operator(error) | Self::Bind { error, .. } => error.fmt(f),
             Self::Transport(message) => f.write_str(message),
             Self::Cancelled => f.write_str("native pipeline stopped"),
             Self::Compile(error) => write!(f, "BP rejected the pipeline: {error}"),
@@ -78,6 +85,23 @@ impl std::fmt::Display for Error {
 impl Error {
     fn memory(error: MemoryError) -> Self {
         AggregateError::from(error).into()
+    }
+
+    /// The error of a binding step for `scope` of the request.
+    fn bind(scope: DeclineScope) -> impl FnOnce(AggregateError) -> Self {
+        move |error| Self::Bind { scope, error }
+    }
+
+    /// A native quota refusal, which the host classifies itself.
+    fn denied(&self) -> bool {
+        matches!(
+            self,
+            Self::Operator(AggregateError::Memory(MemoryError::Denied))
+                | Self::Bind {
+                    error: AggregateError::Memory(MemoryError::Denied),
+                    ..
+                }
+        )
     }
 }
 
@@ -302,43 +326,51 @@ struct OutputPage {
 fn ffi(f: impl FnOnce() -> ResultCode) -> i32 {
     match catch_unwind(AssertUnwindSafe(f)) {
         Ok(Ok(rc)) => rc,
-        Ok(Err(Error::Operator(AggregateError::Memory(MemoryError::Denied)))) => 1,
+        Ok(Err(error)) if error.denied() => 1,
         Ok(Err(error)) => failure::fail(format_args!("scheduled COUNT: {error}"), FAILED),
         Err(panic) => failure::panicked(&*panic, FAILED),
     }
 }
 
-/// Operator plan refusals that mean the host's declared input disagrees with
-/// the Arrow input it described, not a capability TiForth lacks.
-const CONTRACT_PLANS: &[&str] = &[
-    "physical and logical input widths differ",
-    "Arrow input does not match the logical declaration",
-];
-
-/// How a fragment constructor's failure relates to the host's request. The
-/// host has already checked its plan, so an operator that refuses to bind a
-/// call, a key or an execution shape declines a capability, and the host
-/// runs that aggregate natively. A malformed request, or an input that
-/// disagrees with its declaration (such as `TypeLayoutMismatch`), breaks the
-/// host contract. Memory, cancellation and the rest stay errors.
+/// How a fragment constructor's failure relates to the host's request,
+/// read only from TiForth's [`AggregateErrorKind`] and from the binding step
+/// that failed, never from the error's text. The host has already checked
+/// its plan, so a step TiForth reports `Unsupported` declines that step's
+/// [`DeclineScope`], and the host runs the aggregate natively. A memory
+/// refusal or a cancellation stays an error. Anything else breaks the host
+/// contract, including an error TiForth leaves `Other` or classifies in a
+/// way this bridge does not know, and an operator error outside a binding
+/// step: it is never a decline.
 fn construction_kind(error: &Error) -> FailureKind {
     match error {
-        Error::Operator(AggregateError::Plan(message)) if !CONTRACT_PLANS.contains(message) => {
-            FailureKind::Decline
+        Error::Bind { scope, error } if error.kind() == AggregateErrorKind::Unsupported => {
+            FailureKind::Decline(*scope)
         }
-        Error::Operator(AggregateError::Key(SqlKeyError::Collation(_))) => FailureKind::Decline,
-        Error::Operator(
-            AggregateError::Plan(_)
-            | AggregateError::PlanField { .. }
-            | AggregateError::Input(_)
-            | AggregateError::Key(SqlKeyError::Input(_)),
-        )
+        Error::Bind { error, .. } | Error::Operator(error) if resource_failure(error) => {
+            FailureKind::Error
+        }
+        Error::Cancelled => FailureKind::Error,
+        Error::Bind { .. }
+        | Error::Operator(_)
         | Error::InvalidInput(_)
         | Error::InvalidState(_)
+        | Error::Transport(_)
         | Error::Compile(_)
         | Error::Protocol(_) => FailureKind::Mismatch,
-        _ => FailureKind::Error,
     }
+}
+
+/// Memory, or an Arrow error such as the cancellation check's: the request
+/// was sound, but the statement could not run.
+fn resource_failure(error: &AggregateError) -> bool {
+    matches!(
+        error,
+        AggregateError::Memory(_)
+            | AggregateError::Arrow(_)
+            | AggregateError::Key(SqlKeyError::Memory(_))
+            | AggregateError::Distinct(DistinctCountError::Memory(_))
+            | AggregateError::GroupConcat(GroupConcatError::Memory(_))
+    )
 }
 
 /// [`ffi`] for a fragment constructor: its failure also leaves the
@@ -346,7 +378,7 @@ fn construction_kind(error: &Error) -> FailureKind {
 fn construct(f: impl FnOnce() -> ResultCode) -> i32 {
     match catch_unwind(AssertUnwindSafe(f)) {
         Ok(Ok(rc)) => rc,
-        Ok(Err(Error::Operator(AggregateError::Memory(MemoryError::Denied)))) => 1,
+        Ok(Err(error)) if error.denied() => 1,
         Ok(Err(error)) => failure::fail_as(
             construction_kind(&error),
             format_args!("scheduled COUNT: {error}"),
@@ -392,6 +424,49 @@ struct CountBinding<'a> {
     page_rows: NonZeroUsize,
     zone: Option<&'a CountZone>,
     final_agg: bool,
+}
+
+/// Binds a call only to see whether TiForth binds it.
+struct Probe;
+
+impl Binder for Probe {
+    type Output = ();
+
+    fn bind<A: Aggregate>(self, _: A) {}
+}
+
+/// The part of the request a call is: COUNT and COUNT DISTINCT, or another
+/// aggregate function.
+fn call_scope(call: &AggregateCall) -> DeclineScope {
+    match call {
+        AggregateCall::Count { .. } | AggregateCall::CountDistinct { .. } => DeclineScope::Count,
+        _ => DeclineScope::Function,
+    }
+}
+
+/// The part of the request an operator refused once each call bound alone:
+/// a grouping key's encoding, or otherwise the plan's execution shape.
+fn plan_scope(error: &AggregateError) -> DeclineScope {
+    match error {
+        AggregateError::Key(_) => DeclineScope::Key,
+        _ => DeclineScope::Phase,
+    }
+}
+
+/// The error of binding `call` alone.
+fn call_step(call: &AggregateCall) -> impl FnOnce(functions::Error) -> Error {
+    let scope = call_scope(call);
+    move |error| Error::bind(scope)(error.into())
+}
+
+/// The error of an operator binding its plan.
+fn plan_step(error: AggregateError) -> Error {
+    Error::bind(plan_scope(&error))(error)
+}
+
+/// The error of a step that selects the native execution mode.
+fn phase_step(error: AggregateError) -> Error {
+    Error::bind(DeclineScope::Phase)(error)
 }
 
 unsafe fn bind_count(
@@ -491,6 +566,18 @@ unsafe fn bind_count(
             .map(|slot| logical.arrow_field(slot).map_err(AggregateError::from))
             .collect::<Result<Vec<_>, _>>()?,
     ));
+    // Bind each call alone first, so a call TiForth does not bind declines
+    // as that call: a COUNT form or another aggregate function.
+    let emit_default = groups.is_empty() && final_agg;
+    for call in &calls {
+        functions::bind(
+            logical,
+            call.clone(),
+            functions::Binding { emit_default },
+            Probe,
+        )
+        .map_err(call_step(call))?;
+    }
     let host = Arc::new(host);
     if execution > 2 {
         return Err(Error::InvalidInput("unknown scheduled aggregation route"));
@@ -525,9 +612,12 @@ unsafe fn bind_count(
             ScalarAggPlan { calls, outputs },
             input_lanes,
             empty_input,
-        )?;
+        )
+        .map_err(plan_step)?;
         let outputs = bound.output_tasks();
-        let sink = bound.sink_with_cancel::<Types>(memory.clone(), check)?;
+        let sink = bound
+            .sink_with_cancel::<Types>(memory.clone(), check)
+            .map_err(phase_step)?;
         (CountOperator::Breaker(sink), outputs)
     } else {
         let bound = HashAgg::bind(
@@ -542,20 +632,28 @@ unsafe fn bind_count(
                 .0,
             input_lanes,
             page_rows,
-        )?;
+        )
+        .map_err(plan_step)?;
+        // The native execution mode: blocking, local or streaming.
         match execution {
             0 => {
                 let bound = bound.with_merge_tasks(merge_lanes);
                 let outputs = bound.output_tasks();
-                let sink = bound.sink_with_cancel::<Types>(memory.clone(), check)?;
+                let sink = bound
+                    .sink_with_cancel::<Types>(memory.clone(), check)
+                    .map_err(phase_step)?;
                 (CountOperator::Breaker(sink), outputs)
             }
             1 => {
-                let pipe = bound.local_partition::<Types>(0, memory.clone(), check)?;
+                let pipe = bound
+                    .local_partition::<Types>(0, memory.clone(), check)
+                    .map_err(phase_step)?;
                 (CountOperator::Pipe(pipe), NonZeroUsize::MIN)
             }
             2 => {
-                let pipe = bound.force_streaming::<Types>(memory.clone(), check)?;
+                let pipe = bound
+                    .force_streaming::<Types>(memory.clone(), check)
+                    .map_err(phase_step)?;
                 (CountOperator::Pipe(pipe), NonZeroUsize::MIN)
             }
             _ => unreachable!("execution was checked before binding"),
@@ -850,8 +948,9 @@ mod tests {
     }
 
     /// A constructor classifies its failure before the host commits a route:
-    /// an execution shape TiForth does not bind declines, and a request the
-    /// host should never send breaks the contract.
+    /// an execution shape or a call TiForth does not bind declines with the
+    /// part of the request it is about, and a request the host should never
+    /// send breaks the contract.
     #[test]
     fn a_failed_construction_says_whether_it_declined() {
         let field = |tp, flags| native_type::FieldType {
@@ -901,57 +1000,154 @@ mod tests {
             status
         };
         // Native ForceStreaming (2) passes any aggregate through; TiForth's
-        // streams only COUNT subtotals, so a MAX there is a decline.
+        // streams only COUNT subtotals, so a MAX there declines the phase.
         assert_eq!(start(&[call(6)], 2), FAILED);
         assert_failed_as(
-            FailureKind::Decline,
+            FailureKind::Decline(DeclineScope::Phase),
             "ForceStreaming requires grouped scalar COUNT partial rows",
         );
         // The same MAX binds in a blocking aggregate.
         assert_eq!(start(&[call(6)], 0), 0);
         assert_eq!(take_through_abi(), None);
+        // A raw approximate DISTINCT state over a BIGINT is a call TiForth
+        // does not bind, in any phase.
+        for execution in [0, 2] {
+            assert_eq!(start(&[call(8)], execution), FAILED);
+            assert_failed_as(
+                FailureKind::Decline(DeclineScope::Function),
+                "raw approximate DISTINCT requires a byte column",
+            );
+        }
         // No host binding sends an unknown call kind.
         assert_eq!(start(&[call(99)], 0), FAILED);
         assert_failed_as(FailureKind::Mismatch, "invalid native aggregate arguments");
+        // Nor a MAX of a slot it did not declare.
+        let missing = [7usize];
+        let max_of_missing = CountCall {
+            kind: 6,
+            arguments: missing.as_ptr(),
+            width: 1,
+            output_type: field(8, 0),
+        };
+        assert_eq!(start(&[max_of_missing], 0), FAILED);
+        assert_failed_as(FailureKind::Mismatch, "MIN/MAX argument is out of range");
+    }
+
+    /// The kind comes from TiForth's classification and the binding step,
+    /// so two errors with the same text classify by those alone.
+    #[test]
+    fn construction_kinds_follow_the_tiforth_kind_and_the_step() {
+        use tiforth_collation::CollationError;
+        let pinyin = || {
+            AggregateError::Key(SqlKeyError::Collation(
+                CollationError::UnimplementedPinyinKey,
+            ))
+        };
+        assert_eq!(pinyin().kind(), AggregateErrorKind::Unsupported);
+        for scope in [
+            DeclineScope::Phase,
+            DeclineScope::Key,
+            DeclineScope::Function,
+            DeclineScope::Count,
+        ] {
+            let bind = |error| construction_kind(&Error::bind(scope)(error));
+            assert_eq!(bind(pinyin()), FailureKind::Decline(scope));
+            // A contract error, or one TiForth leaves Other, never declines.
+            assert_eq!(
+                bind(AggregateError::Input(
+                    tiforth_types::ErrorCode::TypeLayoutMismatch
+                )),
+                FailureKind::Mismatch
+            );
+            assert_eq!(
+                bind(AggregateError::Input(
+                    tiforth_types::ErrorCode::IntegerOutOfRange
+                )),
+                FailureKind::Mismatch
+            );
+            assert_eq!(
+                bind(AggregateError::DecimalResultTruncated),
+                FailureKind::Mismatch
+            );
+            // Memory and cancellation stay errors.
+            assert_eq!(
+                bind(AggregateError::Memory(MemoryError::HostClosing)),
+                FailureKind::Error
+            );
+            assert_eq!(
+                bind(AggregateError::Arrow(
+                    arrow_schema::ArrowError::ComputeError(
+                        "native Pipeline cancelled HashAgg".into()
+                    )
+                )),
+                FailureKind::Error
+            );
+        }
+        // Outside a binding step even an unsupported error is no decline.
+        assert_eq!(
+            construction_kind(&Error::Operator(pinyin())),
+            FailureKind::Mismatch
+        );
+        // The same text as a ForceStreaming refusal, but TiForth's kind is
+        // Contract: the text does not decide.
+        let text = "ForceStreaming requires grouped scalar COUNT partial rows";
+        let lookalike = AggregateError::PlanField {
+            message: text,
+            cause: tiforth_types::ErrorCode::TypeLayoutMismatch,
+        };
+        assert!(lookalike.to_string().contains(text));
+        assert_eq!(
+            construction_kind(&Error::bind(DeclineScope::Phase)(lookalike)),
+            FailureKind::Mismatch
+        );
+        for error in [
+            Error::InvalidInput("missing fragment destination"),
+            Error::InvalidState("COUNT requires a blocking sink"),
+            Error::Transport("unsupported bound TiFlash field type 245".into()),
+            Error::Protocol("a sink returned a page".into()),
+        ] {
+            assert_eq!(construction_kind(&error), FailureKind::Mismatch, "{error}");
+        }
+        assert_eq!(construction_kind(&Error::Cancelled), FailureKind::Error);
+        assert_eq!(
+            construction_kind(&Error::Operator(AggregateError::Memory(
+                MemoryError::HostClosing
+            ))),
+            FailureKind::Error
+        );
     }
 
     #[test]
-    fn construction_kinds_follow_the_operator_error() {
-        let operator = |error| construction_kind(&Error::Operator(error));
+    fn a_call_declines_as_a_count_or_as_a_function() {
         assert_eq!(
-            operator(AggregateError::Plan(
-                "MIN/MAX of a 64-bit integer uses words"
-            )),
-            FailureKind::Decline
+            call_scope(&AggregateCall::Count {
+                mode: CountMode::Partial1,
+                argument: CountArgument::Rows,
+            }),
+            DeclineScope::Count
         );
-        for &message in CONTRACT_PLANS {
-            assert_eq!(
-                operator(AggregateError::Plan(message)),
-                FailureKind::Mismatch
-            );
+        assert_eq!(
+            call_scope(&AggregateCall::CountDistinct { arguments: vec![0] }),
+            DeclineScope::Count
+        );
+        for call in [
+            AggregateCall::Max { argument: 0 },
+            AggregateCall::FirstRow { argument: 0 },
+            AggregateCall::SumInt {
+                argument: 0,
+                distinct: false,
+            },
+        ] {
+            assert_eq!(call_scope(&call), DeclineScope::Function);
         }
         assert_eq!(
-            operator(AggregateError::PlanField {
-                message: "Arrow input does not match the logical declaration",
-                cause: tiforth_types::ErrorCode::TypeLayoutMismatch,
-            }),
-            FailureKind::Mismatch
+            plan_scope(&AggregateError::Key(SqlKeyError::BadNumber)),
+            DeclineScope::Key
         );
         assert_eq!(
-            operator(AggregateError::Input(
-                tiforth_types::ErrorCode::TypeLayoutMismatch
-            )),
-            FailureKind::Mismatch
+            plan_scope(&AggregateError::Plan("grouping keys are required")),
+            DeclineScope::Phase
         );
-        assert_eq!(
-            operator(AggregateError::Memory(MemoryError::Denied)),
-            FailureKind::Error
-        );
-        assert_eq!(
-            construction_kind(&Error::InvalidInput("missing fragment destination")),
-            FailureKind::Mismatch
-        );
-        assert_eq!(construction_kind(&Error::Cancelled), FailureKind::Error);
     }
 
     #[test]

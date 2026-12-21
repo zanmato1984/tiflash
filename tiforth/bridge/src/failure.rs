@@ -11,24 +11,54 @@
 //! A fragment constructor also classifies its failure ([`FailureKind`]), so
 //! the host can tell a capability TiForth declines, which it runs natively
 //! before committing the route, from a broken request, which is an internal
-//! error. Every other failure is an [`FailureKind::Error`].
+//! error. A decline names the part of the request it is about
+//! ([`DeclineScope`]), from which the host picks its inventory code. Every
+//! other failure is an [`FailureKind::Error`].
 
 use std::any::Any;
 use std::cell::Cell;
 use std::ffi::{c_char, c_void};
 use std::fmt::Display;
 
-/// How a failure relates to the host's request. The values cross the C ABI
-/// (BridgeFailure.h, `FailureKind`).
-#[repr(u32)]
+/// How a failure relates to the host's request. The kind and the decline's
+/// scope cross the C ABI as two `u32` values (BridgeFailure.h,
+/// `FailureKind` and `DeclineScope`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum FailureKind {
     /// An execution or host failure: the statement fails.
-    Error = 0,
-    /// TiForth does not support the request: the host may run it natively.
-    Decline = 1,
+    Error,
+    /// TiForth does not support this part of the request: the host may run
+    /// the aggregate natively.
+    Decline(DeclineScope),
     /// The host's request broke the bridge contract: an internal error.
-    Mismatch = 2,
+    Mismatch,
+}
+
+/// The part of a request a constructor declined, known from the binding
+/// step that refused it, never from the error's text.
+#[repr(u32)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum DeclineScope {
+    /// The execution phase or mode: a streaming, local or parallel shape.
+    Phase = 1,
+    /// A grouping key.
+    Key = 2,
+    /// An aggregate function other than COUNT, or its value type.
+    Function = 3,
+    /// A COUNT or COUNT DISTINCT call.
+    Count = 4,
+}
+
+impl FailureKind {
+    /// The `(kind, scope)` pair the C ABI carries: kind 0 Error, 1 Decline,
+    /// 2 Mismatch; the scope is 0 except for a decline.
+    fn abi(self) -> (u32, u32) {
+        match self {
+            Self::Error => (0, 0),
+            Self::Decline(scope) => (1, scope as u32),
+            Self::Mismatch => (2, 0),
+        }
+    }
 }
 
 struct Failure {
@@ -103,19 +133,21 @@ pub unsafe extern "C" fn tiforth_bridge_take_failure(
 }
 
 /// As [`tiforth_bridge_take_failure`], and `write` also receives the
-/// failure's [`FailureKind`] as its `u32` value.
+/// failure's [`FailureKind`] and, for a decline, its [`DeclineScope`] as
+/// `u32` values ([`FailureKind::abi`]).
 ///
 /// # Safety
 /// As for [`tiforth_bridge_take_failure`].
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn tiforth_bridge_take_classified_failure(
     state: *mut c_void,
-    write: unsafe extern "C" fn(*mut c_void, u32, *const c_char, usize),
+    write: unsafe extern "C" fn(*mut c_void, u32, u32, *const c_char, usize),
 ) -> bool {
     let Some((kind, reason)) = take_classified() else {
         return false;
     };
-    unsafe { write(state, kind as u32, reason.as_ptr().cast(), reason.len()) };
+    let (kind, scope) = kind.abi();
+    unsafe { write(state, kind, scope, reason.as_ptr().cast(), reason.len()) };
     true
 }
 
@@ -139,13 +171,20 @@ pub(crate) mod tests {
         out
     }
 
-    /// Take this thread's failure and its kind through the exported C ABI.
-    pub(crate) fn take_classified_through_abi() -> Option<(u32, String)> {
-        unsafe extern "C" fn copy(state: *mut c_void, kind: u32, text: *const c_char, len: usize) {
+    /// Take this thread's failure, its kind and its decline scope through
+    /// the exported C ABI.
+    pub(crate) fn take_classified_through_abi() -> Option<((u32, u32), String)> {
+        unsafe extern "C" fn copy(
+            state: *mut c_void,
+            kind: u32,
+            scope: u32,
+            text: *const c_char,
+            len: usize,
+        ) {
             let bytes = unsafe { std::slice::from_raw_parts(text.cast::<u8>(), len) };
             unsafe {
-                *state.cast::<Option<(u32, String)>>() =
-                    Some((kind, String::from_utf8_lossy(bytes).into()))
+                *state.cast::<Option<((u32, u32), String)>>() =
+                    Some(((kind, scope), String::from_utf8_lossy(bytes).into()))
             };
         }
         let mut out = None;
@@ -171,7 +210,7 @@ pub(crate) mod tests {
     pub(crate) fn assert_failed_as(kind: FailureKind, expected: &str) {
         let (taken, reason) =
             take_classified_through_abi().expect("a failed bridge call left no reason");
-        assert_eq!(taken, kind as u32, "reason {reason:?}");
+        assert_eq!(taken, kind.abi(), "reason {reason:?}");
         assert!(
             reason.contains(expected),
             "reason {reason:?} lacks {expected:?}"
@@ -195,20 +234,31 @@ pub(crate) mod tests {
         // An unclassified failure is an execution error.
         fail("running", 2);
         assert_failed_as(FailureKind::Error, "running");
-        for kind in [FailureKind::Decline, FailureKind::Mismatch] {
+        let scopes = [
+            DeclineScope::Phase,
+            DeclineScope::Key,
+            DeclineScope::Function,
+            DeclineScope::Count,
+        ];
+        for kind in scopes
+            .map(FailureKind::Decline)
+            .into_iter()
+            .chain([FailureKind::Mismatch])
+        {
             assert_eq!(fail_as(kind, format_args!("constructing {kind:?}"), 2), 2);
             assert_failed_as(kind, &format!("constructing {kind:?}"));
         }
+        // The values BridgeFailure.h reads.
         assert_eq!(
-            (
-                FailureKind::Error as u32,
-                FailureKind::Decline as u32,
-                FailureKind::Mismatch as u32
-            ),
-            (0, 1, 2)
+            [FailureKind::Error, FailureKind::Mismatch]
+                .into_iter()
+                .chain(scopes.map(FailureKind::Decline))
+                .map(FailureKind::abi)
+                .collect::<Vec<_>>(),
+            [(0, 0), (2, 0), (1, 1), (1, 2), (1, 3), (1, 4)]
         );
         // The unclassified taker consumes a classified failure too.
-        fail_as(FailureKind::Decline, "declined", 2);
+        fail_as(FailureKind::Decline(DeclineScope::Function), "declined", 2);
         assert_failed("declined");
         assert_eq!(take_classified_through_abi(), None);
     }
