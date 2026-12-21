@@ -42,6 +42,42 @@ impl FlashMemory {
     }
 }
 
+#[cfg(test)]
+impl FlashMemory {
+    /// A service that grants every request from the system allocator. The
+    /// release callback receives no alignment, so every grant uses `ALIGN`.
+    pub(crate) fn system() -> Self {
+        const ALIGN: usize = 64;
+        fn layout(size: usize) -> std::alloc::Layout {
+            std::alloc::Layout::from_size_align(size.max(1), ALIGN).unwrap()
+        }
+        unsafe extern "C" fn grant(
+            _: *mut c_void,
+            size: usize,
+            align: usize,
+            _: usize,
+            out: *mut *mut c_void,
+        ) -> i32 {
+            if align > ALIGN {
+                return 2;
+            }
+            let ptr = unsafe { std::alloc::alloc(layout(size)) };
+            unsafe { *out = ptr.cast() };
+            i32::from(ptr.is_null()) * 2
+        }
+        unsafe extern "C" fn release(_: *mut c_void, ptr: *mut c_void, size: usize, _: usize) {
+            unsafe { std::alloc::dealloc(ptr.cast(), layout(size)) }
+        }
+        unsafe extern "C" fn close(_: *mut c_void) {}
+        Self {
+            account: ptr::null_mut(),
+            alloc: grant,
+            free: release,
+            drop: close,
+        }
+    }
+}
+
 impl Drop for FlashMemory {
     fn drop(&mut self) {
         unsafe { (self.drop)(self.account) }

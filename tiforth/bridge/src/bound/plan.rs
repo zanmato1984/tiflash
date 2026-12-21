@@ -76,8 +76,12 @@ const INPUT_CODES: &[i32] = &[
 const OUTPUT_CODES: &[i32] = &[
     1, 2, 3, 4, 5, 7, 8, 9, 10, 12, 15, 0xf6, 0xf9, 0xfa, 0xfb, 0xfc, 0xfd, 0xfe,
 ];
+/// A Projection's working DECIMAL result is narrowed to the fitted carrier
+/// when it leaves TiForth (`arrays::narrow_output_decimals`).
 const TIFLASH_CARRIERS: CarrierSupport =
-    CarrierSupport::new(INPUT_CODES, false, DecimalCarrier::Fitted).with_output_codes(OUTPUT_CODES);
+    CarrierSupport::new(INPUT_CODES, false, DecimalCarrier::Fitted)
+        .with_output_codes(OUTPUT_CODES)
+        .with_decimal_outputs(&[DecimalCarrier::Fitted, DecimalCarrier::Working]);
 
 /// TiFlash's process-wide binding: the standard catalog, SIGN's documented
 /// zero result for NaN and the declarations this bridge carries.
@@ -935,6 +939,211 @@ mod tests {
             .expect("declined");
         assert_eq!(failure.origin, b"tiforth_catalog_decline\0");
         assert_eq!(failure.text, Decline::Policy.to_string());
+    }
+
+    fn decimal(width: i32, scale: i32, flags: i32) -> FieldType {
+        FieldType {
+            tp: 0xf6,
+            flags,
+            width,
+            decimal: scale,
+            collate: -63,
+            array: 0,
+        }
+    }
+
+    /// TiFlash's DECIMAL page payload: 32-byte little-endian coefficients.
+    fn coefficients(values: &[i128]) -> Vec<[u8; 32]> {
+        values
+            .iter()
+            .map(|&v| arrow_buffer::i256::from_i128(v).to_le_bytes())
+            .collect()
+    }
+
+    fn decimal_column(values: &[[u8; 32]], nulls: Option<&[u8]>) -> crate::arrays::Column {
+        crate::arrays::native::column(values.as_ptr().cast(), size_of_val(values), nulls, 0)
+    }
+
+    fn written(values: &[Option<i128>]) -> Vec<Option<arrow_buffer::i256>> {
+        values
+            .iter()
+            .map(|v| v.map(arrow_buffer::i256::from_i128))
+            .collect()
+    }
+
+    const WORDS: PhysicalLayout =
+        PhysicalLayout::DecimalIntermediate(tiforth_types::DecimalIntermediateLayout::Words);
+
+    /// The wire call TiFlash sends for AVG(bigint): a signed BIGINT column
+    /// cast to DECIMAL(20,0) with InUnionMetadata false. TiForth keeps Go's
+    /// working words; the bridge writes the plain DECIMAL TiFlash carries.
+    #[test]
+    fn cast_int_as_decimal_root_is_written_as_a_fitted_decimal() {
+        const IN_UNION_FALSE: [u8; 2] = [0x08, 0x00];
+        let source = FieldType {
+            collate: -63,
+            ..bigint(0)
+        };
+        let mut cast = node(decimal(20, 0, 128), CALL, 0, b"CastIntAsDecimal\0", &[0]);
+        cast.bytes = IN_UNION_FALSE.as_ptr();
+        cast.size = IN_UNION_FALSE.len();
+        let exprs = [node(source, COLUMN, 0, b"", &[]), cast];
+        let plan = unsafe { bind(&[source], &exprs, &[1], false, &dag()) }
+            .unwrap_or_else(|failure| panic!("{failure:?}"));
+        assert_eq!(plan.outputs[0].1.physical_layout(), WORDS);
+        let values = [i64::MIN, -1_000_000_000, 0, 7, i64::MAX];
+        let nulls = [0, 0, 1, 0, 0];
+        let columns = [crate::arrays::native::column(
+            values.as_ptr().cast(),
+            0,
+            Some(&nulls),
+            4,
+        )];
+        let output = super::super::stream::execute(&plan, &columns, values.len())
+            .unwrap_or_else(|failure| panic!("{failure:?}"));
+        assert_eq!(
+            output,
+            [(
+                13,
+                written(&[
+                    Some(i128::from(i64::MIN)),
+                    Some(-1_000_000_000),
+                    None,
+                    Some(7),
+                    Some(i128::from(i64::MAX)),
+                ])
+            )]
+        );
+        // DECIMAL UNSIGNED stays native: SqlType does not record the flag
+        // under which Go converts a signed operand through uint64.
+        let exprs = [
+            node(source, COLUMN, 0, b"", &[]),
+            node(
+                decimal(20, 0, 128 | UNSIGNED),
+                CALL,
+                0,
+                b"CastIntAsDecimal\0",
+                &[0],
+            ),
+        ];
+        let failure = unsafe { bind(&[source], &exprs, &[1], false, &dag()) }
+            .err()
+            .expect("declined");
+        assert_eq!(failure.text, Decline::FieldType(0xf6).to_string());
+    }
+
+    /// Go's working quotient and product, presented at their declared scale.
+    #[test]
+    fn working_arithmetic_roots_are_written_as_fitted_decimals() {
+        // DECIMAL(10,0) / DECIMAL(10,0) with div_precision_increment 4 is
+        // DECIMAL(14,4): Go keeps 0.166666666 and presents 0.1667.
+        let operand = decimal(10, 0, 0);
+        let exprs = [
+            node(operand, COLUMN, 0, b"", &[]),
+            node(operand, COLUMN, 1, b"", &[]),
+            node(decimal(14, 4, 0), CALL, 0, b"DivideDecimal\0", &[0, 1]),
+        ];
+        let plan = unsafe { bind(&[operand, operand], &exprs, &[2], false, &dag()) }
+            .unwrap_or_else(|failure| panic!("{failure:?}"));
+        assert_eq!(plan.outputs[0].1.physical_layout(), WORDS);
+        let left = coefficients(&[1, -1, 2, 5, 0]);
+        let right = coefficients(&[6, 6, 3, 1, 7]);
+        let nulls = [0, 0, 0, 1, 0];
+        let columns = [
+            decimal_column(&left, Some(&nulls)),
+            decimal_column(&right, None),
+        ];
+        let output = super::super::stream::execute(&plan, &columns, 5)
+            .unwrap_or_else(|failure| panic!("{failure:?}"));
+        assert_eq!(
+            output,
+            [(
+                13,
+                written(&[Some(1667), Some(-1667), Some(6667), None, Some(0)])
+            )]
+        );
+        // DECIMAL(10,2) * DECIMAL(10,3) is DECIMAL(20,5).
+        let (a, b) = (decimal(10, 2, 0), decimal(10, 3, 0));
+        let exprs = [
+            node(a, COLUMN, 0, b"", &[]),
+            node(b, COLUMN, 1, b"", &[]),
+            node(decimal(20, 5, 0), CALL, 0, b"MultiplyDecimal\0", &[0, 1]),
+        ];
+        let plan = unsafe { bind(&[a, b], &exprs, &[2], false, &dag()) }
+            .unwrap_or_else(|failure| panic!("{failure:?}"));
+        assert_eq!(plan.outputs[0].1.physical_layout(), WORDS);
+        let left = coefficients(&[125, -350, 99_999_999]);
+        let right = coefficients(&[2_001, 100, -9_999_999]);
+        let columns = [decimal_column(&left, None), decimal_column(&right, None)];
+        let output = super::super::stream::execute(&plan, &columns, 3)
+            .unwrap_or_else(|failure| panic!("{failure:?}"));
+        assert_eq!(
+            output,
+            [(
+                13,
+                written(&[Some(250_125), Some(-35_000), Some(-999_999_890_000_001),])
+            )]
+        );
+    }
+
+    /// Working words still flow between TiForth calls: only the root result
+    /// is narrowed. A Selection writes its fitted input columns back as
+    /// before.
+    #[test]
+    fn working_decimals_inside_a_fragment_and_selections_are_unchanged() {
+        let source = FieldType {
+            collate: -63,
+            ..bigint(0)
+        };
+        let target = decimal(20, 0, 128);
+        let exprs = [
+            node(source, COLUMN, 0, b"", &[]),
+            node(target, CALL, 0, b"CastIntAsDecimal\0", &[0]),
+            node(decimal(40, 0, 128), CALL, 0, b"MultiplyDecimal\0", &[1, 1]),
+        ];
+        let plan = unsafe { bind(&[source], &exprs, &[2], false, &dag()) }
+            .unwrap_or_else(|failure| panic!("{failure:?}"));
+        let values = [3_i64, -1_000_000_000, i64::MIN];
+        let columns = [crate::arrays::native::column(
+            values.as_ptr().cast(),
+            0,
+            None,
+            4,
+        )];
+        let output = super::super::stream::execute(&plan, &columns, 3)
+            .unwrap_or_else(|failure| panic!("{failure:?}"));
+        let min = arrow_buffer::i256::from_i128(i128::from(i64::MIN));
+        assert_eq!(
+            output,
+            [(
+                14,
+                vec![
+                    Some(arrow_buffer::i256::from_i128(9)),
+                    Some(arrow_buffer::i256::from_i128(1_000_000_000_000_000_000)),
+                    Some(min * min),
+                ]
+            )]
+        );
+
+        let flag = [1_i64, 0, 5];
+        let amounts = coefficients(&[1234, -5, 0]);
+        let amount = decimal(10, 2, 0);
+        let exprs = [node(source, COLUMN, 0, b"", &[])];
+        let plan = unsafe { bind(&[source, amount], &exprs, &[0], true, &dag()) }
+            .unwrap_or_else(|failure| panic!("{failure:?}"));
+        let columns = [
+            crate::arrays::native::column(flag.as_ptr().cast(), 0, None, 4),
+            decimal_column(&amounts, None),
+        ];
+        let output = super::super::stream::execute(&plan, &columns, 3)
+            .unwrap_or_else(|failure| panic!("{failure:?}"));
+        assert_eq!(
+            output,
+            [
+                (0, written(&[Some(1), Some(5)])),
+                (13, written(&[Some(1234), Some(0)])),
+            ]
+        );
     }
 
     /// Every declaration the readers carry (each type the C++ planner admits
