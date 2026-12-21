@@ -159,8 +159,6 @@ TEST_F(TiForthCountTest, GroupsQuotaRecoveryAndRetainedOwner)
                     }
                     catch (const std::exception & failure)
                     {
-                        if (run.core_rejection)
-                            return;
                         const auto * flash = dynamic_cast<const TiFlashException *>(&failure);
                         if (!flash)
                             throw;
@@ -202,12 +200,14 @@ TEST_F(TiForthCountTest, GroupsQuotaRecoveryAndRetainedOwner)
                 // Allocation failure may interrupt the sink before its completed write event.
                 const auto bp_calls = delegated_calls + (audit->denied_version != 0);
                 const bool delegated = bp_calls > 0;
-                const bool unsupported = bool(run.core_rejection);
-                EXPECT_EQ(run.bind_attempts, size_t(enabled));
-                EXPECT_EQ(delegated, enabled && !unsupported);
+                // A binding decline runs the aggregate natively before any
+                // route is committed: it is never a statement error.
+                const bool declined = !run.declines.empty();
+                EXPECT_EQ(run.bind_attempts, size_t(enabled && !declined));
+                EXPECT_EQ(delegated, enabled && !declined);
                 if (has_parent)
                     EXPECT_GT(projection_calls, 0);
-                EXPECT_EQ(native_calls > 0, !enabled);
+                EXPECT_EQ(native_calls > 0, !enabled || declined);
                 EXPECT_EQ(run.route == Route::Selected, delegated);
                 HostResult::Ptr evidence = new HostResult;
                 evidence->set("bind_attempts", U64(run.bind_attempts));
@@ -215,10 +215,18 @@ TEST_F(TiForthCountTest, GroupsQuotaRecoveryAndRetainedOwner)
                 for (const auto & submitted : run.submitted_aggregations)
                     programs->add(TiForthBlocks::hexBytes(submitted));
                 evidence->set("bound_plans", programs);
-                if (unsupported)
+                if (declined)
                 {
-                    evidence->set("core_rejection", run.core_rejection);
-                    result->set("error", run.core_rejection);
+                    HostRows::Ptr declines = new HostRows;
+                    for (const auto & decline : run.declines)
+                    {
+                        HostResult::Ptr item = new HostResult;
+                        item->set("executor_id", decline.executor_id);
+                        item->set("reason", decline.code);
+                        item->set("cause", decline.cause);
+                        declines->add(item);
+                    }
+                    evidence->set("declines", declines);
                 }
                 evidence->set("bp_calls", U64(bp_calls));
                 evidence->set("native_calls", U64(native_calls));
@@ -246,7 +254,7 @@ TEST_F(TiForthCountTest, GroupsQuotaRecoveryAndRetainedOwner)
                 result->set("source_pages", scan_pages);
                 evidence->set("failure_phase", audit->failure_phase ? audit->failure_phase : "");
                 evidence->set("input_releases", U64(audit->inputs));
-                result->set("route", unsupported ? "tiforth_unsupported" : delegated ? "tiforth" : "native");
+                result->set("route", delegated ? "tiforth" : "native");
                 result->set("route_evidence", evidence);
                 result->set("source_keys", run.source_keys);
                 if (!diagnostic.empty())

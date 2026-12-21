@@ -9,6 +9,7 @@
 
 #include <array>
 #include <condition_variable>
+#include <optional>
 #include <mutex>
 #include <map>
 
@@ -148,7 +149,13 @@ struct Run
     size_t bind_attempts = 0, native_aggregates = 0;
     String bound_executor_id;
     std::vector<String> native_aggregate_ids;
-    Json::Ptr core_rejection;
+    // An aggregate declined before its route was committed: it ran natively.
+    // The code is its inventory reason and the cause is "<source>: <text>".
+    struct Decline
+    {
+        String executor_id, code, cause;
+    };
+    std::vector<Decline> declines;
     std::vector<String> submitted_aggregations;
     std::mutex branches_mutex;
     std::map<const AggregateContext *, std::unique_ptr<Run>> branches;
@@ -206,6 +213,9 @@ struct Run
     size_t mock_scan_buffer_bytes = 0, mock_scan_page_rows = 0;
     size_t output_pressure_page = 0, output_pressure_allowance = 0;
     Int64 output_pressure_limit = 0;
+    // A fixture control: the aggregate call names the planner hands the
+    // binding, such as names that break its contract.
+    std::optional<Names> planner_call_names;
 #endif
     Array::Ptr events = new Array, source_keys = new Array;
     Array::Ptr produced_rows;

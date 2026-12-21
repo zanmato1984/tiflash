@@ -121,6 +121,10 @@ struct RouteDecision
 // One printable line for a route record's cause.
 String declineCause(const String & source, const String & text);
 std::optional<RouteDecision> routeDecision(const Context &, const String & id);
+// A stage that declined its one bind attempt before the route was committed
+// runs natively. Record the attempt, the inventory code as its native reason
+// and the decline as its cause.
+void declineStage(const Context &, const String & id, const String & source, const String & text, const char * inventory);
 // How an admitted input column reaches TiForth (#bootstrap:#130). TiFlash
 // stores integers at their declared width, so the bridge borrows the native
 // buffer. A carrier of another width is copied once into the declared width,

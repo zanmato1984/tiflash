@@ -186,6 +186,28 @@ void close(Run & run)
         scheduled_count_stats(run.fragment.get(), &run.stats);
     run.fragment.reset();
 }
+// Report a failed bridge call whose reason (none for a quota refusal) was
+// already taken on this thread. The host's own error wins.
+[[noreturn]] void failBridge(const Audit & audit, int rc, const char * phase, const std::optional<std::string> & reason)
+{
+    if (audit.error)
+    {
+        require((rc == 1) == (audit.denied_version != 0), "bridge lost native error classification");
+        std::rethrow_exception(audit.error);
+    }
+    if (!reason)
+        throw std::logic_error(
+            "internal error: TiForth COUNT bridge returned " + std::to_string(rc) + " at " + phase
+            + " without a reason");
+    throw std::runtime_error(
+        TiForthBridge::describeFailure(std::string("scheduled grouped COUNT failed at ") + phase, reason));
+}
+[[noreturn]] void failBridge(Run & run, int rc, const char * phase, const std::optional<std::string> & reason)
+{
+    run.audit->failure_phase = phase;
+    close(run);
+    failBridge(*run.audit, rc, phase, reason);
+}
 void checkBridge(Run & run, int rc, const char * phase)
 {
     if (rc == 0)
@@ -195,19 +217,7 @@ void checkBridge(Run & run, int rc, const char * phase)
     std::optional<std::string> reason;
     if (rc != 1)
         reason = TiForthBridge::takeFailure();
-    run.audit->failure_phase = phase;
-    close(run);
-    if (run.audit->error)
-    {
-        require((rc == 1) == (run.audit->denied_version != 0), "bridge lost native error classification");
-        std::rethrow_exception(run.audit->error);
-    }
-    if (!reason)
-        throw std::logic_error(
-            "internal error: TiForth COUNT bridge returned " + std::to_string(rc) + " at " + phase
-            + " without a reason");
-    throw std::runtime_error(
-        TiForthBridge::describeFailure(std::string("scheduled grouped COUNT failed at ") + phase, reason));
+    failBridge(run, rc, phase, reason);
 }
 
 // A DOP-one build holds at most its current native input. Rust's
@@ -435,21 +445,19 @@ void dropParallelHandle(void * ptr) noexcept
     delete static_cast<std::shared_ptr<ParallelCountOrigin> *>(ptr);
 }
 
-void checkParallel(const Run & run, int status, const char * phase)
+std::exception_ptr parallelError(ParallelCountOrigin & origin)
 {
-    if (status == 0)
-        return;
-    // As in checkBridge: a quota refusal (1) leaves no bridge reason.
-    std::optional<std::string> reason;
-    if (status != 1)
-        reason = TiForthBridge::takeFailure();
+    std::lock_guard account(origin.error_mutex);
+    return origin.error;
+}
+
+// As failBridge, for a multi-lane fragment.
+[[noreturn]] void failParallel(
+    const Run & run, int status, const char * phase, const std::optional<std::string> & reason)
+{
     std::exception_ptr error;
     if (run.parallel_origin)
-    {
-        auto & origin = *static_cast<ParallelCountOrigin *>(run.parallel_origin);
-        std::lock_guard account(origin.error_mutex);
-        error = origin.error;
-    }
+        error = parallelError(*static_cast<ParallelCountOrigin *>(run.parallel_origin));
     if (error)
         std::rethrow_exception(error);
     if (!reason)
@@ -458,6 +466,17 @@ void checkParallel(const Run & run, int status, const char * phase)
             + " without a reason");
     throw std::runtime_error(
         TiForthBridge::describeFailure(std::string("scheduled multi-lane COUNT failed at ") + phase, reason));
+}
+
+void checkParallel(const Run & run, int status, const char * phase)
+{
+    if (status == 0)
+        return;
+    // As in checkBridge: a quota refusal (1) leaves no bridge reason.
+    std::optional<std::string> reason;
+    if (status != 1)
+        reason = TiForthBridge::takeFailure();
+    failParallel(run, status, phase, reason);
 }
 
 class ParallelBuild final : public SinkOp
@@ -748,6 +767,16 @@ public:
     }
 };
 
+using FragmentPtr = std::unique_ptr<CountFragment, decltype(&scheduled_count_drop)>;
+
+// One lane's local fragment, constructed before the transform's route is
+// committed, with the audit its native allocator charges.
+struct TransformLane
+{
+    FragmentPtr fragment{nullptr, scheduled_count_drop};
+    std::shared_ptr<Audit> audit = std::make_shared<Audit>();
+};
+
 class AggregateTransform final : public TransformOp
 {
     Run run;
@@ -757,27 +786,18 @@ class AggregateTransform final : public TransformOp
 public:
     AggregateTransform(
         PipelineExecutorContext & exec, const String & req, const Context & ctx, const Block & result,
-        const Names & input, const std::vector<BoundFlashType> & physical, const ColumnNumbers & groups,
-        const ColumnNumbers & output_groups, const ColumnNumbers & prehashed_input,
-        const std::vector<CountCall> & calls, const CountZone * zone, CountExecution execution_, bool final)
+        const Names & input, const ColumnNumbers & prehashed_input, TransformLane && lane,
+        CountExecution execution_, bool scalar_)
         : TransformOp(exec, req)
         , run(ctx, true, false, 0)
         , execution(execution_)
-        , scalar(groups.empty())
+        , scalar(scalar_)
     {
         run.input_names = input;
         run.prehashed_input = prehashed_input;
         run.aggregate_header = result;
-        const auto & tracker = exec.getMemoryTracker();
-        auto origin = std::make_unique<Origin>(tracker, run.audit, exec, false);
-        CountFragment * fragment = nullptr;
-        const auto status = scheduled_count_new(
-            {origin.release(), allocate, release, dropOrigin}, ctx.getSettingsRef().max_block_size,
-            physical.data(), physical.size(), groups.data(), groups.size(),
-            output_groups.data(), output_groups.size(), calls.data(), calls.size(),
-            zone, execution, final, cancelled, &fragment);
-        run.fragment.reset(fragment);
-        checkBridge(run, status, "transform initialization");
+        run.audit = std::move(lane.audit);
+        run.fragment = std::move(lane.fragment);
     }
 
     String getName() const override
@@ -924,10 +944,40 @@ std::optional<BoundFlashType> nativeType(const DataTypePtr & type, int32_t colla
     return BoundFlashType{tp, flags, -1, -1, 0, 0};
 }
 
-void verifyBinding(bool condition, const char * reason)
+// A capability TiFlash runs but this adapter or TiForth does not bind, found
+// before the aggregate's route is committed. It never fails the statement:
+// the binding entry catches it, records the inventory code and the cause
+// "<source>: <text>" on the native route record, and the aggregate runs
+// natively. binding_gate.py (TiForth CI) checks that every raising function
+// runs before the route is committed.
+struct BindingDecline : std::exception
+{
+    BindingDecline(const char * code_, String source_, String text_)
+        : code(code_)
+        , source(std::move(source_))
+        , text(std::move(text_))
+    {}
+    const char * what() const noexcept override
+    {
+        return "TiForth aggregate binding decline escaped its route decision";
+    }
+    const char * code;
+    String source, text;
+};
+
+void declineBinding(bool condition, const char * code, const char * reason)
 {
     if (!condition)
-        throw DB::Exception(String("TiForth does not support hash_agg with ") + reason, 1235);
+        throw BindingDecline(code, "tiflash_aggregate_binding", reason);
+}
+
+// A contract between TiFlash's planner and this adapter that does not hold.
+// It is not a missing capability, so neither a decline nor a SQL rejection:
+// an internal error that names the check.
+void bindingInvariant(bool condition, const char * check)
+{
+    if (!condition)
+        throw std::logic_error(String("internal error: TiForth aggregate binding: ") + check);
 }
 
 std::optional<String> countName(const tipb::Expr & expr, const Block & original_input)
@@ -941,7 +991,7 @@ std::optional<String> countName(const tipb::Expr & expr, const Block & original_
         if (arg.tp() != tipb::ColumnRef)
             return {};
         const auto slot = decodeDAGInt64(arg.val());
-        verifyBinding(slot >= 0 && size_t(slot) < original_input.columns(), "an invalid native COUNT slot");
+        bindingInvariant(slot >= 0 && size_t(slot) < original_input.columns(), "an invalid native COUNT slot");
         const auto & field = original_input.getByPosition(slot);
         if (!expr.has_distinct() && expr.children_size() == 1 && !field.type->isNullable())
             return genFuncString("count", {}, {});
@@ -1024,19 +1074,27 @@ std::vector<CountCall> bindAggregates(
     const AggFuncRefKeyMap & aliases, bool final, const Names * aggregate_call_names,
     std::vector<int32_t> & argument_collations)
 {
-    verifyBinding(!aggregate_call_names || aggregate_call_names->size() == size_t(original.agg_func_size()),
+    bindingInvariant(!aggregate_call_names || aggregate_call_names->size() == size_t(original.agg_func_size()),
         "a different number of native aggregate calls");
-    const auto descriptor_index = [&](const String & name) {
+    const auto find_descriptor = [&](const String & name) -> std::optional<size_t> {
         const auto match = std::find_if(aggregates.begin(), aggregates.end(),
             [&](const auto & desc) { return desc.column_name == name; });
-        verifyBinding(match != aggregates.end(), "a missing native aggregate descriptor");
+        if (match == aggregates.end())
+            return {};
         return size_t(match - aggregates.begin());
+    };
+    // The planner names each call's descriptor: one it did not create breaks
+    // the contract.
+    const auto descriptor_index = [&](const String & name) {
+        const auto index = find_descriptor(name);
+        bindingInvariant(index.has_value(), "a missing native aggregate descriptor");
+        return *index;
     };
     std::vector<std::optional<CountCall>> bound(aggregates.size());
     const auto bind_first_row = [&](size_t index) {
         const auto & desc = aggregates[index];
-        verifyBinding(desc.function->getName() == "first_row" && desc.arguments.size() == 1,
-            "an unsupported native FIRST_ROW descriptor");
+        declineBinding(desc.function->getName() == "first_row" && desc.arguments.size() == 1,
+            "F23", "an unsupported native FIRST_ROW descriptor");
         bound[index] = CountCall{CountKind::FirstRow, desc.arguments.data(), 1};
     };
     std::unordered_set<String> used_aliases;
@@ -1055,9 +1113,9 @@ std::vector<CountCall> bindAggregates(
             if (const auto index = finalCountDescriptor(expr, original_input, aggregates, !keys.empty()))
             {
                 const auto & arguments = aggregates[*index].arguments;
-                verifyBinding(arguments.size() == 1
+                declineBinding(arguments.size() == 1
                         && input.getByPosition(arguments.front()).type->getTypeId() == TypeIndex::Int64,
-                    "an invalid signed COUNT subtotal");
+                    "F21", "an invalid signed COUNT subtotal");
                 bound[*index] = CountCall{CountKind::Subtotal, arguments.data(), arguments.size()};
                 ++ordinal;
                 continue;
@@ -1068,22 +1126,23 @@ std::vector<CountCall> bindAggregates(
         {
             const auto index = descriptor_index(*native_name);
             const auto & desc = aggregates[index];
-            verifyBinding(!expr.has_distinct() && expr.order_by_size() == 0 && expr.children_size() == 1
+            declineBinding(!expr.has_distinct() && expr.order_by_size() == 0 && expr.children_size() == 1
                     && expr.aggfuncmode() != tipb::AggFunctionMode::DedupMode
                     && valueSumDescriptor(desc) && desc.arguments.size() == 1,
-                "a SUM declaration without the native value carrier");
+                "F23", "a SUM declaration without the native value carrier");
             const auto argument = removeNullable(input.getByPosition(desc.arguments.front()).type);
             const auto result = removeNullable(desc.function->getReturnType());
             if (result->isDecimal())
             {
                 const auto output_type = nativeType(desc.function->getReturnType(), binary_collation);
-                verifyBinding(argument->isDecimal() && output_type.has_value(), "a DECIMAL SUM with a different input carrier");
+                declineBinding(argument->isDecimal() && output_type.has_value(),
+                    "F23", "a DECIMAL SUM with a different input carrier");
                 bound[index] = CountCall{CountKind::DecimalSum, desc.arguments.data(), 1, *output_type};
             }
             else
             {
-                verifyBinding(argument->isInteger() && argument->isUnsignedInteger() == result->isUnsignedInteger(),
-                    "a BIGINT SUM with a different input carrier");
+                declineBinding(argument->isInteger() && argument->isUnsignedInteger() == result->isUnsignedInteger(),
+                    "F23", "a BIGINT SUM with a different input carrier");
                 bound[index] = CountCall{CountKind::SumInt, desc.arguments.data(), 1};
             }
             continue;
@@ -1093,30 +1152,30 @@ std::vector<CountCall> bindAggregates(
             const size_t index = descriptor_index(*native_name);
             const auto & desc = aggregates[index];
             const bool is_min = expr.tp() == tipb::Min;
-            verifyBinding(!expr.has_distinct() && expr.order_by_size() == 0
+            declineBinding(!expr.has_distinct() && expr.order_by_size() == 0
                     && expr.aggfuncmode() != tipb::AggFunctionMode::DedupMode
                     && expr.children_size() == 1 && desc.arguments.size() == 1
                     && desc.function->getName() == (is_min ? "min" : "max"),
-                "an unsupported native MIN/MAX descriptor");
+                "F23", "an unsupported native MIN/MAX descriptor");
             // The partial and complete MIN/MAX state has the same value type.
             const auto type = removeNullable(input.getByPosition(desc.arguments.front()).type);
-            verifyBinding((type->isInteger() || type->isString() || type->getTypeId() == TypeIndex::Float64)
+            declineBinding((type->isInteger() || type->isString() || type->getTypeId() == TypeIndex::Float64)
                     && type->equals(*removeNullable(desc.function->getReturnType())),
-                "a MIN/MAX value without a bound native ordering");
+                "F23", "a MIN/MAX value without a bound native ordering");
             if (type->isString())
                 argument_collations[index] = boundCollation(getCollatorFromExpr(expr.children(0)));
             const auto kind = is_min ? CountKind::Min : CountKind::Max;
-            verifyBinding(!bound[index] || bound[index]->kind == kind,
-                "deduplicated native MIN/MAX descriptors with different operations");
+            declineBinding(!bound[index] || bound[index]->kind == kind,
+                "F23", "deduplicated native MIN/MAX descriptors with different operations");
             bound[index] = CountCall{kind, desc.arguments.data(), 1};
             continue;
         }
 
         if (native_name && expr.tp() == tipb::First && aliases.find(*native_name) == aliases.end())
         {
-            verifyBinding(!expr.has_distinct() && expr.order_by_size() == 0 && expr.children_size() == 1
+            declineBinding(!expr.has_distinct() && expr.order_by_size() == 0 && expr.children_size() == 1
                     && expr.aggfuncmode() != tipb::AggFunctionMode::DedupMode,
-                "an unsupported native FIRST_ROW declaration");
+                "F23", "an unsupported native FIRST_ROW declaration");
             bind_first_row(descriptor_index(*native_name));
             continue;
         }
@@ -1125,28 +1184,28 @@ std::vector<CountCall> bindAggregates(
         {
             const auto index = descriptor_index(*native_name);
             const auto & desc = aggregates[index];
-            verifyBinding(!expr.has_distinct() && expr.order_by_size() == 0 && expr.children_size() == 1
+            declineBinding(!expr.has_distinct() && expr.order_by_size() == 0 && expr.children_size() == 1
                     && expr.aggfuncmode() != tipb::AggFunctionMode::DedupMode
                     && desc.function->getName() == "uniqRawRes" && desc.arguments.size() == 1,
-                "a raw approximate DISTINCT call without its native unary value");
-            verifyBinding(removeNullable(input.getByPosition(desc.arguments.front()).type)->isString()
+                "F23", "a raw approximate DISTINCT call without its native unary value");
+            declineBinding(removeNullable(input.getByPosition(desc.arguments.front()).type)->isString()
                     && !getCollatorFromExpr(expr.children(0)) && desc.function->getReturnType()->isString(),
-                "a raw approximate DISTINCT argument outside the native binary hash domain");
+                "F23", "a raw approximate DISTINCT argument outside the native binary hash domain");
             bound[index] = CountCall{CountKind::RawApproxDistinct, desc.arguments.data(), 1};
             continue;
         }
 
         // The native COUNT descriptor determines whether the input is raw.
         // FinalMode alone does not make this a merge of COUNT subtotals.
-        verifyBinding(
+        declineBinding(
             (expr.tp() == tipb::Count || expr.aggfuncmode() == mode
                 || (final && expr.tp() == tipb::First && expr.aggfuncmode() == tipb::AggFunctionMode::FinalMode))
                 && expr.order_by_size() == 0 && (final || !expr.has_distinct()),
-            "a native phase or ordering requiring a different carrier");
+            "F21", "a native phase or ordering requiring a different carrier");
         if (expr.tp() == tipb::First)
         {
-            verifyBinding(!expr.has_distinct() && expr.children_size() == 1 && expr.children(0).tp() == tipb::ColumnRef,
-                "an aggregate other than COUNT or a projected group");
+            declineBinding(!expr.has_distinct() && expr.children_size() == 1 && expr.children(0).tp() == tipb::ColumnRef,
+                "F23", "an aggregate other than COUNT or a projected group");
             String alias_name;
             if (native_name)
             {
@@ -1157,49 +1216,54 @@ std::vector<CountCall> bindAggregates(
             else
             {
                 const auto slot = decodeDAGInt64(expr.children(0).val());
-                verifyBinding(slot >= 0 && size_t(slot) < original_input.columns(), "an invalid FIRST_ROW slot");
+                bindingInvariant(slot >= 0 && size_t(slot) < original_input.columns(), "an invalid FIRST_ROW slot");
                 const auto & group = original_input.getByPosition(slot).name;
                 alias_name = genFuncString("first_row", {group}, {nullptr});
                 const auto alias = aliases.find(alias_name);
-                verifyBinding(alias != aliases.end() && alias->second == group,
-                    "FIRST_ROW on a different expression from the native grouping key");
+                declineBinding(alias != aliases.end() && alias->second == group,
+                    "F23", "FIRST_ROW on a different expression from the native grouping key");
             }
             const auto alias = aliases.find(alias_name);
-            verifyBinding(alias != aliases.end() && std::find(keys.begin(), keys.end(), alias->second) != keys.end(),
-                "a FIRST_ROW alias without its native grouping key");
+            declineBinding(alias != aliases.end() && std::find(keys.begin(), keys.end(), alias->second) != keys.end(),
+                "F23", "a FIRST_ROW alias without its native grouping key");
             used_aliases.insert(alias_name);
             continue;
         }
-        verifyBinding(expr.tp() == tipb::Count, "an unresolved native aggregate function");
+        declineBinding(expr.tp() == tipb::Count, "F23", "an unresolved native aggregate function");
         auto index = ordinal++;
         if (native_name)
             index = descriptor_index(*native_name);
         else if (const auto name = countName(expr, original_input))
         {
-            index = descriptor_index(*name);
-            verifyBinding(count_exprs != aggregates.size() || index + 1 == ordinal,
-                "a reordered native COUNT descriptor");
+            // Without the planner's call names the adapter derives the name,
+            // which need not be the one the planner chose.
+            const auto found = find_descriptor(*name);
+            declineBinding(found.has_value(), "F24", "a native COUNT descriptor the adapter could not name");
+            index = *found;
+            declineBinding(count_exprs != aggregates.size() || index + 1 == ordinal,
+                "F24", "a reordered native COUNT descriptor");
         }
         else
-            verifyBinding(count_exprs == aggregates.size(), "deduplicated native COUNT descriptors with ambiguous operands");
-        verifyBinding(index < aggregates.size(), "a missing native COUNT descriptor");
+            declineBinding(count_exprs == aggregates.size(),
+                "F24", "deduplicated native COUNT descriptors with ambiguous operands");
+        bindingInvariant(index < aggregates.size(), "a missing native COUNT descriptor");
         const auto & desc = aggregates[index];
         const auto & arguments = desc.arguments;
         const auto function = desc.function->getName();
         CountCall call{};
         if (expr.has_distinct())
         {
-            verifyBinding(function == "uniqExact" && !arguments.empty() && size_t(expr.children_size()) == arguments.size(),
-                "a DISTINCT implementation other than bound exact COUNT");
+            declineBinding(function == "uniqExact" && !arguments.empty() && size_t(expr.children_size()) == arguments.size(),
+                "F25", "a DISTINCT implementation other than bound exact COUNT");
             for (const auto slot : arguments)
-                verifyBinding(removeNullable(input.getByPosition(slot).type)->isInteger(),
-                    "a DISTINCT key type without a native equality proof");
+                declineBinding(removeNullable(input.getByPosition(slot).type)->isInteger(),
+                    "F25", "a DISTINCT key type without a native equality proof");
             call = CountCall{CountKind::Distinct, arguments.data(), arguments.size()};
         }
         else
         {
-            verifyBinding(function == "count" && expr.children_size() <= 1 && arguments.size() <= 1,
-                "a different native COUNT argument shape");
+            declineBinding(function == "count" && expr.children_size() <= 1 && arguments.size() <= 1,
+                "F25", "a different native COUNT argument shape");
             const bool null_literal = expr.children_size() == 1 && expr.children(0).tp() == tipb::Null;
             call = null_literal ? CountCall{CountKind::Null, nullptr, 0}
                 : arguments.empty() ? CountCall{CountKind::Rows, nullptr, 0}
@@ -1207,23 +1271,23 @@ std::vector<CountCall> bindAggregates(
         }
         // A deduplicated native descriptor must keep the same COUNT
         // semantics for each original declaration that references it.
-        verifyBinding(!bound[index] || bound[index]->kind == call.kind,
-            "deduplicated native COUNT descriptors with different operands");
+        declineBinding(!bound[index] || bound[index]->kind == call.kind,
+            "F24", "deduplicated native COUNT descriptors with different operands");
         bound[index] = call;
     }
-    verifyBinding(aliases.size() == used_aliases.size(), "unverified native FIRST_ROW aliases");
+    declineBinding(aliases.size() == used_aliases.size(), "F23", "unverified native FIRST_ROW aliases");
     for (const auto & [key, result] : key_aliases)
     {
         const size_t index = descriptor_index(result);
-        verifyBinding(aggregates[index].argument_names.size() == 1 && aggregates[index].argument_names[0] == key,
-            "a collated grouping key with a different native representative");
+        declineBinding(aggregates[index].argument_names.size() == 1 && aggregates[index].argument_names[0] == key,
+            "F22", "a collated grouping key with a different native representative");
         bind_first_row(index);
     }
     std::vector<CountCall> calls;
     calls.reserve(bound.size());
     for (const auto & call : bound)
     {
-        verifyBinding(call.has_value(), "a physical aggregate without a matching original call");
+        bindingInvariant(call.has_value(), "a physical aggregate without a matching original call");
         calls.push_back(*call);
     }
     return calls;
@@ -1237,7 +1301,7 @@ const tipb::Aggregation & originalAggregation(const Context & ctx, const String 
             original = &node.aggregation();
         return true;
     });
-    require(original, "missing original aggregate executor");
+    bindingInvariant(original != nullptr, "missing original aggregate executor");
     return *original;
 }
 
@@ -1283,21 +1347,21 @@ Prepared bindPrepared(
     const bool compatible_phase = execution == CountExecution::Breaker
         || (keys.empty() ? execution == CountExecution::Local
                          : final == (execution == CountExecution::Local));
-    verifyBinding(compatible_phase, "a native execution phase that uses a different carrier");
-    verifyBinding(ctx.getSettingsRef().max_bytes_before_external_group_by == 0,
-        "native external aggregation storage without a bound spill service");
+    declineBinding(compatible_phase, "F21", "a native execution phase that uses a different carrier");
+    declineBinding(ctx.getSettingsRef().max_bytes_before_external_group_by == 0,
+        "F21", "native external aggregation storage without a bound spill service");
     for (const auto & key : original.group_by())
-        verifyBinding(!key.has_field_type() || key.field_type().tp() != TiDB::TypeTimestamp,
-            "a TIMESTAMP grouping key without a bound UTC carrier");
+        declineBinding(!key.has_field_type() || key.field_type().tp() != TiDB::TypeTimestamp,
+            "F22", "a TIMESTAMP grouping key without a bound UTC carrier");
     Prepared bound;
     bound.groups.reserve(keys.size());
     for (const auto & key : keys)
     {
         const auto type = removeNullable(input.getByName(key).type);
         const auto id = type->getTypeId();
-        verifyBinding(type->isInteger() || type->isString() || id == TypeIndex::Float32 || id == TypeIndex::Float64
+        declineBinding(type->isInteger() || type->isString() || id == TypeIndex::Float32 || id == TypeIndex::Float64
                 || id == TypeIndex::MyDate || id == TypeIndex::MyDateTime,
-            "a grouping key without bound native equality");
+            "F22", "a grouping key without bound native equality");
         if (!key_ref_agg_func.count(key))
             bound.output_groups.push_back(bound.groups.size());
         bound.groups.push_back(input.getPositionByName(key));
@@ -1307,7 +1371,7 @@ Prepared bindPrepared(
         original, original_input, input, keys, aggregates, key_ref_agg_func, agg_func_ref_key, final,
         aggregate_call_names, argument_collations);
     bound.output = Aggregator::Params::getHeader(input, bound.groups, aggregates, key_ref_agg_func, true);
-    verifyBinding(bound.output.columns() == bound.output_groups.size() + bound.calls.size(),
+    bindingInvariant(bound.output.columns() == bound.output_groups.size() + bound.calls.size(),
         "a different native result width");
     for (size_t i = 0; i < bound.calls.size(); ++i)
     {
@@ -1316,8 +1380,8 @@ Prepared bindPrepared(
             || kind == CountKind::RawApproxDistinct || kind == CountKind::DecimalSum || kind == CountKind::SumInt)
             continue;
         const auto expected = kind == CountKind::Subtotal ? TypeIndex::Int64 : TypeIndex::UInt64;
-        verifyBinding(bound.output.getByPosition(bound.output_groups.size() + i).type->getTypeId() == expected,
-            "a COUNT value outside its native output type");
+        declineBinding(bound.output.getByPosition(bound.output_groups.size() + i).type->getTypeId() == expected,
+            "F22", "a COUNT value outside its native output type");
     }
     // The native output header uses native input slots. The bridge receives
     // only group keys and aggregate arguments, in its own dense slot order.
@@ -1334,7 +1398,7 @@ Prepared bindPrepared(
             return slot;
         const auto & field = input.getByPosition(native_slot);
         const auto type = nativeType(field.type, collation);
-        verifyBinding(type.has_value(), "a native input type without a bound Arrow carrier");
+        declineBinding(type.has_value(), "F22", "a native input type without a bound Arrow carrier");
         slot = bound.fields.size();
         if (prehashed)
             bound.prehashed_input.push_back(slot);
@@ -1366,6 +1430,106 @@ Prepared bindPrepared(
     return bound;
 }
 
+// A fragment constructor runs before its route is committed, so take its
+// failure now. A capability the bridge declines (FailureKind::Decline) runs
+// the aggregate natively; a request that broke the bridge contract is an
+// internal error. Any other reason is returned for the caller to report once
+// the route is committed, as before; the host's own error (such as a quota
+// refusal) wins over the bridge's classification.
+std::optional<std::string> takeInitializationFailure(int status, bool host_error, const char * phase)
+{
+    if (status == 0 || status == 1)
+        return {};
+    auto failure = TiForthBridge::takeClassifiedFailure();
+    if (!failure)
+        return {};
+    if (!host_error && failure->kind == TiForthBridge::FailureKind::Decline)
+        throw BindingDecline(
+            "F25",
+            "tiforth_aggregate_decline",
+            failure->reason.empty() ? "the bridge declined a construction whose reason could not be copied"
+                                    : failure->reason);
+    if (!host_error && failure->kind == TiForthBridge::FailureKind::Mismatch)
+        throw std::logic_error(
+            "internal error: TiForth aggregate bridge contract mismatch at " + std::string(phase) + ": "
+            + failure->reason);
+    return std::move(failure->reason);
+}
+
+// Record a decline found before the route was committed. The aggregate runs
+// natively, and its route record carries the inventory code and the cause
+// (RouteLog.cpp, routes.md).
+void declineRoute(
+    Run & run, const Context & ctx, const LoggerPtr & log, const String & executor_id, const BindingDecline & decline)
+{
+    const auto cause = TiForthBound::declineCause(decline.source, decline.text);
+    TiForthBound::declineStage(ctx, executor_id, decline.source, decline.text, decline.code);
+    ++run.native_aggregates;
+    run.native_aggregate_ids.push_back(executor_id);
+    run.declines.push_back({executor_id, decline.code, cause});
+    Json record;
+    record.set("host", "tiflash");
+    record.set("stmt", TiForthBound::routeStatement(ctx));
+    record.set("plan_id", executor_id);
+    record.set("operator", "Aggregation");
+    record.set("switch", "on");
+    record.set("reason", decline.code);
+    record.set("cause", cause);
+    std::ostringstream line;
+    record.stringify(line);
+    LOG_INFO(log, "TiForth executor decline {}", line.str());
+}
+
+// TiForth binds no spill service for a native aggregate that may spill.
+bool spillRequested(const Context & ctx)
+{
+    const auto & settings = ctx.getSettingsRef();
+    return settings.max_bytes_before_external_group_by != 0 || settings.auto_memory_revoke_trigger_threshold.get() > 0
+        || ctx.getDAGContext()->isInAutoSpillMode();
+}
+
+struct StartedTransforms
+{
+    std::vector<TransformLane> lanes;
+    // The first lane whose construction failed for a reason reported once
+    // the route is committed.
+    int status = 0;
+    std::optional<std::string> reason;
+    std::shared_ptr<Audit> audit;
+};
+
+// Construct every lane's local fragment before the transform's route is
+// committed. The zone and the plan's descriptors are borrowed only here.
+StartedTransforms startTransforms(
+    const Context & ctx, PipelineExecutorContext & exec, const Prepared & plan, CountExecution execution, bool final,
+    size_t lanes)
+{
+    StartedTransforms started;
+    const auto zone = bindZone(ctx, plan);
+    started.lanes.resize(lanes);
+    for (auto & lane : started.lanes)
+    {
+        const auto & tracker = exec.getMemoryTracker();
+        auto origin = std::make_unique<Origin>(tracker, lane.audit, exec, false);
+        CountFragment * fragment = nullptr;
+        const auto status = scheduled_count_new(
+            {origin.release(), allocate, release, dropOrigin}, ctx.getSettingsRef().max_block_size,
+            plan.fields.data(), plan.fields.size(), plan.groups.data(), plan.groups.size(),
+            plan.output_groups.data(), plan.output_groups.size(), plan.calls.data(), plan.calls.size(),
+            zone.get(), execution, final, cancelled, &fragment);
+        lane.fragment.reset(fragment);
+        if (status != 0)
+        {
+            started.reason
+                = takeInitializationFailure(status, static_cast<bool>(lane.audit->error), "transform initialization");
+            started.status = status;
+            started.audit = lane.audit;
+            break;
+        }
+    }
+    return started;
+}
+
 bool installBuild(
     Run * run, const Context & ctx, PipelineExecutorContext & exec, PipelineExecGroupBuilder & group,
     const LoggerPtr & log, const String & executor_id, const AggregateContext * aggregate,
@@ -1377,7 +1541,6 @@ bool installBuild(
     if (!run || &run->ctx != &ctx)
         return false;
     require(!run->exec, "duplicate physical aggregate binding");
-    run->exec = &exec;
 #ifdef TIFORTH_COUNT_GTEST_ACCOUNT
     run->mock_scan_buffer_bytes = observeMockScan(*group.getCurBuilder(0).source_op, run->mock_scan_page_rows);
     if (run->mock_scan_page_rows)
@@ -1385,6 +1548,8 @@ bool installBuild(
         auto tracker = ctx.getProcessListElement()->getMemoryTrackerPtr();
         tracker->setLimit(tracker->getLimit() + run->mock_scan_buffer_bytes);
     }
+    if (run->planner_call_names)
+        aggregate_call_names = &*run->planner_call_names;
 #endif
     if (run->traced)
     {
@@ -1396,83 +1561,124 @@ bool installBuild(
     }
     if (!run->enabled)
     {
+        run->exec = &exec;
         ++run->native_aggregates;
         run->native_aggregate_ids.push_back(executor_id);
         return false;
     }
     const auto & agg = originalAggregation(ctx, executor_id);
-    run->route = Route::Unsupported;
-    ++run->bind_attempts;
-    run->bound_executor_id = executor_id;
-    run->submitted_aggregations.push_back(agg.SerializeAsString());
     const size_t build_lanes = group.concurrency();
     bool parallel = false;
 #ifdef TIFORTH_SERVER_ADAPTER
     parallel = build_lanes > 1 && !run->traced;
 #endif
-    const bool spill = ctx.getSettingsRef().max_bytes_before_external_group_by != 0
-        || ctx.getSettingsRef().auto_memory_revoke_trigger_threshold.get() > 0
-        || ctx.getDAGContext()->isInAutoSpillMode();
-    if (spill || (!parallel && build_lanes != 1))
+    // Prepare and construct the native aggregate before committing its route.
+    // A decline up to the commit leaves this Run unbound: the aggregate runs
+    // natively, and finishBuild and bindResult find no bound executor.
+    std::optional<Prepared> plan;
+    FragmentPtr fragment{nullptr, scheduled_count_drop};
+#ifdef TIFORTH_SERVER_ADAPTER
+    std::shared_ptr<ParallelCountOrigin> parallel_origin;
+    std::unique_ptr<ParallelCountFragment, decltype(&scheduled_count_parallel_drop)> parallel_fragment{
+        nullptr,
+        scheduled_count_parallel_drop};
+    size_t parallel_outputs = 0;
+#endif
+    int status = 0;
+    std::optional<std::string> failure;
+    try
     {
-        Json rejection;
-        rejection.set("host", "tiflash");
-        rejection.set("stmt", TiForthBound::routeStatement(ctx));
-        rejection.set("plan_id", executor_id);
-        rejection.set("operator", "Aggregation");
-        rejection.set("switch", "on");
-        rejection.set("reason", spill ? "F21" : "F19");
-        rejection.set("code", 1235);
-        std::ostringstream line;
-        rejection.stringify(line);
-        LOG_WARNING(log, "TiForth executor rejection {}", line.str());
-        verifyBinding(
-            false,
-            spill ? "native aggregation spill without a bound spill service"
-                  : "a native concurrency that requires multiple build lanes");
+        declineBinding(!spillRequested(ctx), "F21", "native aggregation spill without a bound spill service");
+        declineBinding(parallel || build_lanes == 1, "F19", "a native concurrency that requires multiple build lanes");
+        plan.emplace(bindPrepared(ctx, agg, CountExecution::Breaker, final, original_input, input_header,
+            keys, aggregates, collators, key_ref_agg_func, agg_func_ref_key, aggregate_call_names));
+        const auto zone = bindZone(ctx, *plan);
+#ifdef TIFORTH_SERVER_ADAPTER
+        if (parallel)
+        {
+            parallel_origin = std::shared_ptr<ParallelCountOrigin>(
+                new ParallelCountOrigin(exec, log, build_lanes),
+                releaseParallelOrigin);
+            // Keep an owner in C++ through initialization so a Rust bind error
+            // can still propagate the originating tracker exception.
+            auto * owner = new std::shared_ptr<ParallelCountOrigin>(parallel_origin);
+            ParallelCountFragment * started = nullptr;
+            status = scheduled_count_parallel_new(
+                {owner, allocateParallel, releaseParallel, dropParallelHandle},
+                ctx.getSettingsRef().max_block_size,
+                plan->fields.data(),
+                plan->fields.size(),
+                plan->groups.data(),
+                plan->groups.size(),
+                plan->output_groups.data(),
+                plan->output_groups.size(),
+                plan->calls.data(),
+                plan->calls.size(),
+                zone.get(),
+                final,
+                build_lanes,
+                build_lanes,
+                cancelledParallel,
+                &started,
+                &parallel_outputs);
+            parallel_fragment.reset(started);
+            failure = takeInitializationFailure(
+                status, static_cast<bool>(parallelError(*parallel_origin)), "initialization");
+        }
+        else
+#endif
+        {
+            const auto & tracker = exec.getMemoryTracker();
+            auto origin = std::make_unique<Origin>(tracker, run->audit, exec, run->retain_page != 0);
+            CountFragment * started = nullptr;
+            status = scheduled_count_new(
+                {origin.release(), allocate, release, dropOrigin},
+                ctx.getSettingsRef().max_block_size,
+                plan->fields.data(),
+                plan->fields.size(),
+                plan->groups.data(),
+                plan->groups.size(),
+                plan->output_groups.data(),
+                plan->output_groups.size(),
+                plan->calls.data(),
+                plan->calls.size(),
+                zone.get(),
+                CountExecution::Breaker,
+                final,
+                cancelled,
+                &started);
+            fragment.reset(started);
+            failure = takeInitializationFailure(status, static_cast<bool>(run->audit->error), "build initialization");
+        }
     }
-    auto plan = bindPrepared(ctx, agg, CountExecution::Breaker, final, original_input, input_header,
-        keys, aggregates, collators, key_ref_agg_func, agg_func_ref_key, aggregate_call_names);
-    const auto zone = bindZone(ctx, plan);
-    run->aggregate_header = std::move(plan.output);
-    run->input_names = std::move(plan.input);
-    run->prehashed_input = std::move(plan.prehashed_input);
-    run->scalar_count_layout = plan.groups.size() == 1 && plan.output_groups.size() == 1 && plan.calls.size() == 1
-        && removeNullable(input_header.getByName(run->input_names[plan.groups[0]]).type)->getTypeId() == TypeIndex::Int64;
+    catch (const BindingDecline & decline)
+    {
+        declineRoute(*run, ctx, log, executor_id, decline);
+        return false;
+    }
+
+    // Commit the route. Nothing from here on may decline (binding_gate.py).
+    run->exec = &exec;
+    run->route = Route::Unsupported;
+    ++run->bind_attempts;
+    run->bound_executor_id = executor_id;
+    run->submitted_aggregations.push_back(agg.SerializeAsString());
+    run->aggregate_header = std::move(plan->output);
+    run->input_names = std::move(plan->input);
+    run->prehashed_input = std::move(plan->prehashed_input);
+    run->scalar_count_layout = plan->groups.size() == 1 && plan->output_groups.size() == 1 && plan->calls.size() == 1
+        && removeNullable(input_header.getByName(run->input_names[plan->groups[0]]).type)->getTypeId() == TypeIndex::Int64;
     if (projected_key)
-        run->input_names[plan.groups.front()] = group.getCurrentHeader().getByPosition(*projected_key).name;
+        run->input_names[plan->groups.front()] = group.getCurrentHeader().getByPosition(*projected_key).name;
 #ifdef TIFORTH_SERVER_ADAPTER
     if (parallel)
     {
-        auto origin = std::shared_ptr<ParallelCountOrigin>(
-            new ParallelCountOrigin(exec, log, build_lanes),
-            releaseParallelOrigin);
         run->parallel_inputs = build_lanes;
-        // Keep an owner in C++ through initialization so a Rust bind error
-        // can still propagate the originating tracker exception.
-        auto * owner = new std::shared_ptr<ParallelCountOrigin>(origin);
-        run->parallel_origin = origin.get();
-        ParallelCountFragment * fragment = nullptr;
-        const auto status = scheduled_count_parallel_new(
-            {owner, allocateParallel, releaseParallel, dropParallelHandle},
-            ctx.getSettingsRef().max_block_size,
-            plan.fields.data(),
-            plan.fields.size(),
-            plan.groups.data(),
-            plan.groups.size(),
-            plan.output_groups.data(),
-            plan.output_groups.size(),
-            plan.calls.data(),
-            plan.calls.size(),
-            zone.get(),
-            final,
-            build_lanes,
-            build_lanes,
-            cancelledParallel,
-            &fragment,
-            &run->parallel_outputs);
-        run->parallel_fragment.reset(fragment);
-        checkParallel(*run, status, "initialization");
+        run->parallel_origin = parallel_origin.get();
+        run->parallel_fragment = std::move(parallel_fragment);
+        run->parallel_outputs = parallel_outputs;
+        if (status != 0)
+            failParallel(*run, status, "initialization", failure);
         require(run->parallel_fragment && run->parallel_outputs, "missing multi-lane HashAgg");
         run->route = Route::Selected;
         run->aggregate = aggregate;
@@ -1484,28 +1690,10 @@ bool installBuild(
         return true;
     }
 #endif
-    const auto & tracker = exec.getMemoryTracker();
-    auto origin = std::make_unique<Origin>(tracker, run->audit, exec, run->retain_page != 0);
-    CountFragment * fragment = nullptr;
-    const auto start_status = scheduled_count_new(
-        {origin.release(), allocate, release, dropOrigin},
-        ctx.getSettingsRef().max_block_size,
-        plan.fields.data(),
-        plan.fields.size(),
-        plan.groups.data(),
-        plan.groups.size(),
-        plan.output_groups.data(),
-        plan.output_groups.size(),
-        plan.calls.data(),
-        plan.calls.size(),
-        zone.get(),
-        CountExecution::Breaker,
-        final,
-        cancelled,
-        &fragment);
-    run->fragment.reset(fragment);
+    run->fragment = std::move(fragment);
     run->route = Route::Selected;
-    checkBridge(*run, start_status, "build initialization");
+    if (status != 0)
+        failBridge(*run, status, "build initialization", failure);
     require(static_cast<bool>(run->fragment), "missing bound HashAgg");
     run->aggregate = aggregate;
     run->folded_input_projection = projected_key.has_value();
@@ -1587,26 +1775,14 @@ bool bindBuild(
         input_header = group.getCurrentHeader();
     }
     AggregationInterpreterHelper::fillArgColumnNumbers(aggregates, input_header);
-    try
-    {
-        const bool selected = installBuild(
-            run, ctx, exec, group, log, executor_id, aggregate, original_input, input_header, keys, aggregates, collators,
-            key_ref_agg_func, agg_func_ref_key, final, projected_key, aggregate_call_names);
-        if (projected_key && !selected)
-            executeExpression(exec, group, actions, log);
-        return selected;
-    }
-    catch (const DB::Exception & error)
-    {
-        if (run && run->route == Route::Unsupported && error.code() == 1235)
-        {
-            run->core_rejection = new Json;
-            run->core_rejection->set("code", error.code());
-            run->core_rejection->set("sqlstate", "42000");
-            run->core_rejection->set("message", error.message());
-        }
-        throw;
-    }
+    // A declined binding returns false like any native route: the host then
+    // applies the projection it left unapplied.
+    const bool selected = installBuild(
+        run, ctx, exec, group, log, executor_id, aggregate, original_input, input_header, keys, aggregates, collators,
+        key_ref_agg_func, agg_func_ref_key, final, projected_key, aggregate_call_names);
+    if (projected_key && !selected)
+        executeExpression(exec, group, actions, log);
+    return selected;
 }
 
 bool bindTransform(
@@ -1634,6 +1810,27 @@ bool bindTransform(
         LOG_INFO(log, "TiForth F17: adapter does not bind Sum/FinalMode, executor {}", executor_id);
         return false;
     }
+    // Prepare and construct every lane before committing the route. A
+    // decline up to the commit runs this aggregate natively.
+    const auto execution = local ? CountExecution::Local : CountExecution::Streaming;
+    std::optional<Prepared> plan;
+    StartedTransforms started;
+    try
+    {
+        declineBinding(!local || !ctx.getDAGContext()->isInAutoSpillMode(),
+            "F21", "local native automatic spill without a bound spill service");
+        plan.emplace(bindPrepared(ctx, original, execution, final, original_input, input,
+            keys, aggregates, collators, key_ref_agg_func, agg_func_ref_key, aggregate_call_names));
+        started = startTransforms(ctx, exec, *plan, execution, final, group.concurrency());
+    }
+    catch (const BindingDecline & decline)
+    {
+        std::lock_guard lock(run->branches_mutex);
+        declineRoute(*run, ctx, log, executor_id, decline);
+        return false;
+    }
+
+    // Commit the route. Nothing from here on may decline (binding_gate.py).
     if (query)
     {
         auto transform = std::make_unique<Run>(ctx, true, false, 0);
@@ -1641,21 +1838,21 @@ bool bindTransform(
         std::lock_guard lock(query->branches_mutex);
         query->transforms.push_back(std::move(transform));
     }
-    verifyBinding(!local || !ctx.getDAGContext()->isInAutoSpillMode(),
-        "local native automatic spill without a bound spill service");
-    const auto execution = local ? CountExecution::Local : CountExecution::Streaming;
-    const auto plan = bindPrepared(ctx, original, execution, final, original_input, input,
-        keys, aggregates, collators, key_ref_agg_func, agg_func_ref_key, aggregate_call_names);
-    const auto zone = bindZone(ctx, plan);
     run->exec = &exec;
     run->route = Route::Selected;
     ++run->bind_attempts;
     run->bound_executor_id = executor_id;
     run->submitted_aggregations.push_back(original.SerializeAsString());
+    if (started.status != 0)
+    {
+        started.audit->failure_phase = "transform initialization";
+        failBridge(*started.audit, started.status, "transform initialization", started.reason);
+    }
+    size_t lane = 0;
     group.transform([&](auto & builder) {
         builder.appendTransformOp(std::make_unique<AggregateTransform>(exec, log->identifier(), ctx,
-            plan.output, plan.input, plan.fields, plan.groups, plan.output_groups, plan.prehashed_input, plan.calls,
-            zone.get(), execution, final));
+            plan->output, plan->input, plan->prehashed_input, std::move(started.lanes.at(lane++)), execution,
+            plan->groups.empty()));
         ++run->pipe_transforms;
     });
     return true;

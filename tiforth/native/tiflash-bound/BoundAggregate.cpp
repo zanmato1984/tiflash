@@ -39,12 +39,8 @@ void AggregateRegistration::observe(Observation & audit)
         audit.eof += run.seals;
         for (const auto & submitted : run.submitted_aggregations)
             audit.plans.push_back(submitted);
-        if (run.core_rejection)
-            audit.failure
-                = {run.core_rejection->getValue<UInt16>("code"),
-                   run.core_rejection->getValue<String>("sqlstate"),
-                   "tiforth_operator",
-                   run.core_rejection->getValue<String>("message")};
+        // A binding decline is recorded on its stage when it happens
+        // (declineStage), so the route record reads it while planning.
     };
     record(state->run);
     for (const auto & [_, child] : state->run.branches)

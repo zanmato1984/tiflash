@@ -700,6 +700,13 @@ std::optional<RouteDecision> routeDecision(const Context & ctx, const String & i
             ? String{}
             : declineCause(recorded.decline_source, recorded.catalog_decline)};
 }
+void declineStage(const Context & ctx, const String & id, const String & source, const String & text, const char * inventory)
+{
+    std::lock_guard lock(registration_mutex);
+    if (const auto it = registered.find(&ctx); it != registered.end())
+        it->second.audit->recordStage(
+            id, {.submissions = 1, .catalog_decline = text, .decline_source = source, .native_reason = inventory});
+}
 String declineCause(const String & source, const String & text)
 {
     String cause = source + ": " + text;
