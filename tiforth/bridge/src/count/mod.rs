@@ -42,7 +42,7 @@ use tiforth_memory::{HostMemory, MemoryError};
 use tiforth_operator::{
     aggregate::{AggregateError, AggregateErrorKind},
     batch_rows::materialize,
-    hash_agg::{HashAgg, HashAggColumn, HashAggOutput, HashAggPlan},
+    hash_agg::{HashAgg, HashAggColumn, HashAggOutput, HashAggPlan, HashAggRoute, HashAggShape},
     scalar_agg::{ScalarAgg, ScalarAggEmptyInput, ScalarAggPlan},
 };
 use tiforth_pipeline::types::Batch;
@@ -648,6 +648,21 @@ unsafe fn bind_count(
             .map_err(phase_step)?;
         (CountOperator::Breaker(sink), outputs)
     } else {
+        let route = match execution {
+            0 => HashAggRoute::Resident,
+            1 => HashAggRoute::Local,
+            2 => HashAggRoute::ForceStreaming,
+            _ => unreachable!("execution was checked before binding"),
+        };
+        let shape = HashAggShape {
+            route,
+            merge_tasks: if route == HashAggRoute::Resident {
+                merge_lanes
+            } else {
+                NonZeroUsize::MIN
+            },
+            ..HashAggShape::resident(input_lanes)
+        };
         let bound = HashAgg::bind(
             schema.clone(),
             logical,
@@ -658,14 +673,13 @@ unsafe fn bind_count(
             },
             zone.ok_or(Error::InvalidInput("missing grouping time zone"))?
                 .0,
-            input_lanes,
+            shape,
             page_rows,
         )
         .map_err(plan_step)?;
         // The native execution mode: blocking, local or streaming.
         match execution {
             0 => {
-                let bound = bound.with_merge_tasks(merge_lanes);
                 let outputs = bound.output_tasks();
                 let sink = bound
                     .sink_with_cancel::<Types>(memory.clone(), check)

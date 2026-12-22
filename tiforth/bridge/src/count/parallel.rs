@@ -281,7 +281,7 @@ mod tests {
     };
     use tiforth_memory::{HostMemory, SystemAllocator};
     use tiforth_operator::{
-        hash_agg::{HashAgg, HashAggColumn, HashAggOutput, HashAggPlan},
+        hash_agg::{HashAgg, HashAggColumn, HashAggOutput, HashAggPlan, HashAggShape},
         scalar_agg::{ScalarAgg, ScalarAggPlan},
     };
     use tiforth_types::{LogicalField, LogicalSchema, SqlKind, SqlType};
@@ -335,11 +335,13 @@ mod tests {
                     ],
                 },
                 CivilTimeZone::UTC,
-                inputs,
+                HashAggShape {
+                    merge_tasks: inputs,
+                    ..HashAggShape::resident(inputs)
+                },
                 NonZeroUsize::MIN,
             )
-            .unwrap()
-            .with_merge_tasks(inputs);
+            .unwrap();
             (bound.sink(memory).unwrap(), inputs.get())
         } else {
             let bound = ScalarAgg::bind(
