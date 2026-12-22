@@ -294,6 +294,7 @@ impl SinkOperator<Types> for Terminals {
 
 struct NativeInput {
     schema: Arc<Schema>,
+    declared_output: Arc<arrays::DeclaredOutput>,
     fsp: Box<[u8]>,
     memory: HostMemory,
     fit_decimal_results: bool,
@@ -446,6 +447,7 @@ enum BoundCountPlan {
 
 struct BoundCount {
     schema: Arc<Schema>,
+    declared_output: Arc<arrays::DeclaredOutput>,
     fsp: Box<[u8]>,
     fit_decimal_results: bool,
     plan: BoundCountPlan,
@@ -499,6 +501,7 @@ impl BoundCount {
         Ok((
             NativeInput {
                 schema: self.schema,
+                declared_output: self.declared_output,
                 fsp: self.fsp,
                 memory,
                 fit_decimal_results: self.fit_decimal_results,
@@ -557,6 +560,7 @@ impl BoundCount {
                     lane,
                     NativeInput {
                         schema: self.schema.clone(),
+                        declared_output: self.declared_output.clone(),
                         fsp: self.fsp.clone(),
                         memory,
                         fit_decimal_results: self.fit_decimal_results,
@@ -735,7 +739,14 @@ unsafe fn bind_count(
         .map_err(AggregateError::from)?;
     let schema = Arc::new(Schema::new(
         (0..fields.len())
-            .map(|slot| logical.arrow_field(slot).map_err(AggregateError::from))
+            .map(|slot| {
+                logical
+                    .arrow_field(slot)
+                    .map(|field| {
+                        field.with_nullable(fields[slot].nullable || groups.contains(&slot))
+                    })
+                    .map_err(AggregateError::from)
+            })
             .collect::<Result<Vec<_>, _>>()?,
     ));
     // Bind each call alone first, so a call TiForth does not bind declines
@@ -792,7 +803,7 @@ unsafe fn bind_count(
             },
             ..HashAggShape::resident(input_lanes)
         };
-        let bound = HashAgg::bind(
+        let bound = HashAgg::bind_with_native_source_validity(
             schema.clone(),
             logical,
             HashAggPlan {
@@ -808,8 +819,16 @@ unsafe fn bind_count(
         .map_err(plan_step)?;
         BoundCountPlan::Hash(bound, route)
     };
+    let output_types = match &plan {
+        BoundCountPlan::Hash(bound, _) => bound.output_types(),
+        BoundCountPlan::Scalar(bound) => bound.output_types(),
+    };
+    let declared_output = Arc::new(arrays::DeclaredOutput::new(
+        output_types.iter().map(|field| field.nullable).collect(),
+    ));
     Ok(BoundCount {
         schema,
+        declared_output,
         fsp: input_fsp,
         fit_decimal_results,
         plan,
@@ -1114,6 +1133,14 @@ fn export_page(
     } else {
         batch
     };
+    let declared = input
+        .declared_output
+        .schema(batch.schema_ref())
+        .ok_or(Error::InvalidState("COUNT output width changed"))?;
+    let batch = Arc::new(
+        tiforth_types::slice_as_declared(declared, &batch, 0..batch.num_rows())
+            .map_err(|code| Error::Transport(format!("TiFlash result block: {code:?}")))?,
+    );
     let columns = batch
         .columns()
         .iter()
@@ -1764,6 +1791,7 @@ mod tests {
         )]));
         let input = NativeInput {
             schema: schema.clone(),
+            declared_output: Arc::new(arrays::DeclaredOutput::new(vec![false])),
             fsp: Box::new([0]),
             memory: HostMemory::new(Arc::new(SystemAllocator)),
             fit_decimal_results: false,

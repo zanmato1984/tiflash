@@ -13,7 +13,11 @@ use arrow_array::{
 };
 use arrow_buffer::{BooleanBuffer, Buffer, NullBuffer, OffsetBuffer, ScalarBuffer, i256};
 use arrow_schema::{DataType, Schema, SchemaRef, TimeUnit};
-use std::{ffi::c_void, ptr::NonNull, sync::Arc};
+use std::{
+    ffi::c_void,
+    ptr::NonNull,
+    sync::{Arc, OnceLock},
+};
 use tiforth_memory::{
     BitmapLayout, HostMemory, RetainedLayout, ScalarLayout, SiteId, freeze_allocation,
 };
@@ -478,6 +482,40 @@ pub struct Output {
     bit_offset: usize,
     valid_offset: usize,
 }
+
+/// Restore the host's output nullability on the fitted result layout. The
+/// declaration is shared by the lanes of one bound operator.
+pub(crate) struct DeclaredOutput {
+    nullable: Vec<bool>,
+    schema: OnceLock<SchemaRef>,
+}
+
+impl DeclaredOutput {
+    pub(crate) fn new(nullable: Vec<bool>) -> Self {
+        Self {
+            nullable,
+            schema: OnceLock::new(),
+        }
+    }
+
+    pub(crate) fn schema(&self, physical: &Schema) -> Option<&SchemaRef> {
+        if self.nullable.len() != physical.fields().len() {
+            return None;
+        }
+        Some(self.schema.get_or_init(|| {
+            Arc::new(Schema::new_with_metadata(
+                physical
+                    .fields()
+                    .iter()
+                    .zip(&self.nullable)
+                    .map(|(field, nullable)| field.as_ref().clone().with_nullable(*nullable))
+                    .collect::<Vec<_>>(),
+                physical.metadata().clone(),
+            ))
+        }))
+    }
+}
+
 /// Fit aggregate working decimals only when they leave TiForth. Internal
 /// grouping, merge and spill preserve the original state layout.
 pub(crate) fn fit_aggregate_decimals(

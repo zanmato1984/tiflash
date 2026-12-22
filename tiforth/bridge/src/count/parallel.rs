@@ -295,6 +295,11 @@ mod tests {
         let schema = Arc::new(Schema::new(vec![Field::new("key", DataType::Int64, false)]));
         let input = NativeInput {
             schema: schema.clone(),
+            declared_output: Arc::new(crate::arrays::DeclaredOutput::new(if keyed {
+                vec![false, false]
+            } else {
+                vec![false]
+            })),
             fsp: Box::new([0]),
             memory: memory.clone(),
             fit_decimal_results: false,
