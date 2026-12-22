@@ -1824,6 +1824,32 @@ mod tests {
     }
 
     #[test]
+    fn an_empty_scalar_aggregate_fails_at_plan_binding() {
+        let declarations = NativeCountPlan {
+            result_page_rows: 1,
+            input: std::ptr::null(),
+            input_width: 0,
+            groups: std::ptr::null(),
+            group_count: 0,
+            output_groups: std::ptr::null(),
+            output_group_count: 0,
+            calls: std::ptr::null(),
+            call_count: 0,
+            zone: std::ptr::null(),
+            execution: 0,
+            final_agg: false,
+        };
+        let mut plan = std::ptr::null_mut();
+        let status = unsafe { scheduled_count_bind(&declarations, &mut plan) };
+        assert_eq!(status, FAILED);
+        assert!(plan.is_null());
+        assert_failed_as(
+            FailureKind::Mismatch,
+            "scheduled COUNT: HashAgg: ScalarAgg requires aggregate calls",
+        );
+    }
+
+    #[test]
     fn a_failed_count_call_leaves_its_reason() {
         let calls = [count_test_call(0, &[])];
         let status = unsafe {
