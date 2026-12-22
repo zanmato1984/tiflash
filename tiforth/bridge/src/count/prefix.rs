@@ -1,12 +1,17 @@
 //! Expression pipes and the column view feeding a scheduled aggregate.
 
-use std::{ffi::c_void, sync::Arc};
+use std::{convert::Infallible, ffi::c_void, sync::Arc};
 
-use arrow_schema::SchemaRef;
+use arrow_array::{Array, ArrayRef, BooleanArray, PrimitiveArray, StructArray, UInt64Array};
+use arrow_schema::{DataType, Field, Schema, SchemaRef};
 use broken_pipeline::{OpOutput, PipeOperator, SharedPipeOp, TaskContext};
 use tiforth_functions::scalar::{ConditionLevel, KernelError};
+use tiforth_memory::{HostMemory, ScalarLayout, SiteId};
 use tiforth_operator::expression_program::ProgramError;
-use tiforth_types::{record_batch_with_source_validity, statement::ReportedCondition};
+use tiforth_types::{
+    IntegerStorage, IntegerWord, SqlKind, SqlType, record_batch_with_source_validity,
+    statement::ReportedCondition, with_integer_storage,
+};
 
 use super::{Batch, BoundCount, Error, NativeInput, Types};
 use crate::{bound, native_error::slice};
@@ -74,16 +79,7 @@ pub unsafe extern "C" fn scheduled_count_prefix_matches(
         let Ok(output) = (unsafe { bound::prefix_output_schema(output) }) else {
             return false;
         };
-        width == count.schema.fields().len()
-            && slots
-                .iter()
-                .zip(count.schema.fields())
-                .all(|(&slot, expected)| {
-                    output.fields().get(slot).is_some_and(|field| {
-                        field.data_type() == expected.data_type()
-                            && field.metadata() == expected.metadata()
-                    })
-                })
+        prefix_columns(&output, &count.schema, slots).is_ok()
     }))
     .unwrap_or(false)
 }
@@ -96,9 +92,12 @@ impl NativeCountPrefix {
     ) -> Result<Vec<SharedPipeOp<Types>>, Error> {
         let pipes = unsafe { slice(self.pipes, self.pipe_count)? };
         let slots = unsafe { slice(self.slots, self.width)? };
-        if slots.len() != input.schema.fields().len() {
-            return Err(Error::InvalidInput("wrong aggregate prefix width"));
-        }
+        let last = pipes
+            .last()
+            .ok_or(Error::InvalidInput("empty aggregate input prefix"))?;
+        let output = unsafe { bound::prefix_output_schema(last) }
+            .map_err(|failure| Error::Transport(failure.to_string()))?;
+        let columns = prefix_columns(&output, &input.schema, slots)?;
         let diagnostics = self.diagnostics;
         let mut prefix = unsafe {
             bound::input_prefix::<Types>(
@@ -111,18 +110,131 @@ impl NativeCountPrefix {
         .map_err(|failure| Error::Transport(failure.to_string()))?;
         prefix.pipes.push(Arc::new(AggregateInput {
             schema: std::mem::replace(&mut input.schema, prefix.schema),
-            slots: slots.into(),
+            columns,
+            memory: input.memory.clone(),
         }));
         input.fsp = prefix.fsp;
         Ok(prefix.pipes)
     }
 }
 
+/// Normalize the few expression carriers the native aggregate used to read
+/// through a host column of another layout. Layouts that already agree keep
+/// the original owner.
+enum Carrier {
+    Shared,
+    BooleanAsInteger(IntegerStorage),
+    PackedCivil,
+}
+
+impl Carrier {
+    fn plan(output: &Field, expected: &Field) -> Option<Self> {
+        if output.metadata() != expected.metadata() {
+            return None;
+        }
+        if output.data_type() == expected.data_type() {
+            return Some(Self::Shared);
+        }
+        if output.data_type() == &DataType::Boolean {
+            return IntegerStorage::from_data_type(expected.data_type())
+                .map(Self::BooleanAsInteger);
+        }
+        if expected.data_type() == &DataType::UInt64
+            && SqlType::new(SqlKind::Date)
+                .and_then(SqlType::arrow_data_type)
+                .is_ok_and(|civil| &civil == output.data_type())
+        {
+            return Some(Self::PackedCivil);
+        }
+        None
+    }
+
+    fn column(&self, source: &ArrayRef, memory: &HostMemory) -> Result<ArrayRef, Error> {
+        match self {
+            Self::Shared => Ok(source.clone()),
+            Self::BooleanAsInteger(storage) => {
+                let bits =
+                    source
+                        .as_any()
+                        .downcast_ref::<BooleanArray>()
+                        .ok_or(Error::InvalidState(
+                            "expected Boolean aggregate prefix column",
+                        ))?;
+                with_integer_storage!(*storage, T => widen_boolean::<T>(bits, memory))
+            }
+            Self::PackedCivil => {
+                let civil =
+                    source
+                        .as_any()
+                        .downcast_ref::<StructArray>()
+                        .ok_or(Error::InvalidState(
+                            "expected civil aggregate prefix column",
+                        ))?;
+                let packed = civil
+                    .column(0)
+                    .as_any()
+                    .downcast_ref::<UInt64Array>()
+                    .ok_or(Error::InvalidState(
+                        "expected packed aggregate prefix child",
+                    ))?;
+                Ok(Arc::new(UInt64Array::new(
+                    packed.values().clone(),
+                    civil.nulls().cloned(),
+                )))
+            }
+        }
+    }
+}
+
+/// The native Boolean export expands bits to integer zero or one. Do the
+/// same without a native column, preserving both the bitmap and its offset.
+fn widen_boolean<T: IntegerWord>(
+    source: &BooleanArray,
+    memory: &HostMemory,
+) -> Result<ArrayRef, Error> {
+    const BOOLEAN_PREFIX_SITE: SiteId = SiteId::host(0x5187);
+    let words = (0..source.len()).map(|row| {
+        Ok::<_, Infallible>(T::store(i64::from(
+            source.is_valid(row) && source.value(row),
+        )))
+    });
+    let (values, _) = ScalarLayout::<T::Native>::try_new(source.len(), 0)
+        .and_then(|layout| layout.try_collect(memory, BOOLEAN_PREFIX_SITE, words))
+        .map_err(Error::memory)?;
+    Ok(Arc::new(PrimitiveArray::<T>::new(
+        values.freeze(),
+        source.nulls().cloned(),
+    )))
+}
+
+fn prefix_columns(
+    output: &Schema,
+    aggregate: &Schema,
+    slots: &[usize],
+) -> Result<Box<[(usize, Carrier)]>, Error> {
+    if slots.len() != aggregate.fields().len() {
+        return Err(Error::InvalidInput("wrong aggregate prefix width"));
+    }
+    slots
+        .iter()
+        .zip(aggregate.fields())
+        .map(|(&slot, expected)| {
+            output
+                .fields()
+                .get(slot)
+                .and_then(|field| Carrier::plan(field, expected))
+                .map(|carrier| (slot, carrier))
+                .ok_or(Error::InvalidInput("incompatible aggregate prefix carrier"))
+        })
+        .collect()
+}
+
 /// Alias and order the already computed columns to the dense argument
-/// slots. This keeps both their array owners and the selected row positions.
+/// slots. This keeps the selected row positions and compatible owners.
 struct AggregateInput {
     schema: SchemaRef,
-    slots: Box<[usize]>,
+    columns: Box<[(usize, Carrier)]>,
+    memory: HostMemory,
 }
 
 impl PipeOperator<Types> for AggregateInput {
@@ -139,13 +251,14 @@ impl PipeOperator<Types> for AggregateInput {
         let input = input.ok_or(Error::InvalidState("missing aggregate prefix page"))?;
         let page = input.page();
         let columns = self
-            .slots
+            .columns
             .iter()
-            .map(|&slot| {
-                page.columns()
-                    .get(slot)
-                    .cloned()
-                    .ok_or(Error::InvalidState("aggregate prefix omitted a column"))
+            .map(|(slot, carrier)| {
+                let source = page
+                    .columns()
+                    .get(*slot)
+                    .ok_or(Error::InvalidState("aggregate prefix omitted a column"))?;
+                carrier.column(source, &self.memory)
             })
             .collect::<Result<Vec<_>, _>>()?;
         let page = record_batch_with_source_validity(&self.schema, columns, page.num_rows())?;
@@ -153,5 +266,34 @@ impl PipeOperator<Types> for AggregateInput {
             .with_page(Arc::new(page))
             .map_err(ProgramError::Layout)?;
         Ok(OpOutput::PipeEven(output))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use arrow_array::Int8Array;
+    use tiforth_memory::SystemAllocator;
+
+    use super::*;
+
+    #[test]
+    fn boolean_prefix_keeps_the_visible_validity_bits() {
+        let source: ArrayRef = Arc::new(BooleanArray::from(vec![
+            Some(false),
+            Some(true),
+            None,
+            Some(false),
+            Some(true),
+        ]));
+        let source = source.slice(1, 3);
+        let input = Field::new("boolean", DataType::Boolean, true);
+        let output = Field::new("argument", DataType::Int8, true);
+        let memory = HostMemory::new(Arc::new(SystemAllocator));
+        let result = Carrier::plan(&input, &output)
+            .unwrap()
+            .column(&source, &memory)
+            .unwrap();
+        let result = result.as_any().downcast_ref::<Int8Array>().unwrap();
+        assert_eq!(result.iter().collect::<Vec<_>>(), [Some(1), None, Some(0)]);
     }
 }

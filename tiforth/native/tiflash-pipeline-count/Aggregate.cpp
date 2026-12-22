@@ -1768,7 +1768,17 @@ std::optional<PreparedCount::Prefix> preparePrefix(
     const PhysicalPlanNodePtr & child,
     const ExpressionActionsPtr & actions)
 {
-    if (!aggregate.prehashed_input.empty() || !actions || (!actions->getActions().empty() && !isProjection(actions)))
+    if (!aggregate.prehashed_input.empty() || !actions)
+        return {};
+    // COUNT of a literal may leave its constant in the host's sample block
+    // even after binding has removed the argument slot. Such an unused
+    // constant has no evaluation effect. Actual aggregate inputs must still
+    // come from the preceding expression's output columns.
+    const auto position_only = [](const auto & action) {
+        return action.type == ExpressionAction::PROJECT || action.type == ExpressionAction::REMOVE_COLUMN
+            || action.type == ExpressionAction::COPY_COLUMN || action.type == ExpressionAction::ADD_COLUMN;
+    };
+    if (!std::all_of(actions->getActions().begin(), actions->getActions().end(), position_only))
         return {};
     auto expressions = TiForthBound::expressionInput(child);
     if (!expressions)
@@ -1789,7 +1799,12 @@ std::optional<PreparedCount::Prefix> preparePrefix(
     ColumnNumbers slots;
     slots.reserve(aggregate.input.size());
     for (const auto & name : aggregate.input)
-        slots.push_back(positions.at(projected.getByName(name).column.get()));
+    {
+        const auto found = positions.find(projected.getByName(name).column.get());
+        if (found == positions.end())
+            return {};
+        slots.push_back(found->second);
+    }
     if (!scheduled_count_prefix_matches(bound, &expressions->pipes.back(), slots.data(), slots.size()))
         return {};
 
