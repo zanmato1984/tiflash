@@ -213,14 +213,35 @@ fn import_decimal_intermediate(
             "non-DECIMAL intermediate declaration",
         ));
     };
-    let coefficients = decimal_coefficients(column, rows)?;
+    let coefficients = decimal_coefficients(column, rows)?
+        .iter()
+        .map(|word| i256::from_le_bytes(*word));
+    pack_decimal_intermediate(
+        coefficients,
+        nulls,
+        scale,
+        layout,
+        memory,
+        DECIMAL_IMPORT_SITE,
+    )
+}
+
+pub(crate) fn pack_decimal_intermediate(
+    coefficients: impl ExactSizeIterator<Item = i256>,
+    nulls: Option<NullBuffer>,
+    scale: u8,
+    layout: DecimalIntermediateLayout,
+    memory: &HostMemory,
+    site: SiteId,
+) -> Result<FixedSizeBinaryArray, NativeError> {
     let width = DecimalIntermediate::WIDTH;
-    let bytes = rows
+    let bytes = coefficients
+        .len()
         .checked_mul(width)
-        .ok_or_else(|| NativeError::transport("oversized native DECIMAL column"))?;
+        .ok_or_else(|| NativeError::transport("oversized DECIMAL column"))?;
     let allocation = RetainedLayout::new(bytes, 1, 0).map_err(NativeError::memory)?;
     let mut values = memory
-        .try_allocate(allocation, DECIMAL_IMPORT_SITE)
+        .try_allocate(allocation, site)
         .map_err(NativeError::memory)?;
     for (row, (destination, coefficient)) in values
         .as_mut_slice()
@@ -231,9 +252,8 @@ fn import_decimal_intermediate(
         if nulls.as_ref().is_some_and(|valid| !valid.is_valid(row)) {
             continue;
         }
-        let decimal =
-            DecimalIntermediate::from_fitted(i256::from_le_bytes(*coefficient), scale, layout)
-                .map_err(NativeError::transport)?;
+        let decimal = DecimalIntermediate::from_fitted(coefficient, scale, layout)
+            .map_err(NativeError::transport)?;
         destination.copy_from_slice(&decimal.encode());
     }
     FixedSizeBinaryArray::try_new(width as i32, freeze_allocation(values), nulls)

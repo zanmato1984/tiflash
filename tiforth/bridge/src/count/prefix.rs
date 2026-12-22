@@ -2,19 +2,23 @@
 
 use std::{convert::Infallible, ffi::c_void, sync::Arc};
 
-use arrow_array::{Array, ArrayRef, BooleanArray, PrimitiveArray, StructArray, UInt64Array};
+use arrow_array::{
+    Array, ArrayRef, BooleanArray, Decimal128Array, Decimal256Array, PrimitiveArray, StructArray,
+    UInt64Array,
+};
+use arrow_buffer::i256;
 use arrow_schema::{DataType, Field, Schema, SchemaRef};
 use broken_pipeline::{OpOutput, PipeOperator, SharedPipeOp, TaskContext};
 use tiforth_functions::scalar::{ConditionLevel, KernelError};
 use tiforth_memory::{HostMemory, ScalarLayout, SiteId};
 use tiforth_operator::expression_program::ProgramError;
 use tiforth_types::{
-    IntegerStorage, IntegerWord, SqlKind, SqlType, record_batch_with_source_validity,
-    statement::ReportedCondition, with_integer_storage,
+    DecimalIntermediateLayout, IntegerStorage, IntegerWord, SqlKind, SqlType,
+    record_batch_with_source_validity, statement::ReportedCondition, with_integer_storage,
 };
 
 use super::{Batch, BoundCount, Error, NativeInput, Types};
-use crate::{bound, native_error::slice};
+use crate::{arrays::pack_decimal_intermediate, bound, native_error::slice};
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -125,10 +129,22 @@ enum Carrier {
     Shared,
     BooleanAsInteger(IntegerStorage),
     PackedCivil,
+    DecimalIntermediate {
+        scale: u8,
+        layout: DecimalIntermediateLayout,
+    },
 }
 
 impl Carrier {
     fn plan(output: &Field, expected: &Field) -> Option<Self> {
+        if let Ok(Some((layout, ty))) = DecimalIntermediateLayout::from_arrow_field(expected)
+            && let SqlKind::Decimal { scale, .. } = ty.kind
+        {
+            let fitted = ty.arrow_field(output.name(), output.is_nullable()).ok()?;
+            if *output == fitted {
+                return Some(Self::DecimalIntermediate { scale, layout });
+            }
+        }
         if output.metadata() != expected.metadata() {
             return None;
         }
@@ -181,6 +197,35 @@ impl Carrier {
                     packed.values().clone(),
                     civil.nulls().cloned(),
                 )))
+            }
+            Self::DecimalIntermediate { scale, layout } => {
+                const DECIMAL_PREFIX_SITE: SiteId = SiteId::host(0x5188);
+                let nulls = source.nulls().cloned();
+                let packed = if let Some(values) = source.as_any().downcast_ref::<Decimal128Array>()
+                {
+                    pack_decimal_intermediate(
+                        values.values().iter().copied().map(i256::from_i128),
+                        nulls,
+                        *scale,
+                        *layout,
+                        memory,
+                        DECIMAL_PREFIX_SITE,
+                    )
+                } else if let Some(values) = source.as_any().downcast_ref::<Decimal256Array>() {
+                    pack_decimal_intermediate(
+                        values.values().iter().copied(),
+                        nulls,
+                        *scale,
+                        *layout,
+                        memory,
+                        DECIMAL_PREFIX_SITE,
+                    )
+                } else {
+                    return Err(Error::InvalidState(
+                        "expected fitted DECIMAL aggregate prefix column",
+                    ));
+                }?;
+                Ok(Arc::new(packed))
             }
         }
     }
@@ -271,9 +316,10 @@ impl PipeOperator<Types> for AggregateInput {
 
 #[cfg(test)]
 mod tests {
-    use arrow_array::{Int8Array, UInt8Array};
+    use arrow_array::{FixedSizeBinaryArray, Int8Array, UInt8Array};
     use arrow_buffer::NullBuffer;
     use tiforth_memory::SystemAllocator;
+    use tiforth_types::DecimalIntermediate;
 
     use super::*;
 
@@ -335,5 +381,64 @@ mod tests {
             packed.iter().collect::<Vec<_>>(),
             [Some(20), None, Some(40)]
         );
+    }
+
+    #[test]
+    fn fitted_decimal_prefix_packs_visible_values_without_changing_scale() {
+        let wide = i256::from_i128(i128::MAX) * i256::from_i128(10);
+        let cases: [(u8, ArrayRef, i256); 2] = [
+            (
+                10,
+                Arc::new(
+                    Decimal128Array::from(vec![Some(10), Some(-123), None])
+                        .with_precision_and_scale(10, 2)
+                        .unwrap(),
+                ),
+                i256::from_i128(-123),
+            ),
+            (
+                50,
+                Arc::new(
+                    Decimal256Array::from(vec![Some(i256::ONE), Some(wide), None])
+                        .with_precision_and_scale(50, 2)
+                        .unwrap(),
+                ),
+                wide,
+            ),
+        ];
+        let memory = HostMemory::new(Arc::new(SystemAllocator));
+        let layout = DecimalIntermediateLayout::Words;
+        for (precision, array, coefficient) in cases {
+            let ty = SqlType::new(SqlKind::Decimal {
+                precision,
+                scale: 2,
+            })
+            .unwrap();
+            let input = ty.arrow_field("projection", true).unwrap();
+            let output = layout.arrow_field("sum_argument", true, ty).unwrap();
+            let words = Carrier::plan(&input, &output)
+                .unwrap()
+                .column(&array.slice(1, 2), &memory)
+                .unwrap();
+            let words = words
+                .as_any()
+                .downcast_ref::<FixedSizeBinaryArray>()
+                .unwrap();
+            let value = DecimalIntermediate::decode(words.value(0), layout).unwrap();
+            assert_eq!(value.coefficient().unwrap(), coefficient);
+            assert_eq!(value.words().unwrap().3, 2);
+            assert_eq!(words.len(), 2);
+            assert!(words.is_null(1));
+
+            let different_scale = SqlType::new(SqlKind::Decimal {
+                precision,
+                scale: 3,
+            })
+            .unwrap();
+            let other = layout
+                .arrow_field("different", true, different_scale)
+                .unwrap();
+            assert!(Carrier::plan(&input, &other).is_none());
+        }
     }
 }
