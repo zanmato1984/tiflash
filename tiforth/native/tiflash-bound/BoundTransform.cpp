@@ -22,6 +22,21 @@ bool bit(const uint8_t * p, size_t n)
 { return p[n / 8] & (1 << (n % 8)); }
 using RunPtr = std::shared_ptr<BoundFlashRun>;
 
+#ifndef TIFORTH_SERVER_ADAPTER
+// Keep a named capture point for the classic fixture's binary inventory.
+[[gnu::noinline]] void captureFixtureCondition(
+    Observation & audit,
+    bool warning,
+    uint16_t code,
+    const char * sqlstate,
+    const char * msg,
+    size_t n)
+{
+    std::lock_guard lock(audit.failure_mutex);
+    audit.fixture_conditions->push_back({warning, code, String(sqlstate, 5), String(msg, n)});
+}
+#endif
+
 class Transform final
     : public TransformOp
     , public Metered
@@ -344,10 +359,10 @@ private:
         auto & self = *static_cast<Transform *>(raw);
         try
         {
-            {
-                std::lock_guard lock(self.audit.failure_mutex);
-                self.audit.conditions.push_back({warning, code, String(sqlstate, 5), String(msg, n)});
-            }
+#ifndef TIFORTH_SERVER_ADAPTER
+            if (self.audit.fixture_conditions)
+                captureFixtureCondition(self.audit, warning, code, sqlstate, msg, n);
+#endif
             if (warning)
             {
                 tipb::Error condition;
