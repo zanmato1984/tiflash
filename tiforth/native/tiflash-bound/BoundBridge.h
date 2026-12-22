@@ -142,10 +142,20 @@ struct BoundFlashWarningBudget
 {
     size_t slots, max_rows;
 };
-struct BoundFlashTask;
-BoundFlashTask * tiflash_start_plan(
-    const BoundFlashPlan *, const BoundFlashWarningBudget *, FlashMemory, BoundFlashSink, BoundFlashMessage);
+struct BoundFlashLane
+{
+    FlashMemory memory;
+    BoundFlashSink sink;
+};
+struct BoundFlashRun;
+// Transfers the lane memory leases. The host keeps each sink live while it drives its lane.
+BoundFlashRun * tiflash_start_plan(
+    const BoundFlashPlan *,
+    const BoundFlashWarningBudget *,
+    const BoundFlashLane *,
+    size_t lane_count,
+    BoundFlashMessage);
 // Non-null page transfers its owner regardless of outcome. A null page signals EOF.
-int tiflash_push_plan(BoundFlashTask *, const BoundFlashPage *, BoundFlashMessage);
-void tiflash_drop_task(BoundFlashTask *);
+int tiflash_push_plan(const BoundFlashRun *, size_t task, const BoundFlashPage *, BoundFlashMessage);
+void tiflash_drop_plan_run(BoundFlashRun *);
 }
