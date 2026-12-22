@@ -571,7 +571,23 @@ mod tests {
             None,
             4,
         )];
-        let output = stream::execute_fragment(&[&first, &next], &columns, values.len()).unwrap();
+        let output = stream::execute_fragment(
+            &[
+                stream::PlannedPipe {
+                    plan: &first,
+                    budget: None,
+                    inputs: None,
+                },
+                stream::PlannedPipe {
+                    plan: &next,
+                    budget: None,
+                    inputs: None,
+                },
+            ],
+            &columns,
+            values.len(),
+        )
+        .unwrap();
         assert_eq!(output, [(0, written(&[Some(3), Some(-4), Some(7)]))]);
     }
 
@@ -585,8 +601,63 @@ mod tests {
         let values = [7_i64, 99];
         let nulls = [0, 1];
         let columns = [crate::arrays::testing::bigints(&values, Some(&nulls))];
-        let output = stream::execute_fragment(&[&first, &next], &columns, 2).unwrap();
+        let output = stream::execute_fragment(
+            &[
+                stream::PlannedPipe {
+                    plan: &first,
+                    budget: None,
+                    inputs: None,
+                },
+                stream::PlannedPipe {
+                    plan: &next,
+                    budget: None,
+                    inputs: None,
+                },
+            ],
+            &columns,
+            2,
+        )
+        .unwrap();
         assert_eq!(output, [(0, written(&[Some(7)]))]);
+    }
+
+    #[test]
+    fn fragment_prunes_column_slots_and_keeps_survivor_rows() {
+        let field = bigint(0);
+        let predicate = [node(field, COLUMN, 0, S::UNSPECIFIED, &[])];
+        let first = unsafe { bind(&[field, field], &predicate, &[0], true, &dag()) }.unwrap();
+        let reference = unsafe { bind(&[field], &predicate, &[0], false, &dag()) }.unwrap();
+        let literal = [node(field, INT64, 7, S::UNSPECIFIED, &[])];
+        let constant = unsafe { bind(&[], &literal, &[0], false, &dag()) }.unwrap();
+        let flags = [1_i64, 0, 1];
+        let values = [9_i64, 88, 23];
+        let columns = [
+            crate::arrays::testing::bigints(&flags, None),
+            crate::arrays::testing::bigints(&values, None),
+        ];
+        for (plan, kept, expected) in [
+            (&reference, &[1][..], [Some(9), Some(23)]),
+            (&constant, &[][..], [Some(7), Some(7)]),
+        ] {
+            let output = stream::execute_fragment(
+                &[
+                    stream::PlannedPipe {
+                        plan: &first,
+                        budget: None,
+                        inputs: None,
+                    },
+                    stream::PlannedPipe {
+                        plan,
+                        budget: None,
+                        inputs: Some(kept),
+                    },
+                ],
+                &columns,
+                flags.len(),
+            )
+            .unwrap();
+            assert_eq!(output, [(0, written(&expected))]);
+        }
     }
 
     #[test]

@@ -127,6 +127,35 @@ struct Encoding
     std::deque<std::vector<size_t>> children;
     std::optional<UnknownExprId> unknown;
 
+    // Keep referenced input slots in native order. All expressions and their
+    // result columns stay in the program, including those that report errors.
+    std::optional<std::vector<size_t>> pruneInputs()
+    {
+        std::vector<bool> used(fields.size());
+        for (const auto & expr : exprs)
+            if (expr.tag == 0)
+                used[expr.number] = true;
+        if (std::all_of(used.begin(), used.end(), [](bool keep) { return keep; }))
+            return {};
+
+        std::vector<size_t> inputs;
+        std::vector<size_t> remap(fields.size());
+        std::vector<BoundFlashType> compact;
+        for (size_t slot = 0; slot < fields.size(); ++slot)
+        {
+            if (!used[slot])
+                continue;
+            remap[slot] = inputs.size();
+            inputs.push_back(slot);
+            compact.push_back(fields[slot]);
+        }
+        for (auto & expr : exprs)
+            if (expr.tag == 0)
+                expr.number = remap[expr.number];
+        fields = std::move(compact);
+        return inputs;
+    }
+
     std::optional<size_t> add(const tipb::Expr & e)
     {
         auto & args = children.emplace_back();
@@ -344,6 +373,7 @@ public:
         const PhysicalPlanNodePtr & child_,
         Block output,
         PlanPtr plan_,
+        std::optional<std::vector<size_t>> input_slots_,
         bool filter_,
         Observation & observation_)
         : PhysicalUnary(
@@ -355,12 +385,20 @@ public:
               child_)
         , sample(std::move(output))
         , plan(std::move(plan_))
+        , input_slots(std::move(input_slots_))
         , is_filter(filter_)
         , carries_row_count(!sample.columns())
         , observation(observation_)
     {
-        for (const auto & f : child->getSchema())
-            input_names.emplace_back(f.name);
+        if (input_slots)
+        {
+            const auto & schema = child->getSchema();
+            for (const auto slot : *input_slots)
+                input_names.emplace_back(schema[slot].name);
+        }
+        else
+            for (const auto & field : child->getSchema())
+                input_names.emplace_back(field.name);
         // A TiFlash Block with no columns signals EOF. Keep an internal
         // column for row counts without advertising it as a logical field.
         if (carries_row_count)
@@ -449,7 +487,10 @@ public:
     void finalizeImpl(const Names & required) override
     {
         FinalizeHelper::checkSampleBlockContainsParentRequire(sample, required);
-        child->finalize(input_names);
+        if (input_names.empty() && child->getSampleBlock().columns())
+            child->finalize({child->getSampleBlock().getByPosition(0).name});
+        else
+            child->finalize(input_names);
     }
 
 private:
@@ -470,7 +511,15 @@ private:
         std::vector<BoundFlashFragmentPipe> pipes;
         pipes.reserve(folded.size() + 1);
         const auto append = [&](const PhysicalBound & member) {
-            pipes.push_back({member.plan.get(), member.warning_budget ? &*member.warning_budget : nullptr});
+            // NativePage already uses the first program's selected input names.
+            const bool prune = !pipes.empty() && member.input_slots.has_value();
+            pipes.push_back({
+                member.plan.get(),
+                member.warning_budget ? &*member.warning_budget : nullptr,
+                prune ? member.input_slots->data() : nullptr,
+                prune ? member.input_slots->size() : 0,
+                prune,
+            });
         };
         for (const auto & member : folded)
             append(*member);
@@ -491,6 +540,7 @@ private:
     }
     Block sample;
     PlanPtr plan;
+    std::optional<std::vector<size_t>> input_slots;
     std::vector<std::shared_ptr<PhysicalBound>> folded;
     bool is_filter;
     bool carries_row_count;
@@ -612,6 +662,11 @@ PhysicalPlanNodePtr plan(
             return decline("host_result_type", e.message(), "F09");
         }
     }
+    std::optional<std::vector<size_t>> input_slots;
+#ifdef TIFORTH_SERVER_ADAPTER
+    if (!filter)
+        input_slots = encoded.pruneInputs();
+#endif
     Failure failure;
     auto handle = tiflash_bind_plan(
         encoded.fields.data(),
@@ -671,7 +726,8 @@ PhysicalPlanNodePtr plan(
             result.insert({std::move(column), type, name});
         }
     }
-    auto physical = std::make_shared<PhysicalBound>(id, req, child, std::move(result), std::move(bound), filter, *audit);
+    auto physical = std::make_shared<
+        PhysicalBound>(id, req, child, std::move(result), std::move(bound), std::move(input_slots), filter, *audit);
     if (full_read)
         physical->allowFullReadWarnings(*ctx.getDAGContext(), *full_read);
 #ifdef TIFORTH_SERVER_ADAPTER
