@@ -1,6 +1,7 @@
 #pragma once
 #include <Flash/Pipeline/Exec/PipelineExecBuilder.h>
 #include <Flash/Pipeline/Schedule/Events/Event.h>
+#include <Flash/Planner/PhysicalPlanNode.h>
 #include <Interpreters/Aggregator.h>
 #include <Interpreters/ExpressionActions.h>
 
@@ -28,17 +29,19 @@ struct Run;
 struct PreparedCount;
 std::shared_ptr<const PreparedCount> prepareAggregate(
     const Context &,
+    const String & executor_id,
     const tipb::Aggregation &,
     CountExecution,
     bool final,
-    const Block & original_input,
-    const Block & input,
+    const PhysicalPlanNodePtr & input,
+    const ExpressionActionsPtr & before_aggregate,
     const Names &,
     const AggregateDescriptions &,
     const std::unordered_map<String, TiDB::TiDBCollatorPtr> &,
     const KeyRefAggFuncMap &,
     const AggFuncRefKeyMap &,
     const Names * aggregate_call_names);
+PhysicalPlanNodePtr fragmentSource(const PreparedCount *);
 size_t resultQueueCapacity(const PipelineExecutorContext &, size_t);
 void fullResultQueue(PipelineExecutorContext &, const void * queue);
 bool waitForCallerRelease(const PipelineExecutorContext &);

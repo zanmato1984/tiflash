@@ -136,10 +136,11 @@ pub(super) fn compile_build(
     aggregate: &SharedSinkOp<Types>,
     terminals: Arc<Terminals>,
     inputs: usize,
+    pipes: Vec<SharedPipeOp<Types>>,
 ) -> Result<(DataTasks, PipelineExec<Types>), Error> {
     let pipeline = Pipeline::new(
         "hashagg-input",
-        vec![PipelineChannel::new(terminals, vec![])],
+        vec![PipelineChannel::new(terminals, pipes)],
         aggregate.clone(),
     );
     let compiled = compile(&pipeline, inputs).map_err(Error::Compile)?;
@@ -225,7 +226,7 @@ impl Stage {
         aggregate: SharedSinkOp<Types>,
         terminals: Arc<Terminals>,
     ) -> Result<Self, Error> {
-        let (data, compiled) = compile_build(&aggregate, terminals, 1)?;
+        let (data, compiled) = compile_build(&aggregate, terminals, 1, Vec::new())?;
         Ok(Self::Building {
             data,
             compiled,

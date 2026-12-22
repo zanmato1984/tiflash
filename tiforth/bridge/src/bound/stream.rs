@@ -75,7 +75,7 @@ impl Sink {
         condition: ignore_condition,
     };
 }
-pub(super) fn display(condition: ReportedCondition<'_>) -> Result<Vec<u8>, KernelError> {
+pub(crate) fn display(condition: ReportedCondition<'_>) -> Result<Vec<u8>, KernelError> {
     let [limit, actual] = condition.template.signed_args;
     if condition.template.template_id == 1406
         && condition.template.mysql_code == 1406
@@ -332,6 +332,27 @@ struct Pipe {
     selected_inputs: Option<SlotProjection>,
 }
 
+fn project_input<T>(
+    projection: Option<&SlotProjection<T>>,
+    ctx: &TaskContext<T>,
+    lane: usize,
+    input: Option<Batch>,
+) -> Result<Option<Batch>, T::Error>
+where
+    T: PipelineTypes<Batch = Batch>,
+    T::Error: From<ArrowError> + From<ProgramError>,
+{
+    match (projection, input) {
+        (Some(projection), Some(input)) => {
+            let OpOutput::PipeEven(selected) = projection.pipe(ctx, lane, Some(input))? else {
+                return Err(invalid("unexpected input column projection transition").into());
+            };
+            Ok(Some(selected))
+        }
+        (_, input) => Ok(input),
+    }
+}
+
 impl PipeOperator<TiForthTypes> for Pipe {
     fn name(&self) -> &str {
         self.inner.name()
@@ -346,15 +367,7 @@ impl PipeOperator<TiForthTypes> for Pipe {
                 return Err(invalid("BP expression resumed without an offer"));
             }
         }
-        let input = match (input, &self.selected_inputs) {
-            (Some(input), Some(projection)) => {
-                let OpOutput::PipeEven(selected) = projection.pipe(ctx, tid, Some(input))? else {
-                    return Err(invalid("unexpected input column projection transition"));
-                };
-                Some(selected)
-            }
-            (input, _) => input,
-        };
+        let input = project_input(self.selected_inputs.as_ref(), ctx, tid, input)?;
         let out = self.inner.pipe(ctx, tid, input)?;
         // Rows handed on ahead of a row's error end this push too: the host
         // emits them as this block's output, and the error is raised when
@@ -528,6 +541,96 @@ pub(super) struct PlannedPipe<'a> {
     pub plan: &'a Plan,
     pub budget: Option<ReadOnlyWarningBudget>,
     pub inputs: Option<&'a [usize]>,
+}
+
+pub(crate) struct InputPrefix<T: PipelineTypes> {
+    pub schema: SchemaRef,
+    pub fsp: Box<[u8]>,
+    pub pipes: Vec<SharedPipeOp<T>>,
+}
+
+pub(super) fn prefix_output_schema(plan: &Plan) -> Result<SchemaRef, Failure> {
+    match plan.prepared.operator {
+        Operator::Selection(_) => Ok(plan.prepared.schema.clone()),
+        Operator::Projection => Projection::<TiForthTypes>::bound_output_schema(&plan.outputs)
+            .map(Arc::new)
+            .map_err(Failure::transport),
+    }
+}
+
+struct PrefixPipe<T: PipelineTypes> {
+    inner: SharedPipeOp<T>,
+    inputs: Option<SlotProjection<T>>,
+}
+
+impl<T> PipeOperator<T> for PrefixPipe<T>
+where
+    T: PipelineTypes<Batch = Batch>,
+    T::Error: From<ArrowError> + From<ProgramError>,
+{
+    fn name(&self) -> &str {
+        self.inner.name()
+    }
+
+    fn pipe(
+        &self,
+        ctx: &TaskContext<T>,
+        lane: usize,
+        input: Option<Batch>,
+    ) -> Result<OpOutput<Batch>, T::Error> {
+        let input = project_input(self.inputs.as_ref(), ctx, lane, input)?;
+        let output = self.inner.pipe(ctx, lane, input)?;
+        if let OpOutput::PipeEven(batch) | OpOutput::SourcePipeHasMore(batch) = &output
+            && let Some(error) = batch.deferred_error()
+        {
+            // Every expression here is inside a fragment. An operator
+            // must finish the host's block before the next sees its rows.
+            return Err(error.take().into());
+        }
+        Ok(output)
+    }
+}
+
+pub(super) fn input_prefix<T>(
+    plans: &[PlannedPipe<'_>],
+    memory: HostMemory,
+    lanes: usize,
+    report: impl Fn(ConditionLevel, ReportedCondition<'_>) -> Result<(), KernelError>
+    + Copy
+    + Send
+    + Sync
+    + 'static,
+) -> Result<InputPrefix<T>, Failure>
+where
+    T: PipelineTypes<Batch = Batch> + 'static,
+    T::Error: From<ArrowError> + From<ProgramError>,
+{
+    let first = plans
+        .first()
+        .ok_or_else(|| Failure::protocol("empty TiFlash expression prefix"))?;
+    let pipes = plans
+        .iter()
+        .map(|planned| {
+            let mut config = ExpressionConfig::default()
+                .context(planned.plan.prepared.statement.clone())
+                .diagnostics(move |_, level, condition| report(level, condition));
+            if let Some(budget) = planned.budget {
+                config = config.warning_budget(budget);
+            }
+            let inner = expression_pipe(planned.plan, memory.clone(), config, lanes, false)?;
+            Ok(Arc::new(PrefixPipe {
+                inner,
+                inputs: planned
+                    .inputs
+                    .map(|slots| SlotProjection::select(slots.into())),
+            }) as SharedPipeOp<T>)
+        })
+        .collect::<Result<Vec<_>, Failure>>()?;
+    Ok(InputPrefix {
+        schema: first.plan.prepared.schema.clone(),
+        fsp: first.plan.prepared.fsp.clone().into_boxed_slice(),
+        pipes,
+    })
 }
 
 impl Run {

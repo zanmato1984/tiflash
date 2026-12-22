@@ -29,6 +29,7 @@
 #include <unordered_set>
 #include <utility>
 
+#include "../tiflash-bound/BoundDiagnostic.h"
 #include "../tiflash-bound/BoundPlan.h"
 #include "../tiflash-bound/DagSettings.h"
 #include "../tiflash-bound/NativeBlock.h"
@@ -368,9 +369,10 @@ struct ParallelCountOrigin
         std::atomic<size_t> refunded = 0;
     };
 
-    ParallelCountOrigin(PipelineExecutorContext & exec_, const LoggerPtr & log_, size_t lanes_)
+    ParallelCountOrigin(PipelineExecutorContext & exec_, const Context & ctx_, const LoggerPtr & log_, size_t lanes_)
         : tracker(exec_.getMemoryTracker())
         , exec(exec_)
+        , ctx(ctx_)
         , log(log_)
         , lanes(lanes_)
         , charges(std::make_unique<Charge[]>(1 + 3 * lanes))
@@ -378,6 +380,7 @@ struct ParallelCountOrigin
 
     MemoryTrackerPtr tracker;
     const PipelineExecutorContext & exec;
+    const Context & ctx;
     const LoggerPtr log;
     const size_t lanes;
     std::unique_ptr<Charge[]> charges;
@@ -513,6 +516,35 @@ std::exception_ptr parallelError(ParallelCountOrigin & origin)
 {
     std::lock_guard account(origin.error_mutex);
     return origin.error;
+}
+
+int reportParallelCondition(
+    void * state,
+    bool warning,
+    uint16_t code,
+    const char *,
+    const char * message,
+    size_t size) noexcept
+{
+    auto & origin = *static_cast<ParallelCountOrigin *>(state);
+    try
+    {
+        const String text(message, size);
+        if (!warning)
+            throw DB::Exception(text, code);
+        tipb::Error condition;
+        condition.set_code(code);
+        TiForthBound::setWireMessage(condition, text);
+        origin.ctx.getDAGContext()->appendWarning(condition);
+        return 0;
+    }
+    catch (...)
+    {
+        std::lock_guard account(origin.error_mutex);
+        if (!origin.error)
+            origin.error = std::current_exception();
+        return 1;
+    }
 }
 
 // As failBridge, for a multi-lane fragment.
@@ -1700,18 +1732,66 @@ bool spillRequested(const Context & ctx)
 
 struct PreparedCount
 {
+    struct Prefix
+    {
+        TiForthBound::ExpressionInput expressions;
+        ColumnNumbers slots;
+        Block aggregate_input;
+    };
     std::optional<Prepared> descriptor;
     BoundCountPtr bound{nullptr, scheduled_count_drop_plan};
     std::optional<BindingDecline> decline;
+    std::optional<Prefix> prefix;
 };
+
+PhysicalPlanNodePtr fragmentSource(const PreparedCount * prepared)
+{ return prepared && prepared->prefix ? prepared->prefix->expressions.source : nullptr; }
+
+namespace
+{
+std::optional<PreparedCount::Prefix> preparePrefix(
+    const BoundCountPlan * bound,
+    const Prepared & aggregate,
+    const PhysicalPlanNodePtr & child,
+    const ExpressionActionsPtr & actions)
+{
+    if (!aggregate.prehashed_input.empty() || !actions || (!actions->getActions().empty() && !isProjection(actions)))
+        return {};
+    auto expressions = TiForthBound::expressionInput(child);
+    if (!expressions)
+        return {};
+
+    // Run only column aliases on distinct empty carriers to recover their
+    // source positions, including repeated aliases, without evaluating SQL.
+    Block source = child->getSampleBlock();
+    std::unordered_map<const IColumn *, size_t> positions;
+    for (size_t slot = 0; slot < source.columns(); ++slot)
+    {
+        auto & entry = source.getByPosition(slot);
+        entry.column = entry.type->createColumn();
+        positions.emplace(entry.column.get(), slot);
+    }
+    Block projected = source;
+    actions->execute(projected);
+    ColumnNumbers slots;
+    slots.reserve(aggregate.input.size());
+    for (const auto & name : aggregate.input)
+        slots.push_back(positions.at(projected.getByName(name).column.get()));
+    if (!scheduled_count_prefix_matches(bound, &expressions->pipes.back(), slots.data(), slots.size()))
+        return {};
+
+    return PreparedCount::Prefix{std::move(*expressions), std::move(slots), actions->getSampleBlock()};
+}
+} // namespace
 
 std::shared_ptr<const PreparedCount> prepareAggregate(
     const Context & ctx,
+    const String & executor_id,
     const tipb::Aggregation & aggregation,
     CountExecution execution,
     bool final,
-    const Block & original_input,
-    const Block & input,
+    const PhysicalPlanNodePtr & child,
+    const ExpressionActionsPtr & before_aggregate,
     const Names & keys,
     const AggregateDescriptions & aggregates,
     const std::unordered_map<String, TiDB::TiDBCollatorPtr> & collators,
@@ -1723,6 +1803,8 @@ std::shared_ptr<const PreparedCount> prepareAggregate(
     if (!dag || !dag->tiforth.enabled || !TiForthBound::registered(ctx)
         || dag->getExecutionMode() != ExecutionMode::Pipeline)
         return {};
+    const auto & original_input = child->getSampleBlock();
+    const auto & input = before_aggregate->getSampleBlock();
     if (final && hasUnboundFinalSum(aggregation, original_input, aggregates, aggregate_call_names))
         return {};
 
@@ -1755,6 +1837,12 @@ std::shared_ptr<const PreparedCount> prepareAggregate(
         plan->bound = bindBridgePlan(ctx, *plan->descriptor, execution, final, status);
         if (status != 0)
             failBridge(Audit{}, status, "binding", takeInitializationFailure(status, false, "binding"));
+        if (execution == CountExecution::Breaker)
+        {
+            plan->prefix = preparePrefix(plan->bound.get(), *plan->descriptor, child, before_aggregate);
+            if (plan->prefix)
+                TiForthBound::recordFoldedInput(ctx, executor_id, plan->prefix->expressions.members);
+        }
     }
     catch (const BindingDecline & decline)
     {
@@ -1978,14 +2066,28 @@ bool installBuild(
         if (parallel)
         {
             parallel_origin = std::shared_ptr<ParallelCountOrigin>(
-                new ParallelCountOrigin(exec, log, build_lanes),
+                new ParallelCountOrigin(exec, ctx, log, build_lanes),
                 releaseParallelOrigin);
             // Keep an owner in C++ through initialization so a Rust bind error
             // can still propagate the originating tracker exception.
             auto * owner = new std::shared_ptr<ParallelCountOrigin>(parallel_origin);
+            std::optional<NativeCountPrefix> prefix;
+            if (prepared && prepared->prefix)
+            {
+                const auto & input = *prepared->prefix;
+                prefix.emplace(
+                    NativeCountPrefix{
+                        input.expressions.pipes.data(),
+                        input.expressions.pipes.size(),
+                        input.slots.data(),
+                        input.slots.size(),
+                        {parallel_origin.get(), reportParallelCondition},
+                    });
+            }
             ParallelCountFragment * started = nullptr;
             status = scheduled_count_parallel_open(
                 bound,
+                prefix ? &*prefix : nullptr,
                 {owner, allocateParallel, releaseParallel, dropParallelHandle},
                 build_lanes,
                 build_lanes,
@@ -2031,6 +2133,8 @@ bool installBuild(
         && removeNullable(input_header.getByName(run->input_names[plan->groups[0]]).type)->getTypeId() == TypeIndex::Int64;
     if (projected_key)
         run->input_names[plan->groups.front()] = group.getCurrentHeader().getByPosition(*projected_key).name;
+    if (prepared && prepared->prefix)
+        run->input_names = prepared->prefix->expressions.input_names;
 #ifdef TIFORTH_SERVER_ADAPTER
     if (parallel)
     {
@@ -2043,7 +2147,7 @@ bool installBuild(
         require(run->parallel_fragment && run->parallel_outputs, "missing multi-lane HashAgg");
         run->route = Route::Selected;
         run->aggregate = aggregate;
-        run->folded_input_projection = projected_key.has_value();
+        run->folded_input_projection = projected_key.has_value() || (prepared && prepared->prefix.has_value());
         size_t lane = 0;
         group.transform([&](auto & builder) {
             auto sink = std::make_unique<ParallelBuild>(exec, log->identifier(), *run, lane++);
@@ -2103,9 +2207,12 @@ bool bindBuild(
 {
     auto * query = registeredQuery(ctx, exec);
     auto * run = query ? query : active.load();
+    const auto * prefix = prepared && prepared->prefix ? &*prepared->prefix : nullptr;
+    if (prefix)
+        require(query && query->enabled, "a folded aggregate input requires the Pipeline query registration");
     // Without TiForth state the native build copies no header for TiForth.
     const auto original_input = run ? group.getCurrentHeader() : Block{};
-    if (query && query->enabled && final
+    if (!prefix && query && query->enabled && final
         && hasUnboundFinalSum(originalAggregation(ctx, executor_id), original_input, aggregates, aggregate_call_names))
     {
         // The route record retains the F17 inventory reason. This diagnostic
@@ -2136,8 +2243,13 @@ bool bindBuild(
             run = branch.get();
         }
     }
-    const auto projected_key = projectBuildKey(run, ctx, group, actions, keys, input_header);
-    if (!projected_key)
+    const auto projected_key
+        = prefix ? std::optional<size_t>{} : projectBuildKey(run, ctx, group, actions, keys, input_header);
+    if (prefix)
+    {
+        input_header = prefix->aggregate_input;
+    }
+    else if (!projected_key)
     {
         executeExpression(exec, group, actions, log);
         input_header = group.getCurrentHeader();

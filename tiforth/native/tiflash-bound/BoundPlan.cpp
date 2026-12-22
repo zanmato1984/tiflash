@@ -493,20 +493,20 @@ public:
             child->finalize(input_names);
     }
 
-private:
-    void guardOversizedInputs()
+    std::optional<ExpressionInput> fragmentInput() const
     {
-        // A warning-only parent used to make every bound filter yield rows.
-        // Keep the offset check on those filters when their inputs are batched.
-        split_oversized_input = is_filter;
-        if (auto * input = dynamic_cast<PhysicalBound *>(child.get()))
-            input->guardOversizedInputs();
+        if (demand || split_oversized_input)
+            return {};
+        FoldedRoutes members;
+        members.reserve(folded.size() + 1);
+        for (const auto & member : folded)
+            members.emplace_back(member->execId(), member->tp().toString());
+        members.emplace_back(execId(), tp().toString());
+        return ExpressionInput{child, input_names, fragmentPipes(), std::move(members)};
     }
-    void buildPipelineExecGroupImpl(
-        PipelineExecutorContext & exec,
-        PipelineExecGroupBuilder & group,
-        Context & ctx,
-        size_t) override
+
+private:
+    std::vector<BoundFlashFragmentPipe> fragmentPipes() const
     {
         std::vector<BoundFlashFragmentPipe> pipes;
         pipes.reserve(folded.size() + 1);
@@ -524,6 +524,23 @@ private:
         for (const auto & member : folded)
             append(*member);
         append(*this);
+        return pipes;
+    }
+    void guardOversizedInputs()
+    {
+        // A warning-only parent used to make every bound filter yield rows.
+        // Keep the offset check on those filters when their inputs are batched.
+        split_oversized_input = is_filter;
+        if (auto * input = dynamic_cast<PhysicalBound *>(child.get()))
+            input->guardOversizedInputs();
+    }
+    void buildPipelineExecGroupImpl(
+        PipelineExecutorContext & exec,
+        PipelineExecGroupBuilder & group,
+        Context & ctx,
+        size_t) override
+    {
+        const auto pipes = fragmentPipes();
         install(
             exec,
             group,
@@ -1082,6 +1099,27 @@ FoldedRoutes foldedRoutes(const Context & ctx, const String & root_id)
     const auto found = routes.find(root_id);
     return found == routes.end() ? FoldedRoutes{} : found->second;
 }
+
+std::optional<ExpressionInput> expressionInput(const PhysicalPlanNodePtr & child)
+{
+    const auto * bound = dynamic_cast<const PhysicalBound *>(child.get());
+    return bound ? bound->fragmentInput() : std::nullopt;
+}
+
+void recordFoldedInput(const Context & ctx, const String & root_id, const FoldedRoutes & members)
+{
+    if (!routeReceipt(ctx))
+        return;
+    std::lock_guard lock(registration_mutex);
+    const auto registration = registrations.find(&ctx);
+    if (registration == registrations.end())
+        return;
+    auto & routes = registration->second.audit->folded_routes;
+    routes.erase(members.back().first);
+    auto & fragment = routes[root_id];
+    fragment.insert(fragment.begin(), members.begin(), members.end());
+}
+
 std::optional<RouteDecision> routeDecision(const Context & ctx, const String & id)
 {
     if (!registered(ctx))

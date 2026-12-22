@@ -59,6 +59,20 @@ struct NativeCountPlan
 };
 int scheduled_count_bind(const NativeCountPlan *, BoundCountPlan **);
 void scheduled_count_drop_plan(BoundCountPlan *);
+struct CountPrefixDiagnostics
+{
+    void * state;
+    int (*report)(void *, bool, uint16_t, const char *, const char *, size_t);
+};
+struct NativeCountPrefix
+{
+    const BoundFlashFragmentPipe * pipes;
+    size_t pipe_count;
+    const size_t * slots;
+    size_t width;
+    CountPrefixDiagnostics diagnostics;
+};
+bool scheduled_count_prefix_matches(const BoundCountPlan *, const BoundFlashFragmentPipe *, const size_t *, size_t);
 struct CountPage
 {
     const BoundFlashOutput * columns;
@@ -76,6 +90,7 @@ int scheduled_count_open(const BoundCountPlan *, FlashCountHost, bool (*)(void *
 int scheduled_count_offer(CountFragment *, const BoundFlashPage *);
 int scheduled_count_parallel_open(
     const BoundCountPlan *,
+    const NativeCountPrefix *,
     FlashCountHost,
     size_t lanes,
     size_t partitions,

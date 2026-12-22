@@ -6,6 +6,7 @@
 mod decimal_extrema;
 mod driver;
 mod parallel;
+mod prefix;
 #[cfg(test)]
 mod value_extrema;
 use super::{
@@ -140,6 +141,18 @@ impl From<NativeError> for Error {
 impl From<AggregateError> for Error {
     fn from(error: AggregateError) -> Self {
         Self::Operator(error)
+    }
+}
+
+impl From<arrow_schema::ArrowError> for Error {
+    fn from(error: arrow_schema::ArrowError) -> Self {
+        Self::Operator(error.into())
+    }
+}
+
+impl From<tiforth_operator::expression_program::ProgramError> for Error {
+    fn from(error: tiforth_operator::expression_program::ProgramError) -> Self {
+        Self::from(arrow_schema::ArrowError::from(error))
     }
 }
 
@@ -924,6 +937,7 @@ impl NativeCountPlan {
             self.with_test_plan(|plan| {
                 parallel::scheduled_count_parallel_open(
                     plan,
+                    std::ptr::null(),
                     host,
                     lanes,
                     partitions,

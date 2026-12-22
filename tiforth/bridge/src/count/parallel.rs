@@ -8,10 +8,11 @@ use std::ptr::NonNull;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
-use broken_pipeline::{PipelineExec, SharedSinkOp, TaskStatus};
+use broken_pipeline::{PipelineExec, SharedPipeOp, SharedSinkOp, TaskStatus};
 use tiforth_pipeline::types::Batch;
 
 use super::driver::{self, DataTasks};
+use super::prefix::NativeCountPrefix;
 use super::{
     BoundCount, CountOperator, EOF, Error, Fragment, NativeInput, Page, ResultCode, Terminals,
     Types, arrays, construct, export_page, ffi,
@@ -46,9 +47,10 @@ impl ParallelFragment {
         aggregate: SharedSinkOp<Types>,
         lanes: usize,
         outputs: usize,
+        pipes: Vec<SharedPipeOp<Types>>,
     ) -> Result<Self, Error> {
         let terminals = Arc::new(Terminals::new(lanes, outputs));
-        let (data, compiled) = driver::compile_build(&aggregate, terminals.clone(), lanes)?;
+        let (data, compiled) = driver::compile_build(&aggregate, terminals.clone(), lanes, pipes)?;
         if driver::frontend(&compiled)?.num_tasks() != outputs {
             return Err(Error::InvalidState(
                 "COUNT frontend and result lane counts differ",
@@ -207,6 +209,7 @@ impl ParallelFragment {
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn scheduled_count_parallel_open(
     plan: &BoundCount,
+    prefix: *const NativeCountPrefix,
     host: FlashCountHost,
     lanes: usize,
     partitions: usize,
@@ -219,11 +222,15 @@ pub unsafe extern "C" fn scheduled_count_parallel_open(
             .ok_or(Error::InvalidInput("COUNT requires a native build lane"))?;
         let partitions = NonZeroUsize::new(partitions.min(lanes.get()))
             .ok_or(Error::InvalidInput("COUNT requires a merge partition"))?;
-        let (input, aggregate, outputs) = plan.open(host, cancelled, lanes, partitions)?;
+        let (mut input, aggregate, outputs) = plan.open(host, cancelled, lanes, partitions)?;
         let CountOperator::Breaker(aggregate) = aggregate else {
             return Err(Error::InvalidState("COUNT requires a blocking sink"));
         };
-        let fragment = ParallelFragment::new(input, aggregate, lanes.get(), outputs.get())?;
+        let pipes = match unsafe { prefix.as_ref() } {
+            Some(prefix) => unsafe { prefix.compile(&mut input, lanes.get())? },
+            None => Vec::new(),
+        };
+        let fragment = ParallelFragment::new(input, aggregate, lanes.get(), outputs.get(), pipes)?;
         *out = Box::into_raw(Box::new(fragment));
         *output_count = outputs.get();
         Ok(0)
@@ -369,7 +376,8 @@ mod tests {
             .unwrap();
             (bound.sink(memory).unwrap(), 1)
         };
-        let mut fragment = ParallelFragment::new(input, sink, inputs.get(), outputs).unwrap();
+        let mut fragment =
+            ParallelFragment::new(input, sink, inputs.get(), outputs, Vec::new()).unwrap();
         let build_sink = Arc::downgrade(&fragment.build.as_ref().unwrap().aggregate);
         assert!(fragment.merge(0).is_err());
         thread::scope(|scope| {

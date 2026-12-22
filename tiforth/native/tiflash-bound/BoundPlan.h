@@ -190,6 +190,15 @@ PhysicalPlanNodePtr planFilter(
     const PhysicalPlanNodePtr &);
 void limitChild(const PhysicalPlanNodePtr &, const String & parent_id, UInt64 rows);
 using PlanPtr = std::shared_ptr<BoundFlashPlan>;
+struct ExpressionInput
+{
+    PhysicalPlanNodePtr source;
+    Names input_names;
+    std::vector<BoundFlashFragmentPipe> pipes;
+    FoldedRoutes members;
+};
+std::optional<ExpressionInput> expressionInput(const PhysicalPlanNodePtr &);
+void recordFoldedInput(const Context &, const String & root_id, const FoldedRoutes &);
 void install(
     PipelineExecutorContext &,
     PipelineExecGroupBuilder &,

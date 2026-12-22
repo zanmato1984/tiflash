@@ -444,6 +444,42 @@ try
 }
 CATCH
 
+TEST_F(TiForthRouteReceiptTest, ProjectionFeedsBlockingCountWithoutAnIntermediateBlock)
+{
+    enablePipeline(true);
+    const UInt64 was_enabled = context.context->getSettingsRef().tiforth_enabled;
+    const UInt64 was_receipt = context.context->getSettingsRef().tiforth_route_receipt;
+    SCOPE_EXIT({
+        context.context->setSetting("tiforth_enabled", Field(was_enabled));
+        context.context->setSetting("tiforth_route_receipt", Field(was_receipt));
+    });
+    const auto request
+        = context.scan("test_db", "receipt").project({col("a")}).aggregation({Count(col("a"))}, {}).build(context);
+    const auto & aggregate = request->root_executor();
+    const auto & projection = aggregate.aggregation().child();
+    ASSERT_TRUE(projection.has_projection());
+    for (const size_t lanes : {1, 4})
+    {
+        SCOPED_TRACE(lanes);
+        const auto native = runArm(request, false, true, lanes);
+        const auto selected = runArm(request, true, true, lanes);
+        ASSERT_COLUMNS_EQ_UR(native.result, selected.result);
+        const auto routes = byPlan(selected.records);
+        ASSERT_TRUE(routes.contains(projection.executor_id()));
+        EXPECT_EQ(routes.at(projection.executor_id())->getValue<String>("folded_into"), aggregate.executor_id());
+        ASSERT_EQ(selected.closes.size(), 1);
+        const auto close = Poco::JSON::Parser().parse(selected.closes.front()).extract<Poco::JSON::Object::Ptr>();
+        EXPECT_EQ(close->getValue<String>("plan_id"), aggregate.executor_id());
+        EXPECT_EQ(close->getValue<Poco::UInt64>("imports"), 1);
+        EXPECT_EQ(close->getValue<Poco::UInt64>("exports"), 1);
+        for (const auto & line : selected.boundaries)
+        {
+            const auto stats = Poco::JSON::Parser().parse(line).extract<Poco::JSON::Object::Ptr>();
+            EXPECT_FALSE(stats->has("round_trip_in_rows") || stats->has("round_trip_out_rows")) << line;
+        }
+    }
+}
+
 TEST_F(TiForthRouteReceiptTest, InternalAggregationIsNotLimitedByMaxMemoryUsage)
 try
 {

@@ -149,11 +149,12 @@ PhysicalPlanNodePtr PhysicalAggregation::build(
     if (tiforth_execution)
         physical_agg->tiforth_plan = TiForthCount::prepareAggregate(
             context,
+            executor_id,
             aggregation,
             *tiforth_execution,
             physical_agg->is_final_agg,
-            child->getSampleBlock(),
-            before_agg_actions->getSampleBlock(),
+            child,
+            before_agg_actions,
             aggregation_keys,
             aggregate_descriptions,
             collators,
@@ -475,7 +476,8 @@ void PhysicalAggregation::buildPipeline(
         // Break the pipeline for agg_build.
         auto agg_build_builder = builder.breakPipeline(agg_build);
         // agg_build pipeline.
-        child->buildPipeline(agg_build_builder, context, exec_context);
+        auto source = TiForthCount::fragmentSource(tiforth_plan.get());
+        (source ? source : child)->buildPipeline(agg_build_builder, context, exec_context);
         agg_build_builder.build();
         // agg_convergent pipeline.
         auto agg_convergent = std::make_shared<PhysicalAggregationConvergent>(

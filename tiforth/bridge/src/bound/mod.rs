@@ -12,11 +12,12 @@ use std::{
     panic::{AssertUnwindSafe, catch_unwind},
     ptr,
 };
+pub(crate) use stream::InputPrefix;
 use tiforth_functions::scalar::RegistryError;
 use tiforth_host_binding::Decline;
 use tiforth_operator::UnsupportedOperator;
 #[derive(Debug)]
-struct Failure {
+pub(crate) struct Failure {
     code: u16,
     state: &'static str,
     origin: &'static [u8],
@@ -226,6 +227,63 @@ pub struct FragmentPipe {
     input_count: usize,
     prune_inputs: bool,
 }
+
+impl FragmentPipe {
+    unsafe fn planned(&self) -> Result<stream::PlannedPipe<'_>, Failure> {
+        let plan = unsafe { self.plan.as_ref() }
+            .ok_or_else(|| Failure::protocol("missing TiFlash expression pipe plan"))?;
+        let budget = unsafe { self.warning_budget.as_ref() }.map(|budget| {
+            tiforth_expression::ReadOnlyWarningBudget::Remaining {
+                slots: budget.slots,
+                max_rows: budget.max_rows,
+            }
+        });
+        let inputs = if self.prune_inputs {
+            Some(unsafe { slice(self.input_slots, self.input_count) }?)
+        } else {
+            None
+        };
+        Ok(stream::PlannedPipe {
+            plan,
+            budget,
+            inputs,
+        })
+    }
+}
+
+pub(crate) unsafe fn prefix_output_schema(
+    pipe: &FragmentPipe,
+) -> Result<arrow_schema::SchemaRef, Failure> {
+    let planned = unsafe { pipe.planned()? };
+    stream::prefix_output_schema(planned.plan)
+}
+
+pub(crate) unsafe fn input_prefix<T>(
+    pipes: &[FragmentPipe],
+    memory: tiforth_memory::HostMemory,
+    lanes: usize,
+    report: impl Fn(
+        tiforth_functions::scalar::ConditionLevel,
+        tiforth_types::statement::ReportedCondition<'_>,
+    ) -> Result<(), tiforth_functions::scalar::KernelError>
+    + Copy
+    + Send
+    + Sync
+    + 'static,
+) -> Result<InputPrefix<T>, Failure>
+where
+    T: broken_pipeline::PipelineTypes<Batch = tiforth_pipeline::types::Batch> + 'static,
+    T::Error:
+        From<arrow_schema::ArrowError> + From<tiforth_operator::expression_program::ProgramError>,
+{
+    let plans = pipes
+        .iter()
+        .map(|pipe| unsafe { pipe.planned() })
+        .collect::<Result<Vec<_>, _>>()?;
+    stream::input_prefix(&plans, memory, lanes, report)
+}
+
+pub(crate) use stream::display;
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn tiflash_start_expression_fragment(
     pipes: *const FragmentPipe,
@@ -246,26 +304,7 @@ pub unsafe extern "C" fn tiflash_start_expression_fragment(
             .collect();
         let pipes = unsafe { slice(pipes, pipe_count) }?
             .iter()
-            .map(|pipe| {
-                let plan = unsafe { pipe.plan.as_ref() }
-                    .ok_or_else(|| Failure::protocol("missing TiFlash expression pipe plan"))?;
-                let budget = unsafe { pipe.warning_budget.as_ref() }.map(|budget| {
-                    tiforth_expression::ReadOnlyWarningBudget::Remaining {
-                        slots: budget.slots,
-                        max_rows: budget.max_rows,
-                    }
-                });
-                let inputs = if pipe.prune_inputs {
-                    Some(unsafe { slice(pipe.input_slots, pipe.input_count) }?)
-                } else {
-                    None
-                };
-                Ok(stream::PlannedPipe {
-                    plan,
-                    budget,
-                    inputs,
-                })
-            })
+            .map(|pipe| unsafe { pipe.planned() })
             .collect::<Result<Vec<_>, Failure>>()?;
         stream::Run::start_fragment(&pipes, lanes)
     })
