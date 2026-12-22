@@ -5,7 +5,7 @@ use crate::native_error::{NativeError, slice};
 use arrow_array::{
     Array, ArrayRef, ArrowPrimitiveType, BinaryArray, BooleanArray, DurationNanosecondArray,
     FixedSizeBinaryArray, Float32Array, ListArray, NullArray, PrimitiveArray, RecordBatch,
-    RecordBatchOptions, StructArray, UInt8Array, UInt64Array,
+    StructArray, UInt8Array, UInt64Array,
     types::{
         Decimal128Type, Decimal256Type, DecimalType, Float32Type, Float64Type, Int8Type, Int16Type,
         Int32Type, Int64Type, UInt8Type, UInt16Type, UInt32Type, UInt64Type,
@@ -23,7 +23,7 @@ use tiforth_memory::{
 };
 use tiforth_types::{
     DateTimeValue, DecimalIntermediate, DecimalIntermediateLayout, IntegerStorage, IntegerWord,
-    SqlKind, with_integer_storage,
+    SqlKind, record_batch_with_source_validity, with_integer_storage,
 };
 
 // Host sites of the converting integer handoff (#bootstrap:#130). TiFlash
@@ -469,9 +469,7 @@ fn convert_page(
         }
         result.push(array);
     }
-    let options = RecordBatchOptions::new().with_row_count(Some(n));
-    RecordBatch::try_new_with_options(schema.clone(), result, &options)
-        .map_err(NativeError::transport)
+    record_batch_with_source_validity(schema, result, n).map_err(NativeError::transport)
 }
 #[repr(C)]
 pub struct Output {
