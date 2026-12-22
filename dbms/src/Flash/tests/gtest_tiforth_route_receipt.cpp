@@ -85,6 +85,47 @@ public:
         return arm;
     }
 
+    // Declare the request the way TiDB does where the mock differs; TiForth's
+    // catalog declines each mock form (F11). TiDB declares a collation on every
+    // string column its table scan reads, where the mock leaves 0. Go declares
+    // a comparison, and BIGINT arithmetic over signed operands, as signed
+    // BIGINT, where the mock declares every such call UNSIGNED (tiforth-host-
+    // binding call.rs compatible_result). This test's calls take signed BIGINT.
+    static void signedCalls(tipb::Expr & expr)
+    {
+        if (expr.tp() != tipb::ExprType::ScalarFunc)
+            return;
+        expr.mutable_field_type()->set_flag(expr.field_type().flag() & ~static_cast<UInt32>(TiDB::ColumnFlagUnsigned));
+        for (auto & child : *expr.mutable_children())
+            signedCalls(child);
+    }
+
+    static std::shared_ptr<tipb::DAGRequest> likeTiDB(std::shared_ptr<tipb::DAGRequest> request)
+    {
+        auto * executor = request->mutable_root_executor();
+        while (!executor->has_tbl_scan())
+        {
+            if (executor->has_selection())
+            {
+                for (auto & condition : *executor->mutable_selection()->mutable_conditions())
+                    signedCalls(condition);
+                executor = executor->mutable_selection()->mutable_child();
+            }
+            else if (executor->has_projection())
+            {
+                for (auto & expr : *executor->mutable_projection()->mutable_exprs())
+                    signedCalls(expr);
+                executor = executor->mutable_projection()->mutable_child();
+            }
+            else
+                throw Exception("likeTiDB expects Selection and Projection over a table scan");
+        }
+        for (auto & column : *executor->mutable_tbl_scan()->mutable_columns())
+            if (column.tp() == TiDB::TypeString)
+                column.set_collation(-TiDB::ITiDBCollator::UTF8MB4_BIN);
+        return request;
+    }
+
     static std::map<String, Poco::JSON::Object::Ptr> byPlan(const std::vector<String> & lines)
     {
         std::map<String, Poco::JSON::Object::Ptr> records;
@@ -165,7 +206,9 @@ try
         context.context->setSetting("tiforth_route_receipt", Field(was_receipt));
     });
     const auto where
-        = context.scan("test_db", "boundary").filter(gt(col("a"), lit(Field(static_cast<Int64>(2))))).build(context);
+        = likeTiDB(context.scan("test_db", "boundary")
+                                .filter(gt(col("a"), lit(Field(static_cast<Int64>(2)))))
+                                .build(context));
     const auto & filter_id = where->root_executor().executor_id();
 
     // The switch alone: TiForth runs, and no lane exists to read a clock.
@@ -215,10 +258,10 @@ try
     EXPECT_LE(value("boundary_peak_overlap_bytes"), value("boundary_in_converted_bytes") + value("boundary_out_bytes"));
     EXPECT_FALSE(filter->has("round_trip_in_ns") || filter->has("round_trip_out_ns"));
 
-    const auto chain = context.scan("test_db", "boundary")
-                           .filter(gt(col("a"), lit(Field(static_cast<Int64>(2)))))
-                           .project({plusInt(col("a"), lit(Field(static_cast<Int64>(1))))})
-                           .build(context);
+    const auto chain = likeTiDB(context.scan("test_db", "boundary")
+                                             .filter(gt(col("a"), lit(Field(static_cast<Int64>(2)))))
+                                             .project({plusInt(col("a"), lit(Field(static_cast<Int64>(1))))})
+                                             .build(context));
     const auto & projection = chain->root_executor();
     const auto & selection = projection.projection().child();
     const auto chained = byPlan(runArm(chain, true, true).boundaries);
