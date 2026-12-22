@@ -25,6 +25,7 @@
 #include <TestUtils/ExecutorTestUtils.h>
 #include <TestUtils/mockExecutor.h>
 
+#include <algorithm>
 #include <atomic>
 #include <ext/scope_guard.h>
 #include <limits>
@@ -352,6 +353,26 @@ try
         total_rows += rows;
     }
     EXPECT_EQ(total_rows, groups.size());
+}
+CATCH
+
+TEST_F(TiForthRouteReceiptTest, InternalAggregationIsNotLimitedByMaxMemoryUsage)
+try
+{
+    enablePipeline(true);
+    context.context->setSetting("max_memory_usage", Field(UInt64{1}));
+    SCOPE_EXIT({ context.context->setSetting("max_memory_usage", Field(UInt64{0})); });
+    const auto request = context.scan("test_db", "boundary").aggregation({Count(col("a"))}, {col("a")}).build(context);
+    const auto & plan_id = request->root_executor().executor_id();
+    const auto off = runArm(request, false, true);
+    const auto on = runArm(request, true, true);
+    ASSERT_COLUMNS_EQ_UR(off.result, on.result);
+    ASSERT_FALSE(on.result.empty());
+    EXPECT_EQ(on.result.front().column->size(), 4U);
+    EXPECT_TRUE(std::any_of(on.records.begin(), on.records.end(), [&](const String & line) {
+        const auto record = Poco::JSON::Parser().parse(line).extract<Poco::JSON::Object::Ptr>();
+        return record->getValue<String>("plan_id") == plan_id && record->getValue<String>("engine") == "tiforth";
+    }));
 }
 CATCH
 

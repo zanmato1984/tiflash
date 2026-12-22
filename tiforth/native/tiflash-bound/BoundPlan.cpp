@@ -697,6 +697,16 @@ bool registered(const Context & ctx)
     return true;
 #endif
 }
+String routeStatement(const Context & ctx)
+{
+    auto id = ctx.getCurrentQueryId();
+    if (ctx.isTest() && id.find(':') != String::npos)
+        return id;
+    if (id.empty())
+        id = ctx.getDAGContext()->log->identifier();
+    // The SQL replay indexes its statements when collecting the request log.
+    return id + ":1";
+}
 bool routeReceipt(const Context & ctx)
 {
 #ifdef TIFORTH_SERVER_ADAPTER

@@ -138,7 +138,9 @@ void offeredResult(const PipelineExecutorContext & exec, const Block & block)
         appendRows(block, run->offered_rows);
     if (run->retain_page == page && run->route != Route::Selected)
     {
+#ifdef TIFORTH_COUNT_GTEST_ACCOUNT
         run->audit->producer = std::this_thread::get_id();
+#endif
         run->retained_native_origin = std::make_unique<TiForthGroupedCount::RetainedTrackerChain>(
             run->ctx.getProcessListElement()->getMemoryTrackerPtr());
         run->retained_native = block;

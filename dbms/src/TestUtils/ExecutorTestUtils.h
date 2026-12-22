@@ -157,7 +157,7 @@ public:
         size_t concurrency = 10);
 
 private:
-    void setRouteStatementId();
+    std::optional<String> setRouteStatementId();
     size_t route_statement = 0;
 
     void executeExecutor(

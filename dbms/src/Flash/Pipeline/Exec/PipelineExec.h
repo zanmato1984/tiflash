@@ -18,6 +18,8 @@
 
 #include <memory>
 
+#include "../../../../../tiforth/native/tiflash-bound/RouteLog.h"
+
 namespace DB
 {
 // The executor for push model operator.
@@ -30,7 +32,8 @@ public:
         SourceOpPtr && source_op_,
         TransformOps && transform_ops_,
         SinkOpPtr && sink_op_,
-        bool has_pipeline_breaker_wait_time_);
+        bool has_pipeline_breaker_wait_time_,
+        std::unique_ptr<TiForthBound::RouteRecords> route_records_);
 
     void executePrefix();
     void executeSuffix();
@@ -46,6 +49,9 @@ public:
     void finalizeProfileInfo(UInt64 queuing_time, UInt64 pipeline_breaker_wait_time);
 
 private:
+    template <bool record_routes>
+    void executePrefixImpl();
+
     inline OperatorStatus executeImpl();
 
     inline OperatorStatus executeIOImpl();
@@ -79,6 +85,7 @@ private:
     SourceOpPtr source_op;
     TransformOps transform_ops;
     SinkOpPtr sink_op;
+    std::unique_ptr<TiForthBound::RouteRecords> route_records;
     bool has_pipeline_breaker_wait_time = false;
     bool source_prefix_executed = false;
 

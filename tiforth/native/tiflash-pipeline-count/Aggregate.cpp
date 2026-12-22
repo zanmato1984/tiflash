@@ -88,27 +88,33 @@ struct Origin
     std::shared_ptr<Audit> audit;
     const PipelineExecutorContext & exec;
     std::optional<RetainedTrackerChain> retained;
+#ifdef TIFORTH_COUNT_GTEST_ACCOUNT
     std::shared_ptr<Audit> fixture_grants;
-    Origin(
-        MemoryTrackerPtr account,
-        std::shared_ptr<Audit> events,
-        const PipelineExecutorContext & exec_,
-        bool retain,
-        std::shared_ptr<Audit> fixture_grants_ = {})
+    Audit & grantAudit() const { return fixture_grants ? *fixture_grants : *audit; }
+#endif
+
+    Origin(MemoryTrackerPtr account, std::shared_ptr<Audit> events, const PipelineExecutorContext & exec_, bool retain)
         : tracker(std::move(account))
         , audit(std::move(events))
         , exec(exec_)
-        , fixture_grants(std::move(fixture_grants_))
     {
         if (retain)
             retained.emplace(tracker);
     }
-    Audit & grantAudit() const { return fixture_grants ? *fixture_grants : *audit; }
 };
-int allocate(void * ptr, size_t bytes, size_t align, size_t charge, uint16_t version, uint16_t site, void ** out) noexcept
+int allocate(
+    void * ptr,
+    size_t bytes,
+    size_t align,
+    size_t charge,
+    [[maybe_unused]] uint16_t version,
+    [[maybe_unused]] uint16_t site,
+    void ** out) noexcept
 {
     auto & origin = *static_cast<Origin *>(ptr);
+#ifdef TIFORTH_COUNT_GTEST_ACCOUNT
     auto & grants = origin.grantAudit();
+#endif
     try
     {
         require(charge <= static_cast<size_t>(std::numeric_limits<Int64>::max()), "invalid native charge");
@@ -129,8 +135,8 @@ int allocate(void * ptr, size_t bytes, size_t align, size_t charge, uint16_t ver
             origin.tracker->free(charge);
             throw;
         }
-        grants.grants.fetch_add(1, std::memory_order_relaxed);
 #ifdef TIFORTH_COUNT_GTEST_ACCOUNT
+        grants.grants.fetch_add(1, std::memory_order_relaxed);
         grants.live_grant_bytes.fetch_add(charge, std::memory_order_relaxed);
         {
             std::lock_guard lock(grants.product_sites_mutex);
@@ -138,9 +144,9 @@ int allocate(void * ptr, size_t bytes, size_t align, size_t charge, uint16_t ver
             ++scoped.allocations;
             scoped.admitted += charge;
         }
-#endif
         if (version == 1 && site >= 0x4f10 && site <= 0x4f13)
             grants.site_grants[site - 0x4f10].fetch_add(1, std::memory_order_relaxed);
+#endif
         return 0;
     }
     catch (const TiFlashException & e)
@@ -148,11 +154,12 @@ int allocate(void * ptr, size_t bytes, size_t align, size_t charge, uint16_t ver
         origin.audit->error = std::current_exception();
         if (e.getError().is(Errors::Coprocessor::MemoryLimitExceeded))
         {
+            origin.audit->quota_refused = true;
+#ifdef TIFORTH_COUNT_GTEST_ACCOUNT
             origin.audit->denied_version = version;
             origin.audit->denied_site = site;
             origin.audit->denied_charge = charge;
             origin.audit->live_at_denial = origin.tracker->get();
-#ifdef TIFORTH_COUNT_GTEST_ACCOUNT
             origin.audit->bp_bytes_at_denial = grants.live_grant_bytes.load(std::memory_order_relaxed);
 #endif
             return 1;
@@ -165,16 +172,22 @@ int allocate(void * ptr, size_t bytes, size_t align, size_t charge, uint16_t ver
         return 2;
     }
 }
-void release(void * ptr, void * data, size_t bytes, size_t charge, uint16_t version, uint16_t site) noexcept
+void release(
+    void * ptr,
+    void * data,
+    size_t bytes,
+    size_t charge,
+    [[maybe_unused]] uint16_t version,
+    [[maybe_unused]] uint16_t site) noexcept
 {
     auto & origin = *static_cast<Origin *>(ptr);
     TemporarilyDisableMemoryTracker tls;
     if (bytes)
         Allocator<false>().free(data, bytes);
     origin.tracker->free(charge);
+#ifdef TIFORTH_COUNT_GTEST_ACCOUNT
     auto & grants = origin.grantAudit();
     grants.releases.fetch_add(1, std::memory_order_relaxed);
-#ifdef TIFORTH_COUNT_GTEST_ACCOUNT
     grants.live_grant_bytes.fetch_sub(charge, std::memory_order_relaxed);
     {
         std::lock_guard lock(grants.product_sites_mutex);
@@ -182,7 +195,6 @@ void release(void * ptr, void * data, size_t bytes, size_t charge, uint16_t vers
         ++scoped.refunds;
         scoped.refunded += charge;
     }
-#endif
     if (version == 1 && site >= 0x4f10 && site <= 0x4f13)
         grants.site_releases[site - 0x4f10].fetch_add(1, std::memory_order_relaxed);
     if (std::this_thread::get_id() == origin.audit->last_consumer
@@ -191,6 +203,7 @@ void release(void * ptr, void * data, size_t bytes, size_t charge, uint16_t vers
         grants.off_thread_keys.fetch_add(version == 1 && site == 0xa628, std::memory_order_relaxed);
         grants.off_thread_counts.fetch_add(version == 1 && site == 0xa627, std::memory_order_relaxed);
     }
+#endif
 }
 bool cancelled(void * ptr) noexcept
 {
@@ -198,8 +211,12 @@ bool cancelled(void * ptr) noexcept
 }
 void dropOrigin(void * ptr) noexcept
 {
+#ifdef TIFORTH_COUNT_GTEST_ACCOUNT
     std::unique_ptr<Origin> origin(static_cast<Origin *>(ptr));
     origin->grantAudit().origins.fetch_add(1, std::memory_order_relaxed);
+#else
+    delete static_cast<Origin *>(ptr);
+#endif
 }
 
 void close(Run & run)
@@ -214,7 +231,7 @@ void close(Run & run)
 {
     if (audit.error)
     {
-        require((rc == 1) == (audit.denied_version != 0), "bridge lost native error classification");
+        require((rc == 1) == audit.quota_refused, "bridge lost native error classification");
         std::rethrow_exception(audit.error);
     }
     if (!reason)
@@ -244,10 +261,12 @@ void checkBridge(Run & run, int rc, const char * phase)
 
 // A task holds at most one native input. On cancellation the shared BP
 // graph can keep an input past the lifetime of its native Transform.
+template <bool count_release>
 void dropInput(void * ptr) noexcept
 {
     auto & audit = *static_cast<Audit *>(ptr);
-    audit.inputs.fetch_add(1, std::memory_order_relaxed);
+    if constexpr (count_release)
+        audit.inputs.fetch_add(1, std::memory_order_relaxed);
     audit.pending_input.store(false, std::memory_order_release);
 }
 
@@ -261,7 +280,11 @@ void writeInput(Run & run, Block && block, bool transform, TiForthBound::Boundar
     owner->block = std::move(block);
     const auto page = owner->describe(run.input_names, run.prehashed_input, nativeUnaryValueHash, lane);
     owner->release_context = run.audit;
-    owner->released = dropInput;
+#ifdef TIFORTH_COUNT_GTEST_ACCOUNT
+    owner->released = dropInput<true>;
+#else
+    owner->released = lane ? dropInput<true> : dropInput<false>;
+#endif
     run.audit->pending_input.store(true, std::memory_order_relaxed);
     owner.release();
     if (lane)
@@ -294,9 +317,6 @@ public:
         boundary = TiForthBound::boundaryLane(run.ctx, run.bound_executor_id, getName(), 0, log);
     }
     String getName() const override { return "TiForthCountBuildSinkOp"; }
-#ifdef TIFORTH_SERVER_ADAPTER
-    bool isTiForthExecutor() const override { return true; }
-#endif
     OperatorStatus writeImpl(Block && block) override
     {
         const TiForthBound::BoundaryLane::Call call(boundary.get());
@@ -534,7 +554,6 @@ public:
     }
 
     String getName() const override { return "TiForthCountBuildSinkOp"; }
-    bool isTiForthExecutor() const override { return true; }
 
     OperatorStatus writeImpl(Block && block) override
     {
@@ -713,7 +732,6 @@ public:
     }
 
     String getName() const override { return "TiForthCountConvergentSourceOp"; }
-    bool isTiForthExecutor() const override { return true; }
 
     OperatorStatus readImpl(Block & block) override
     {
@@ -785,9 +803,6 @@ public:
         return true;
     }
     String getName() const override { return "TiForthCountConvergentSourceOp"; }
-#ifdef TIFORTH_SERVER_ADAPTER
-    bool isTiForthExecutor() const override { return true; }
-#endif
     OperatorStatus readImpl(Block & block) override
     {
 #ifdef TIFORTH_COUNT_GTEST_ACCOUNT
@@ -826,7 +841,9 @@ public:
             run.final_source_page = run.produced_pages;
         if (run.produced_pages == run.retain_page)
         {
+#ifdef TIFORTH_COUNT_GTEST_ACCOUNT
             run.audit->producer = std::this_thread::get_id();
+#endif
             require(run.scalar_count_layout, "retained probe requires a scalar grouping key and COUNT");
             run.retained.reset(scheduled_count_retain(page.handle));
             if (!run.retained)
@@ -878,9 +895,6 @@ public:
             return "TiForthScalarAggLocal";
         return execution == CountExecution::Streaming ? "TiForthHashAggForceStreaming" : "TiForthHashAggLocal";
     }
-#ifdef TIFORTH_SERVER_ADAPTER
-    bool isTiForthExecutor() const override { return true; }
-#endif
 
 protected:
     void transformHeaderImpl(Block & header_) override { header_ = run.aggregate_header; }
@@ -1619,7 +1633,7 @@ StartedTransforms startTransforms(
     CountExecution execution,
     bool final,
     size_t lanes,
-    const std::shared_ptr<Audit> & fixture_grants)
+    [[maybe_unused]] const std::shared_ptr<Audit> & fixture_grants)
 {
     StartedTransforms started;
     const auto zone = bindZone(ctx, plan);
@@ -1634,7 +1648,11 @@ StartedTransforms startTransforms(
         hosts.reserve(lanes);
         for (auto & lane : started.lanes)
         {
-            owners.push_back(std::make_unique<Origin>(tracker, lane.audit, exec, false, fixture_grants));
+            auto owner = std::make_unique<Origin>(tracker, lane.audit, exec, false);
+#ifdef TIFORTH_COUNT_GTEST_ACCOUNT
+            owner->fixture_grants = fixture_grants;
+#endif
+            owners.push_back(std::move(owner));
             hosts.push_back({owners.back().get(), allocate, release, dropOrigin});
         }
         for (auto & owner : owners)
@@ -1994,8 +2012,19 @@ bool bindTransform(
             keys, aggregates, collators, key_ref_agg_func, agg_func_ref_key, aggregate_call_names));
         // The legacy fixture reports the whole transform group. Each task
         // keeps its own input and allocator error state.
-        started
-            = startTransforms(ctx, exec, *plan, execution, final, group.concurrency(), query ? nullptr : run->audit);
+        started = startTransforms(
+            ctx,
+            exec,
+            *plan,
+            execution,
+            final,
+            group.concurrency(),
+#ifdef TIFORTH_COUNT_GTEST_ACCOUNT
+            query ? nullptr : run->audit
+#else
+            nullptr
+#endif
+        );
     }
     catch (const BindingDecline & decline)
     {

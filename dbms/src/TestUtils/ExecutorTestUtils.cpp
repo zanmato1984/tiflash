@@ -28,7 +28,9 @@
 #include <gtest/gtest.h>
 #include <gtest/internal/gtest-internal.h>
 
+#include <ext/scope_guard.h>
 #include <functional>
+#include <utility>
 
 namespace DB::tests
 {
@@ -125,13 +127,15 @@ void ExecutorTest::initializeClientInfo() const
     client_info.interface = ClientInfo::Interface::GRPC;
 }
 
-void ExecutorTest::setRouteStatementId()
+std::optional<String> ExecutorTest::setRouteStatementId()
 {
+    if (!context.context->getSettingsRef().tiforth_route_receipt)
+        return std::nullopt;
     const auto * test = testing::UnitTest::GetInstance()->current_test_info();
     if (!test)
-        return;
+        return std::nullopt;
     auto & query_id = context.context->getClientInfo().current_query_id;
-    query_id = fmt::format("{}.{}:{}", test->test_case_name(), test->name(), ++route_statement);
+    return std::exchange(query_id, fmt::format("{}.{}:{}", test->test_case_name(), test->name(), ++route_statement));
 }
 
 void ExecutorTest::executeInterpreter(
@@ -337,8 +341,12 @@ ColumnsWithTypeAndName ExecutorTest::executeStreamsWithMemoryTracker(
 
 ColumnsWithTypeAndName ExecutorTest::executeStreams(DAGContext * dag_context, bool is_internal)
 {
-    setRouteStatementId();
     TiFlashTestEnv::setUpTestContext(*context.context, dag_context, context.mockStorage(), TestType::EXECUTOR_TEST);
+    auto original_query_id = setRouteStatementId();
+    SCOPE_EXIT({
+        if (original_query_id)
+            context.context->getClientInfo().current_query_id = std::move(*original_query_id);
+    });
     // Currently, don't care about regions information in tests.
     Blocks blocks;
     queryExecute(*context.context, is_internal)
@@ -351,9 +359,13 @@ Blocks ExecutorTest::getExecuteStreamsReturnBlocks(
     const std::shared_ptr<tipb::DAGRequest> & request,
     size_t concurrency)
 {
-    setRouteStatementId();
     DAGContext dag_context(*request, dag_context_ptr->log->identifier(), concurrency);
     TiFlashTestEnv::setUpTestContext(*context.context, &dag_context, context.mockStorage(), TestType::EXECUTOR_TEST);
+    auto original_query_id = setRouteStatementId();
+    SCOPE_EXIT({
+        if (original_query_id)
+            context.context->getClientInfo().current_query_id = std::move(*original_query_id);
+    });
     // Currently, don't care about regions information in tests.
     Blocks blocks;
     queryExecute(*context.context, /*internal=*/true)

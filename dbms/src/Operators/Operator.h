@@ -20,7 +20,6 @@
 #include <Operators/OperatorProfileInfo.h>
 
 #include <memory>
-#include <vector>
 
 namespace DB
 {
@@ -73,10 +72,7 @@ public:
     void operatePrefix();
     void operateSuffix();
 
-    void addRouteRecord(String record) { route_records.push_back(std::move(record)); }
-
     virtual String getName() const = 0;
-    virtual bool isTiForthExecutor() const { return false; }
 
     /** Get data structure of the operator in a form of "header" block (it is also called "sample block").
       * Header block contains column names, data types, columns of size 0. Constant columns must have corresponding values.
@@ -117,9 +113,6 @@ protected:
     OperatorProfileInfoPtr profile_info_ptr = std::make_shared<OperatorProfileInfo>();
     // To reduce the overheads of `profile_info_ptr.get()`
     OperatorProfileInfo & profile_info = *profile_info_ptr;
-
-private:
-    std::vector<String> route_records;
 };
 
 // The running status returned by Source can only be `HAS_OUTPUT`.

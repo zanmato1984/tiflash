@@ -1,33 +1,40 @@
 #pragma once
 
-#include <Flash/Coprocessor/DAGContext.h>
-#include <Interpreters/Context.h>
+#include <Common/Logger_fwd.h>
+#include <common/types.h>
+
+#include <unordered_map>
+#include <vector>
 
 namespace DB
 {
 class Context;
 class Operator;
 class PhysicalPlanNode;
+struct PipelineExecBuilder;
 
 namespace TiForthBound
 {
-inline String routeStatement(const Context & ctx)
+class RouteRecords
 {
-    auto id = ctx.getCurrentQueryId();
-    if (ctx.isTest() && id.find(':') != String::npos)
-        return id;
-    if (id.empty())
-        id = ctx.getDAGContext()->log->identifier();
-    // The SQL replay indexes its statements when collecting the request log.
-    return id + ":1";
-}
+public:
+    explicit RouteRecords(LoggerPtr log_);
+    void add(const Operator &, String line);
+    void opened(const Operator &) const;
 
+private:
+    LoggerPtr log;
+    std::unordered_map<const Operator *, std::vector<String>> records;
+};
+
+String routeStatement(const Context &);
 // Whether the query writes route records: its `tiforth_route_receipt`
 // setting, read from DAGContext without a lock. Fixtures keep their records.
 // Defined beside registered (BoundPlan.cpp), which fixtures also compile.
 bool routeReceipt(const Context &);
 // Write the executor's route record to the receipt. The caller checks
 // routeReceipt first; without a receipt nothing is recorded.
-void recordRoute(const Context &, const PhysicalPlanNode &, Operator &);
+bool isTiForthExecutor(const Operator &);
+void recordRoute(const Context &, const PhysicalPlanNode &, const Operator &, PipelineExecBuilder &);
 }
 }

@@ -69,9 +69,6 @@ public:
         ++audit.started;
     }
     String getName() const override { return "TiForthBoundExpressionTransformOp"; }
-#ifdef TIFORTH_SERVER_ADAPTER
-    bool isTiForthExecutor() const override { return true; }
-#endif
     void transformHeaderImpl(Block & b) override { b = result; }
     OperatorStatus tryOutputImpl(Block & block) override
     {

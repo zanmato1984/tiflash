@@ -158,12 +158,10 @@ std::optional<QueryExecutorPtr> executeAsPipeline(Context & context, bool intern
     const auto & settings = context.getSettingsRef();
     dag_context.tiforth = {.enabled = settings.tiforth_enabled, .route_receipt = settings.tiforth_route_receipt};
     const bool tiforth_enabled = dag_context.tiforth.enabled;
+    // Internal queries still need a tracker for the TiForth allocator.
+    // As with native execution, max_memory_usage does not limit them.
     if (tiforth_enabled && !memory_tracker)
-    {
-        const auto & server = context.getServerInfo();
-        const auto capacity = server ? server->memory_info.capacity : 0;
-        memory_tracker = MemoryTracker::create(settings.max_memory_usage.getActualBytes(capacity));
-    }
+        memory_tracker = MemoryTracker::create();
 
     FAIL_POINT_TRIGGER_EXCEPTION(FailPoints::random_interpreter_failpoint);
     // Registration must be live during physical planning and must outlive

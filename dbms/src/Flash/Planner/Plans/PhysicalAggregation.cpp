@@ -80,15 +80,16 @@ PhysicalPlanNodePtr PhysicalAggregation::build(
     KeyRefAggFuncMap key_ref_agg_func;
     AggFuncRefKeyMap agg_func_ref_key;
 
-    analyzer.buildAggFuncs(aggregation, before_agg_actions, aggregate_descriptions, aggregated_columns);
-    // Preserve each call's native result name before GROUP BY adds synthetic columns.
-    // Multiple calls can refer to the same physical descriptor.
-    const auto aggregate_call_names = toNames(aggregated_columns);
-
+    Names aggregate_call_names;
     std::unordered_map<String, TiDB::TiDBCollatorPtr> collators;
     {
         std::unordered_set<String> agg_key_set;
         const bool collation_sensitive = AggregationInterpreterHelper::isGroupByCollationSensitive(context);
+        analyzer.buildAggFuncs(aggregation, before_agg_actions, aggregate_descriptions, aggregated_columns);
+        // Preserve each call's result name before GROUP BY adds synthetic columns.
+        // Multiple calls can refer to one physical descriptor.
+        if (const auto * dag = context.getDAGContext(); dag && dag->tiforth.enabled)
+            aggregate_call_names = toNames(aggregated_columns);
         analyzer.buildAggGroupBy(
             aggregation.group_by(),
             before_agg_actions,
@@ -299,9 +300,9 @@ void PhysicalAggregation::buildPipelineExecGroupImpl(
     RUNTIME_CHECK(
         fine_grained_shuffle.enabled() || (auto_pass_through_switcher.enabled() && !aggregation_keys.empty()));
 
-    // Only a query holding TiForth state copies the input header for it.
     const auto * dag = context.getDAGContext();
-    const auto original_input = dag && dag->tiforth.registered() ? group_builder.getCurrentHeader() : Block{};
+    const bool tiforth_enabled = dag && dag->tiforth.enabled;
+    const auto original_input = tiforth_enabled ? group_builder.getCurrentHeader() : Block{};
     executeExpression(exec_context, group_builder, before_agg_actions, log);
 
     Block before_agg_header = group_builder.getCurrentHeader();
@@ -310,11 +311,24 @@ void PhysicalAggregation::buildPipelineExecGroupImpl(
     if (context.getDAGContext() != nullptr && context.getDAGContext()->isInAutoSpillMode() && concurrency > 1)
         fine_grained_spill_context = std::make_shared<FineGrainedOperatorSpillContext>("aggregation", log);
     AggregationInterpreterHelper::fillArgColumnNumbers(aggregate_descriptions, before_agg_header);
-    if (TiForthCount::bindTransform(
-            context, exec_context, group_builder, log, executor_id,
-            fine_grained_shuffle.enabled(), auto_pass_through_switcher.forceStreaming(), is_final_agg,
-            original_input, before_agg_header, aggregation_keys, aggregate_descriptions,
-            aggregation_collators, key_ref_agg_func, agg_func_ref_key, &aggregate_call_names))
+    if (tiforth_enabled
+        && TiForthCount::bindTransform(
+            context,
+            exec_context,
+            group_builder,
+            log,
+            executor_id,
+            fine_grained_shuffle.enabled(),
+            auto_pass_through_switcher.forceStreaming(),
+            is_final_agg,
+            original_input,
+            before_agg_header,
+            aggregation_keys,
+            aggregate_descriptions,
+            aggregation_collators,
+            key_ref_agg_func,
+            agg_func_ref_key,
+            &aggregate_call_names))
     {
         executeExpression(exec_context, group_builder, expr_after_agg, log);
         return;

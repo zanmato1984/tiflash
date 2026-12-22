@@ -135,13 +135,15 @@ enum class Route
 
 struct Audit
 {
-    std::atomic_size_t grants{0}, releases{0}, inputs{0}, origins{0};
+    std::atomic_size_t inputs{0};
     std::atomic_bool pending_input{false};
+    bool quota_refused = false;
+#ifdef TIFORTH_COUNT_GTEST_ACCOUNT
+    std::atomic_size_t grants{0}, releases{0}, origins{0};
     size_t denied_site = 0, denied_charge = 0;
     uint16_t denied_version = 0;
     std::array<std::atomic_size_t, 4> site_grants{}, site_releases{};
     Int64 live_at_denial = 0;
-#ifdef TIFORTH_COUNT_GTEST_ACCOUNT
     std::atomic_size_t live_grant_bytes{0};
     size_t bp_bytes_at_denial = 0;
     std::mutex product_sites_mutex;
@@ -150,9 +152,9 @@ struct Audit
         size_t allocations = 0, refunds = 0, admitted = 0, refunded = 0;
     };
     std::map<std::pair<uint16_t, uint16_t>, Grants> product_sites;
-#endif
     std::atomic_size_t off_thread_keys{0}, off_thread_counts{0};
     std::thread::id producer, last_consumer;
+#endif
     std::exception_ptr error;
     const char * failure_phase = nullptr;
 };
