@@ -1485,7 +1485,7 @@ mod tests {
         }
     }
 
-    fn receive_local_count(
+    fn receive_count(
         groups: &[usize],
         calls: &[CountCall],
         columns: &[arrays::Column],
@@ -1493,6 +1493,7 @@ mod tests {
     ) -> Result<Vec<Option<arrow_buffer::i256>>, String> {
         let fields = vec![NOT_NULL_BIGINT; columns.len()];
         let zone = CountZone(CivilTimeZone::UTC);
+        let grouped = !groups.is_empty();
         let bound = unsafe {
             bind_count(
                 CountBinding {
@@ -1504,16 +1505,20 @@ mod tests {
                     page_rows: NonZeroUsize::new(8).unwrap(),
                     final_agg: false,
                 },
-                1,
+                u32::from(grouped),
                 NonZeroUsize::MIN,
                 NonZeroUsize::MIN,
             )
         }
         .unwrap();
-        let mut fragments = bound
-            .open_transform_group(vec![FlashCountHost::granting()], running)
-            .unwrap();
-        let fragment = &mut fragments[0];
+        let (input, operator, _) = bound.open(FlashCountHost::granting(), running).unwrap();
+        let terminals = Arc::new(Terminals::new(1, 1));
+        let stage = match operator {
+            CountOperator::Breaker(sink) => Stage::new(sink, terminals.clone()),
+            CountOperator::Pipe(pipe) => Stage::new_pipe(pipe, terminals.clone()),
+        }
+        .unwrap();
+        let fragment = &mut Fragment::new(0, input, terminals, stage);
         let page = arrays::testing::page(columns, 2);
         let mut batch = fragment
             .input
@@ -1530,7 +1535,6 @@ mod tests {
             // The Selection survivor is the second row of the same input page.
             batch = batch.narrow(1, 1).unwrap();
         }
-        Fragment::supply_input(&fragment.terminals.input[0], Some(batch)).unwrap();
         let mut output = Page {
             columns: std::ptr::null(),
             width: 0,
@@ -1539,14 +1543,21 @@ mod tests {
             eof_after: false,
             boundary: std::ptr::null_mut(),
         };
-        assert_eq!(
-            unsafe { scheduled_count_read(fragment, &mut output) },
-            NEED_INPUT
-        );
-        assert_eq!(
-            unsafe { scheduled_count_transform(fragment, std::ptr::null()) },
-            0
-        );
+        if grouped {
+            Fragment::supply_input(&fragment.terminals.input[0], Some(batch)).unwrap();
+            assert_eq!(
+                unsafe { scheduled_count_read(fragment, &mut output) },
+                NEED_INPUT
+            );
+            assert_eq!(
+                unsafe { scheduled_count_transform(fragment, std::ptr::null()) },
+                0
+            );
+        } else {
+            assert_eq!(fragment.offer(Some(batch)).unwrap(), 0);
+            assert_eq!(scheduled_count_seal(fragment), 0);
+            assert_eq!(scheduled_count_merge(fragment), 0);
+        }
         let status = unsafe { scheduled_count_read(fragment, &mut output) };
         if status != 0 {
             assert_eq!(status, FAILED);
@@ -1570,7 +1581,7 @@ mod tests {
     ) -> Result<Vec<Option<arrow_buffer::i256>>, String> {
         let keys = [0, 7];
         let nulls = [1, 0];
-        receive_local_count(
+        receive_count(
             &[0],
             &[count_test_call(0, &[])],
             &[arrays::testing::bigints(&keys, Some(&nulls))],
@@ -1608,7 +1619,7 @@ mod tests {
         ];
         let calls = [count_test_call(2, &[1]), count_test_call(10, &[1])];
         for filter_null in [false, true] {
-            let result = receive_local_count(&[0], &calls, &columns, filter_null).unwrap();
+            let result = receive_count(&[0], &calls, &columns, filter_null).unwrap();
             assert_eq!(result, [23, 1, 7].map(|value| Some(i256::from_i128(value))));
         }
     }
@@ -1623,7 +1634,7 @@ mod tests {
         let calls = [count_test_call(2, &[0])];
         for filter_null in [false, true] {
             assert_eq!(
-                receive_local_count(&[], &calls, &columns, filter_null).unwrap(),
+                receive_count(&[], &calls, &columns, filter_null).unwrap(),
                 [Some(i256::from_i128(1))]
             );
         }
@@ -1641,11 +1652,11 @@ mod tests {
             arrays::testing::bigints(&values, Some(&nulls)),
         ];
         let calls = [count_test_call(7, &[1])];
-        let reason = receive_local_count(&[0], &calls, &columns, false)
+        let reason = receive_count(&[0], &calls, &columns, false)
             .expect_err("FIRST_ROW delivered a NULL under NOT NULL");
         assert!(reason.contains("NullabilityViolation"), "{reason}");
         assert_eq!(
-            receive_local_count(&[0], &calls, &columns, true).unwrap(),
+            receive_count(&[0], &calls, &columns, true).unwrap(),
             [23, 7].map(|value| Some(i256::from_i128(value)))
         );
     }
