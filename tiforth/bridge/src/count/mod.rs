@@ -437,6 +437,84 @@ enum CountOperator {
     Pipe(SharedPipeOp<Types>),
 }
 
+enum BoundCountPlan {
+    Scalar(ScalarAgg),
+    Hash(HashAgg, HashAggRoute),
+}
+
+struct BoundCount {
+    schema: Arc<Schema>,
+    fsp: Box<[u8]>,
+    fit_decimal_results: bool,
+    plan: BoundCountPlan,
+}
+
+impl BoundCount {
+    fn open(
+        self,
+        host: FlashCountHost,
+        cancelled: unsafe extern "C" fn(*mut c_void) -> bool,
+    ) -> Result<(NativeInput, CountOperator, NonZeroUsize), Error> {
+        let host = Arc::new(host);
+        let check_host = host.clone();
+        let memory = HostMemory::new(host);
+        let check = move || {
+            if unsafe { cancelled(check_host.origin) } {
+                Err(arrow_schema::ArrowError::ComputeError(
+                    "native Pipeline cancelled HashAgg".into(),
+                ))
+            } else {
+                Ok(())
+            }
+        };
+        let (operator, outputs) = match self.plan {
+            BoundCountPlan::Scalar(bound) => {
+                let outputs = bound.output_tasks();
+                let sink = bound
+                    .sink_with_cancel::<Types>(memory.clone(), check)
+                    .map_err(phase_step)?;
+                (CountOperator::Breaker(sink), outputs)
+            }
+            BoundCountPlan::Hash(bound, route) => match route {
+                HashAggRoute::Resident => {
+                    let outputs = bound.output_tasks();
+                    let sink = bound
+                        .sink_with_cancel::<Types>(memory.clone(), check)
+                        .map_err(phase_step)?;
+                    (CountOperator::Breaker(sink), outputs)
+                }
+                HashAggRoute::Local => {
+                    let pipe = bound
+                        .local_partition::<Types>(0, memory.clone(), check)
+                        .map_err(phase_step)?;
+                    (CountOperator::Pipe(pipe), NonZeroUsize::MIN)
+                }
+                HashAggRoute::ForceStreaming => {
+                    let pipe = bound
+                        .force_streaming::<Types>(memory.clone(), check)
+                        .map_err(phase_step)?;
+                    (CountOperator::Pipe(pipe), NonZeroUsize::MIN)
+                }
+                _ => {
+                    return Err(Error::Protocol(format!(
+                        "unhandled scheduled aggregation route {route:?}"
+                    )));
+                }
+            },
+        };
+        Ok((
+            NativeInput {
+                schema: self.schema,
+                fsp: self.fsp,
+                memory,
+                fit_decimal_results: self.fit_decimal_results,
+            },
+            operator,
+            outputs,
+        ))
+    }
+}
+
 struct CountBinding<'a> {
     input: &'a [native_type::FieldType],
     groups: &'a [usize],
@@ -490,14 +568,14 @@ fn phase_step(error: AggregateError) -> Error {
     Error::bind(DeclineScope::Phase)(error)
 }
 
+/// Check native descriptors, call shapes and types before allocating any
+/// state from the native query's memory service.
 unsafe fn bind_count(
-    host: FlashCountHost,
-    cancelled: unsafe extern "C" fn(*mut c_void) -> bool,
     binding: CountBinding<'_>,
     execution: u32,
     input_lanes: NonZeroUsize,
     merge_lanes: NonZeroUsize,
-) -> Result<(NativeInput, CountOperator, NonZeroUsize), Error> {
+) -> Result<BoundCount, Error> {
     let CountBinding {
         input,
         groups,
@@ -606,7 +684,6 @@ unsafe fn bind_count(
         )
         .map_err(call_step(call))?;
     }
-    let host = Arc::new(host);
     let route = match execution {
         0 => HashAggRoute::Resident,
         1 => HashAggRoute::Local,
@@ -617,18 +694,7 @@ unsafe fn bind_count(
             )));
         }
     };
-    let check_host = host.clone();
-    let memory = HostMemory::new(host);
-    let check = move || {
-        if unsafe { cancelled(check_host.origin) } {
-            Err(arrow_schema::ArrowError::ComputeError(
-                "native Pipeline cancelled HashAgg".into(),
-            ))
-        } else {
-            Ok(())
-        }
-    };
-    let (operator, outputs) = if groups.is_empty() {
+    let plan = if groups.is_empty() {
         if route == HashAggRoute::ForceStreaming {
             return Err(Error::InvalidInput(
                 "TiFlash ForceStreaming requires a grouping key",
@@ -649,11 +715,7 @@ unsafe fn bind_count(
             empty_input,
         )
         .map_err(plan_step)?;
-        let outputs = bound.output_tasks();
-        let sink = bound
-            .sink_with_cancel::<Types>(memory.clone(), check)
-            .map_err(phase_step)?;
-        (CountOperator::Breaker(sink), outputs)
+        BoundCountPlan::Scalar(bound)
     } else {
         let shape = HashAggShape {
             route,
@@ -678,44 +740,14 @@ unsafe fn bind_count(
             page_rows,
         )
         .map_err(plan_step)?;
-        // The native execution mode: blocking, local or streaming.
-        match route {
-            HashAggRoute::Resident => {
-                let outputs = bound.output_tasks();
-                let sink = bound
-                    .sink_with_cancel::<Types>(memory.clone(), check)
-                    .map_err(phase_step)?;
-                (CountOperator::Breaker(sink), outputs)
-            }
-            HashAggRoute::Local => {
-                let pipe = bound
-                    .local_partition::<Types>(0, memory.clone(), check)
-                    .map_err(phase_step)?;
-                (CountOperator::Pipe(pipe), NonZeroUsize::MIN)
-            }
-            HashAggRoute::ForceStreaming => {
-                let pipe = bound
-                    .force_streaming::<Types>(memory.clone(), check)
-                    .map_err(phase_step)?;
-                (CountOperator::Pipe(pipe), NonZeroUsize::MIN)
-            }
-            _ => {
-                return Err(Error::Protocol(format!(
-                    "unhandled scheduled aggregation execution {execution}: {route:?}"
-                )));
-            }
-        }
+        BoundCountPlan::Hash(bound, route)
     };
-    Ok((
-        NativeInput {
-            schema,
-            fsp: input_fsp,
-            memory,
-            fit_decimal_results,
-        },
-        operator,
-        outputs,
-    ))
+    Ok(BoundCount {
+        schema,
+        fsp: input_fsp,
+        fit_decimal_results,
+        plan,
+    })
 }
 
 #[unsafe(no_mangle)]
@@ -748,16 +780,9 @@ pub unsafe extern "C" fn scheduled_count_new(
             zone: unsafe { zone.as_ref() },
             final_agg,
         };
-        let (input, operator, _) = unsafe {
-            bind_count(
-                host,
-                cancelled,
-                binding,
-                execution,
-                NonZeroUsize::MIN,
-                NonZeroUsize::MIN,
-            )?
-        };
+        let bound =
+            unsafe { bind_count(binding, execution, NonZeroUsize::MIN, NonZeroUsize::MIN)? };
+        let (input, operator, _) = bound.open(host, cancelled)?;
         let terminals = Arc::new(Terminals::new(1, 1));
         let stage = match operator {
             CountOperator::Breaker(sink) => Stage::new(sink, terminals.clone())?,
@@ -1191,10 +1216,8 @@ mod tests {
         };
         let groups = [0];
         let zone = CountZone(CivilTimeZone::UTC);
-        let (native, operator, _) = unsafe {
+        let bound = unsafe {
             bind_count(
-                FlashCountHost::granting(),
-                running,
                 CountBinding {
                     input: &[field],
                     groups: &groups,
@@ -1215,6 +1238,7 @@ mod tests {
             )
         }
         .unwrap();
+        let (native, operator, _) = bound.open(FlashCountHost::granting(), running).unwrap();
         let CountOperator::Pipe(pipe) = operator else {
             panic!("Local should bind as a streaming pipe");
         };

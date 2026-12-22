@@ -217,8 +217,8 @@ pub unsafe extern "C" fn scheduled_count_parallel_new(
             zone: unsafe { zone.as_ref() },
             final_agg,
         };
-        let (input, aggregate, outputs) =
-            unsafe { bind_count(host, cancelled, binding, 0, lanes, partitions)? };
+        let bound = unsafe { bind_count(binding, 0, lanes, partitions)? };
+        let (input, aggregate, outputs) = bound.open(host, cancelled)?;
         let CountOperator::Breaker(aggregate) = aggregate else {
             return Err(Error::InvalidState("COUNT requires a blocking sink"));
         };
