@@ -1719,9 +1719,12 @@ bool installBuild(
     }
     const auto & agg = originalAggregation(ctx, executor_id);
     const size_t build_lanes = group.concurrency();
+    bindingInvariant(build_lanes > 0, "a native aggregate without a build lane");
     bool parallel = false;
 #ifdef TIFORTH_SERVER_ADAPTER
-    parallel = build_lanes > 1 && !run->traced;
+    // The server opens the same build and merge phases at any DOP. The
+    // fixture trace still needs its dedicated queue and audit hooks.
+    parallel = !run->traced;
 #endif
     // Prepare and construct the native aggregate before committing its route.
     // A decline up to the commit leaves this Run unbound: the aggregate runs
