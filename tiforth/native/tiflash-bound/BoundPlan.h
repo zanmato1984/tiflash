@@ -75,7 +75,7 @@ struct Observation
         UInt16 code;
         String state, message;
     };
-    std::vector<Condition> conditions;
+    std::vector<Condition> * fixture_conditions = nullptr;
     Failure failure;
     std::mutex failure_mutex;
     void recordFailure(const Failure & value)

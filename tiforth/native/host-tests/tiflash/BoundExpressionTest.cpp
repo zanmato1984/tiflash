@@ -295,7 +295,9 @@ protected:
         TiFlashTestEnv::setUpTestContext(query, &dag, context.mockStorage(), TestType::EXECUTOR_TEST);
         SCOPE_EXIT({ query.setDAGContext(nullptr); });
         SCOPE_EXIT({ CurrentMemoryTracker::submitLocalDeltaMemory(); });
+        std::vector<TiForthBound::Observation::Condition> captured_conditions;
         TiForthBound::Observation observed;
+        observed.fixture_conditions = &captured_conditions;
         TiForthBound::AggregateRegistration aggregations(query, enabled);
         TiForthBound::Registration session(query, observed, enabled, full_read);
         HostResult::Ptr item = new HostResult, evidence = new HostResult;
@@ -430,7 +432,7 @@ protected:
             warnings->add(w);
         }
         HostRows::Ptr evaluation = new HostRows, visible_conditions = new HostRows;
-        for (const auto & condition : observed.conditions)
+        for (const auto & condition : captured_conditions)
         {
             HostResult::Ptr entry = new HostResult;
             entry->set("level", condition.warning ? "Warning" : "Error");
@@ -446,11 +448,11 @@ protected:
             entry->set("level", "Warning");
             entry->set("code", warning.code());
             setWireDiagnostic(*entry, warning);
-            while (cursor < observed.conditions.size() && !observed.conditions[cursor].warning)
+            while (cursor < captured_conditions.size() && !captured_conditions[cursor].warning)
                 ++cursor;
-            if (cursor < observed.conditions.size() && warning.code() == observed.conditions[cursor].code
-                && TiForthBound::mysqlMessage(warning) == observed.conditions[cursor].message)
-                entry->set("sqlstate", observed.conditions[cursor++].state);
+            if (cursor < captured_conditions.size() && warning.code() == captured_conditions[cursor].code
+                && TiForthBound::mysqlMessage(warning) == captured_conditions[cursor].message)
+                entry->set("sqlstate", captured_conditions[cursor++].state);
             else
                 entry->set("sqlstate", Poco::Dynamic::Var{}); // native tipb::Error carries no SQLSTATE
             visible_conditions->add(entry);
