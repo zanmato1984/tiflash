@@ -14,8 +14,10 @@
 
 // BoundDiagnostic.h pulls in simdjson, which must precede the `eq` macro
 // that TestUtils/mockExecutor.h defines.
+// clang-format off
 #include "../../../../tiforth/native/tiflash-bound/BoundDiagnostic.h"
 #include "../../../../tiforth/native/tiflash-bound/BoundPlan.h"
+// clang-format on
 
 #include <Interpreters/Context.h>
 #include <Poco/JSON/Object.h>
@@ -25,6 +27,7 @@
 
 #include <atomic>
 #include <ext/scope_guard.h>
+#include <limits>
 #include <map>
 
 namespace DB::tests
@@ -196,7 +199,11 @@ TEST_F(TiForthRouteReceiptTest, ExpressionStageCompilesOnceForTwoTasks)
 try
 {
     enablePipeline(true);
-    context.addMockTableConcurrencyHint("test_db", "boundary", 2);
+    context.addMockTable(
+        {"test_db", "two_tasks"},
+        {{"a", TiDB::TP::TypeLongLong}},
+        {toNullableVec<Int64>("a", {1, 2, 3, 4})},
+        2);
     const UInt64 was_enabled = context.context->getSettingsRef().tiforth_enabled;
     const UInt64 was_receipt = context.context->getSettingsRef().tiforth_route_receipt;
     SCOPE_EXIT({
@@ -204,7 +211,7 @@ try
         context.context->setSetting("tiforth_route_receipt", Field(was_receipt));
     });
     const auto request
-        = likeTiDB(context.scan("test_db", "boundary").filter(gt(col("a"), lit(Field(Int64(1))))).build(context));
+        = likeTiDB(context.scan("test_db", "two_tasks").filter(gt(col("a"), lit(Field(Int64(1))))).build(context));
     const auto & filter_id = request->root_executor().executor_id();
 
     const auto off = runArm(request, false, true, 2);
@@ -230,6 +237,63 @@ try
     ASSERT_EQ(task_rows.count(0), 1U);
     ASSERT_EQ(task_rows.count(1), 1U);
     EXPECT_EQ(task_rows.at(0) + task_rows.at(1), 3U);
+}
+CATCH
+
+// The healthy sibling may observe BP cancellation before the failing task
+// reports the SQL error to the host scheduler.
+TEST_F(TiForthRouteReceiptTest, ExpressionSiblingCancellationPreservesSqlError)
+try
+{
+    enablePipeline(true);
+    context.addMockTable(
+        {"test_db", "two_tasks"},
+        {{"a", TiDB::TP::TypeLongLong}},
+        {toNullableVec<Int64>("a", {1, std::numeric_limits<Int64>::max(), 2, 3, 4, 5, 6, 7})},
+        2);
+    const UInt64 was_enabled = context.context->getSettingsRef().tiforth_enabled;
+    const UInt64 was_receipt = context.context->getSettingsRef().tiforth_route_receipt;
+    SCOPE_EXIT({
+        context.context->setSetting("tiforth_enabled", Field(was_enabled));
+        context.context->setSetting("tiforth_route_receipt", Field(was_receipt));
+    });
+    context.context->setSetting("tiforth_enabled", Field(UInt64(1)));
+    context.context->setSetting("tiforth_route_receipt", Field(UInt64(1)));
+    const auto request = likeTiDB(
+        context.scan("test_db", "two_tasks").project({plusInt(col("a"), lit(Field(Int64(1))))}).build(context));
+    const auto & projection_id = request->root_executor().executor_id();
+
+    for (int attempt = 0; attempt < 20; ++attempt)
+    {
+        SCOPED_TRACE(attempt);
+        TiForthBound::ReceiptProbe probe;
+        TiForthBound::installReceiptProbe(&probe);
+        SCOPE_EXIT({ TiForthBound::installReceiptProbe(nullptr); });
+        try
+        {
+            executeStreams(request, 2);
+            FAIL() << "expected BIGINT overflow";
+        }
+        catch (const DB::Exception & e)
+        {
+            EXPECT_EQ(e.code(), 1690);
+            EXPECT_NE(e.message().find("BIGINT value is out of range"), String::npos) << e.message();
+        }
+
+        std::lock_guard lock(probe.mutex);
+        size_t tiforth_opens = 0;
+        for (const auto & line : probe.records)
+        {
+            const auto record = Poco::JSON::Parser().parse(line).extract<Poco::JSON::Object::Ptr>();
+            if (record->getValue<String>("plan_id") != projection_id)
+                continue;
+            SCOPED_TRACE(line);
+            EXPECT_EQ(record->getValue<String>("switch"), "on");
+            EXPECT_EQ(record->getValue<String>("engine"), "tiforth");
+            ++tiforth_opens;
+        }
+        EXPECT_GT(tiforth_opens, 0U);
+    }
 }
 CATCH
 

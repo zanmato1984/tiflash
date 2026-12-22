@@ -192,7 +192,21 @@ impl Drop for ActiveLane<'_> {
     }
 }
 
-struct LaneMemory;
+#[derive(Default)]
+struct LaneMemory {
+    allocated_without_lane: AtomicBool,
+}
+
+impl LaneMemory {
+    fn check_protocol(&self) -> Result<(), Failure> {
+        if self.allocated_without_lane.load(Ordering::Relaxed) {
+            return Err(Failure::protocol(
+                "TiFlash expression allocation without an active lane",
+            ));
+        }
+        Ok(())
+    }
+}
 
 impl HostAllocator for LaneMemory {
     fn allocate(
@@ -200,9 +214,14 @@ impl HostAllocator for LaneMemory {
         layout: RetainedLayout,
         site: SiteId,
     ) -> Result<HostBlock, MemoryError> {
-        let memory = ACTIVE_LANE
-            .with(|slot| slot.borrow().as_ref().map(|lane| lane.memory.clone()))
-            .ok_or(MemoryError::AllocationFailure)?;
+        let memory =
+            ACTIVE_LANE.with(|slot| slot.borrow().as_ref().map(|lane| lane.memory.clone()));
+        let Some(memory) = memory else {
+            // The allocator can only return MemoryError. Run::start reports
+            // this misuse as a protocol error before crossing the bridge.
+            self.allocated_without_lane.store(true, Ordering::Relaxed);
+            return Err(MemoryError::InvalidLayout);
+        };
         // FlashMemory retains the original account on the granted block.
         // The matching release can run without an active lane.
         memory.allocate(layout, site)
@@ -492,7 +511,8 @@ impl Run {
         warning_budget: Option<ReadOnlyWarningBudget>,
     ) -> Result<Self, Failure> {
         let prepared = &plan.prepared;
-        let memory = HostMemory::new(Arc::new(LaneMemory));
+        let lane_memory = Arc::new(LaneMemory::default());
+        let memory = HostMemory::new(lane_memory.clone());
         let mut config = ExpressionConfig::default()
             .context(prepared.statement.clone())
             .diagnostics(|_, level, condition| {
@@ -504,9 +524,14 @@ impl Run {
         if let Some(budget) = warning_budget {
             config = config.warning_budget(budget);
         }
+        // The warning budget belongs to the statement's evaluation of this
+        // stage and is shared by its lanes. Instantiation only creates
+        // execution state and configures the already-bound expression.
         let inner = prepared
             .operator
-            .instance(memory.clone(), config, host_lanes.len())?;
+            .instance(memory.clone(), config, host_lanes.len());
+        lane_memory.check_protocol()?;
+        let inner = inner?;
         let (declared, narrow) = match prepared.operator {
             Operator::Selection(_) => (Declared::Input(prepared.schema.clone()), None),
             Operator::Projection(_) => (
@@ -517,7 +542,7 @@ impl Run {
                 Some(memory.clone()),
             ),
         };
-        Self::assemble(
+        let run = Self::assemble(
             inner,
             declared,
             narrow,
@@ -525,7 +550,9 @@ impl Run {
             host_lanes,
             prepared.schema.clone(),
             prepared.fsp.clone(),
-        )
+        );
+        lane_memory.check_protocol()?;
+        run
     }
     /// The BP task that runs `inner` between the offered native block and
     /// the host's output sink.
@@ -673,6 +700,20 @@ mod tests {
     fn block(values: Vec<Option<i64>>) -> RecordBatch {
         let schema = Arc::new(Schema::new(vec![Field::new("0", DataType::Int64, true)]));
         RecordBatch::try_new(schema, vec![Arc::new(Int64Array::from(values))]).unwrap()
+    }
+
+    #[test]
+    fn allocation_without_active_lane_is_a_protocol_error() {
+        let allocator = Arc::new(LaneMemory::default());
+        let layout = RetainedLayout::new(8, 8, 0).unwrap();
+        assert!(allocator.clone().allocate(layout, SiteId::host(0)).is_err());
+        let failure = allocator.check_protocol().unwrap_err();
+        assert_eq!(failure.origin, b"tiforth_protocol\0");
+        assert_eq!(failure.code, 0);
+        assert_eq!(
+            failure.text,
+            "TiFlash expression allocation without an active lane"
+        );
     }
 
     #[test]

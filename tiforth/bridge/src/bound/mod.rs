@@ -34,6 +34,15 @@ impl Failure {
             text,
         }
     }
+    fn protocol(text: &str) -> Self {
+        Self {
+            code: 0,
+            state: "HY000",
+            origin: b"tiforth_protocol\0",
+            text: text.into(),
+        }
+    }
+
     // The C++ caller must see the original settings failure even at bind.
     fn settings(error: Decline) -> Self {
         Self {
