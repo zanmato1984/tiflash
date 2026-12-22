@@ -650,7 +650,7 @@ unsafe fn bind_count(
         input,
         groups,
         output_groups,
-        calls,
+        calls: native_calls,
         page_rows,
         zone,
         final_agg,
@@ -660,7 +660,7 @@ unsafe fn bind_count(
     } else {
         CountMode::Partial1
     };
-    let calls = calls
+    let calls = native_calls
         .iter()
         .map(|call| unsafe { call.resolve(mode) })
         .collect::<Result<Vec<_>, _>>()?;
@@ -817,7 +817,16 @@ unsafe fn bind_count(
         BoundCountPlan::Scalar(bound) => bound.output_types(),
     };
     let declared_output = Arc::new(arrays::DeclaredOutput::new(
-        output_types.iter().map(|field| field.nullable).collect(),
+        output_types
+            .iter()
+            .take(output_groups.len())
+            .map(|field| field.nullable)
+            .chain(
+                native_calls
+                    .iter()
+                    .map(|call| call.output_type.wire().declared_nullable()),
+            )
+            .collect(),
     ));
     Ok(BoundCount {
         schema,
@@ -1525,8 +1534,41 @@ mod tests {
                 .any(|column| column.is_null(0))
         );
         if filter_null {
-            // The Selection survivor is the second row of the same input page.
-            batch = batch.narrow(1, 1).unwrap();
+            use tiforth_expression::BoundExpression;
+            use tiforth_functions::scalar::{BIGINT, Scalar, ScalarFunction};
+            use tiforth_operator::{TiForthTypes, selection::SelectionPipe};
+
+            let layout: Vec<_> = (0..fields.len())
+                .map(|slot| LogicalField {
+                    id: slot as u64,
+                    name: "",
+                    sql_type: BIGINT,
+                    nullable: false,
+                })
+                .collect();
+            let logical = LogicalSchema::new(&layout).unwrap();
+            let predicate = BoundExpression::call(
+                ScalarFunction::GtI64,
+                [
+                    BoundExpression::column(layout.len() - 1, logical).unwrap(),
+                    BoundExpression::literal(BIGINT, Scalar::I64(Some(0))).unwrap(),
+                ],
+            )
+            .unwrap();
+            let selection =
+                SelectionPipe::try_new(&[predicate], logical, fragment.input.memory.clone())
+                    .unwrap();
+            let context = TaskContext::<TiForthTypes>::new(
+                (),
+                Arc::new(|| panic!("the filter cannot block")),
+                Arc::new(|_| panic!("the filter cannot wait")),
+            );
+            let OpOutput::PipeEven(survivors) = selection.pipe(&context, 0, Some(batch)).unwrap()
+            else {
+                panic!("the second row must survive the filter");
+            };
+            assert_eq!(survivors.len(), 1);
+            batch = survivors;
         }
         let mut output = Page {
             columns: std::ptr::null(),
@@ -1651,6 +1693,26 @@ mod tests {
         assert_eq!(
             receive_count(&[0], &calls, &columns, true).unwrap(),
             [23, 7].map(|value| Some(i256::from_i128(value)))
+        );
+    }
+
+    #[test]
+    fn max_uses_the_native_output_declaration_at_receipt() {
+        let keys = [23, 23];
+        let values = [99, 101];
+        let nulls = [1, 1];
+        let columns = [
+            arrays::testing::bigints(&keys, None),
+            arrays::testing::bigints(&values, Some(&nulls)),
+        ];
+        let mut max = count_test_call(6, &[1]);
+        let reason = receive_count(&[0], std::slice::from_ref(&max), &columns, false)
+            .expect_err("the host receives MAX under a NOT NULL declaration");
+        assert!(reason.contains("NullabilityViolation"), "{reason}");
+        max.output_type.flags = 0;
+        assert_eq!(
+            receive_count(&[0], &[max], &columns, false).unwrap(),
+            [Some(arrow_buffer::i256::from_i128(23)), None]
         );
     }
 

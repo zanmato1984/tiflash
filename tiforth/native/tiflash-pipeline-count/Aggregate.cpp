@@ -1483,13 +1483,20 @@ Prepared bindPrepared(
         "a different native result width");
     for (size_t i = 0; i < bound.calls.size(); ++i)
     {
-        const auto kind = bound.calls[i].kind;
+        auto & call = bound.calls[i];
+        const auto & result_type = bound.output.getByPosition(bound.output_groups.size() + i).type;
+        // The native receiver's declaration can be stricter than the core's
+        // result type, for example MAX on a declared NOT NULL argument.
+        if (result_type->isNullable())
+            call.output_type.flags &= ~TiDB::ColumnFlagNotNull;
+        else
+            call.output_type.flags |= TiDB::ColumnFlagNotNull;
+        const auto kind = call.kind;
         if (kind == CountKind::Min || kind == CountKind::Max || kind == CountKind::FirstRow
             || kind == CountKind::RawApproxDistinct || kind == CountKind::DecimalSum || kind == CountKind::SumInt)
             continue;
         const auto expected = kind == CountKind::Subtotal ? TypeIndex::Int64 : TypeIndex::UInt64;
-        declineBinding(bound.output.getByPosition(bound.output_groups.size() + i).type->getTypeId() == expected,
-            "F22", "a COUNT value outside its native output type");
+        declineBinding(result_type->getTypeId() == expected, "F22", "a COUNT value outside its native output type");
     }
     // The native output header uses native input slots. The bridge receives
     // only group keys and aggregate arguments, in its own dense slot order.
