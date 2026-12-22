@@ -739,14 +739,7 @@ unsafe fn bind_count(
         .map_err(AggregateError::from)?;
     let schema = Arc::new(Schema::new(
         (0..fields.len())
-            .map(|slot| {
-                logical
-                    .arrow_field(slot)
-                    .map(|field| {
-                        field.with_nullable(fields[slot].nullable || groups.contains(&slot))
-                    })
-                    .map_err(AggregateError::from)
-            })
+            .map(|slot| logical.arrow_field(slot).map_err(AggregateError::from))
             .collect::<Result<Vec<_>, _>>()?,
     ));
     // Bind each call alone first, so a call TiForth does not bind declines
