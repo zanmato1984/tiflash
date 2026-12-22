@@ -26,6 +26,10 @@ namespace DB
 {
 class AggregateContext;
 using AggregateContextPtr = std::shared_ptr<AggregateContext>;
+namespace TiForthCount
+{
+struct PreparedCount;
+}
 
 class PhysicalAggregationBuild : public PhysicalUnary
 {
@@ -43,7 +47,8 @@ public:
         bool is_final_agg_,
         const AggregateDescriptions & aggregate_descriptions_,
         const Names & aggregate_call_names_,
-        const AggregateContextPtr & aggregate_context_)
+        const AggregateContextPtr & aggregate_context_,
+        std::shared_ptr<const TiForthCount::PreparedCount> tiforth_plan_)
         : PhysicalUnary(executor_id_, PlanType::AggregationBuild, schema_, FineGrainedShuffle{}, req_id, child_)
         , before_agg_actions(before_agg_actions_)
         , aggregation_keys(aggregation_keys_)
@@ -54,6 +59,7 @@ public:
         , aggregate_descriptions(aggregate_descriptions_)
         , aggregate_call_names(aggregate_call_names_)
         , aggregate_context(aggregate_context_)
+        , tiforth_plan(std::move(tiforth_plan_))
     {
         // The profile info of Aggregation is collected by PhysicalAggregationConvergent,
         // so calling notTiDBoPerator for PhysicalAggregationBuild to skip collecting profile info.
@@ -81,6 +87,7 @@ private:
     AggregateDescriptions aggregate_descriptions;
     Names aggregate_call_names;
     AggregateContextPtr aggregate_context;
+    std::shared_ptr<const TiForthCount::PreparedCount> tiforth_plan;
 
     OperatorProfileInfos profile_infos;
 };

@@ -13,7 +13,7 @@ use arrow_schema::DataType;
 
 use super::parallel::{
     ParallelFragment, scheduled_count_parallel_drop, scheduled_count_parallel_merge,
-    scheduled_count_parallel_new, scheduled_count_parallel_offer, scheduled_count_parallel_publish,
+    scheduled_count_parallel_offer, scheduled_count_parallel_publish,
     scheduled_count_parallel_read,
 };
 use super::*;
@@ -178,23 +178,21 @@ impl Plan {
         crate::failure::take();
         let mut fragment = std::ptr::null_mut();
         let status = unsafe {
-            scheduled_count_new(
-                FlashCountHost::granting(),
-                2,
-                fields.as_ptr(),
-                fields.len(),
-                groups.as_ptr(),
-                groups.len(),
-                groups.as_ptr(),
-                groups.len(),
-                calls.as_ptr(),
-                calls.len(),
-                &zone,
-                0,
-                self.final_agg,
-                running,
-                &mut fragment,
-            )
+            NativeCountPlan {
+                result_page_rows: 2,
+                input: fields.as_ptr(),
+                input_width: fields.len(),
+                groups: groups.as_ptr(),
+                group_count: groups.len(),
+                output_groups: groups.as_ptr(),
+                output_group_count: groups.len(),
+                calls: calls.as_ptr(),
+                call_count: calls.len(),
+                zone: &zone,
+                execution: 0,
+                final_agg: self.final_agg,
+            }
+            .test_open(FlashCountHost::granting(), running, &mut fragment)
         };
         assert_eq!(status, 0, "{:?}", crate::failure::take());
         let fragment = unsafe { &mut *fragment };
@@ -256,19 +254,22 @@ impl Plan {
         let mut fragment: *mut ParallelFragment = std::ptr::null_mut();
         let mut outputs = 0;
         let status = unsafe {
-            scheduled_count_parallel_new(
+            NativeCountPlan {
+                result_page_rows: 2,
+                input: fields.as_ptr(),
+                input_width: fields.len(),
+                groups: groups.as_ptr(),
+                group_count: groups.len(),
+                output_groups: groups.as_ptr(),
+                output_group_count: groups.len(),
+                calls: calls.as_ptr(),
+                call_count: calls.len(),
+                zone: &zone,
+                execution: 0,
+                final_agg: self.final_agg,
+            }
+            .test_open_parallel(
                 FlashCountHost::granting(),
-                2,
-                fields.as_ptr(),
-                fields.len(),
-                groups.as_ptr(),
-                groups.len(),
-                groups.as_ptr(),
-                groups.len(),
-                calls.as_ptr(),
-                calls.len(),
-                &zone,
-                self.final_agg,
                 lanes,
                 lanes,
                 running,

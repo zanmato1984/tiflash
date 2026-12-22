@@ -4,12 +4,41 @@
 #include <Interpreters/Aggregator.h>
 #include <Interpreters/ExpressionActions.h>
 
+#include <cstdint>
+#include <memory>
+
+namespace tipb
+{
+class Aggregation;
+}
+
+enum class CountExecution : uint32_t
+{
+    Breaker,
+    Local,
+    Streaming
+};
+
 namespace DB
 {
 class AggregateContext;
 namespace TiForthCount
 {
 struct Run;
+struct PreparedCount;
+std::shared_ptr<const PreparedCount> prepareAggregate(
+    const Context &,
+    const tipb::Aggregation &,
+    CountExecution,
+    bool final,
+    const Block & original_input,
+    const Block & input,
+    const Names &,
+    const AggregateDescriptions &,
+    const std::unordered_map<String, TiDB::TiDBCollatorPtr> &,
+    const KeyRefAggFuncMap &,
+    const AggFuncRefKeyMap &,
+    const Names * aggregate_call_names);
 size_t resultQueueCapacity(const PipelineExecutorContext &, size_t);
 void fullResultQueue(PipelineExecutorContext &, const void * queue);
 bool waitForCallerRelease(const PipelineExecutorContext &);
@@ -37,12 +66,26 @@ bool bindBuild(
     const KeyRefAggFuncMap &,
     const AggFuncRefKeyMap &,
     bool final,
-    const Names * aggregate_call_names = nullptr);
+    const Names * aggregate_call_names = nullptr,
+    const PreparedCount * prepared = nullptr);
 bool bindTransform(
-    const Context &, PipelineExecutorContext &, PipelineExecGroupBuilder &, const LoggerPtr &, const String &,
-    bool local, bool streaming, bool final, const Block &, const Block &, const Names &, const AggregateDescriptions &,
-    const std::unordered_map<String, TiDB::TiDBCollatorPtr> &, const KeyRefAggFuncMap &, const AggFuncRefKeyMap &,
-    const Names * aggregate_call_names = nullptr);
+    const Context &,
+    PipelineExecutorContext &,
+    PipelineExecGroupBuilder &,
+    const LoggerPtr &,
+    const String &,
+    bool local,
+    bool streaming,
+    bool final,
+    const Block &,
+    const Block &,
+    const Names &,
+    const AggregateDescriptions &,
+    const std::unordered_map<String, TiDB::TiDBCollatorPtr> &,
+    const KeyRefAggFuncMap &,
+    const AggFuncRefKeyMap &,
+    const Names * aggregate_call_names = nullptr,
+    const PreparedCount * prepared = nullptr);
 bool projectResult(PipelineExecutorContext &, PipelineExecGroupBuilder &, const ExpressionActionsPtr &);
 bool finishBuild(PipelineExecutorContext &, const AggregateContext *, EventPtr * = nullptr);
 bool bindResult(

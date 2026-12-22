@@ -13,9 +13,8 @@ use tiforth_pipeline::types::Batch;
 
 use super::driver::{self, DataTasks};
 use super::{
-    CountBinding, CountCall, CountOperator, CountZone, EOF, Error, Fragment, NativeInput, Page,
-    ResultCode, Terminals, Types, arrays, bind_count, construct, export_page, ffi, native_type,
-    slice,
+    BoundCount, CountOperator, EOF, Error, Fragment, NativeInput, Page, ResultCode, Terminals,
+    Types, arrays, construct, export_page, ffi,
 };
 use crate::native_host::FlashCountHost;
 
@@ -180,22 +179,11 @@ impl ParallelFragment {
     }
 }
 
-/// All descriptor memory is borrowed during this call. The fragment owns the
-/// native allocator until the last dependent Arrow page has been released.
+/// Open a previously bound plan at the actual native lane count.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn scheduled_count_parallel_new(
+pub unsafe extern "C" fn scheduled_count_parallel_open(
+    plan: &BoundCount,
     host: FlashCountHost,
-    page_rows: usize,
-    fields: *const native_type::FieldType,
-    field_count: usize,
-    groups: *const usize,
-    group_count: usize,
-    output_groups: *const usize,
-    output_group_count: usize,
-    calls: *const CountCall,
-    call_count: usize,
-    zone: *const CountZone,
-    final_agg: bool,
     lanes: usize,
     partitions: usize,
     cancelled: unsafe extern "C" fn(*mut c_void) -> bool,
@@ -207,18 +195,7 @@ pub unsafe extern "C" fn scheduled_count_parallel_new(
             .ok_or(Error::InvalidInput("COUNT requires a native build lane"))?;
         let partitions = NonZeroUsize::new(partitions.min(lanes.get()))
             .ok_or(Error::InvalidInput("COUNT requires a merge partition"))?;
-        let binding = CountBinding {
-            input: unsafe { slice(fields, field_count)? },
-            groups: unsafe { slice(groups, group_count)? },
-            output_groups: unsafe { slice(output_groups, output_group_count)? },
-            calls: unsafe { slice(calls, call_count)? },
-            page_rows: NonZeroUsize::new(page_rows)
-                .ok_or(Error::InvalidInput("invalid native result page size"))?,
-            zone: unsafe { zone.as_ref() },
-            final_agg,
-        };
-        let bound = unsafe { bind_count(binding, 0)? };
-        let (input, aggregate, outputs) = bound.open(host, cancelled, lanes, partitions)?;
+        let (input, aggregate, outputs) = plan.open(host, cancelled, lanes, partitions)?;
         let CountOperator::Breaker(aggregate) = aggregate else {
             return Err(Error::InvalidState("COUNT requires a blocking sink"));
         };
@@ -272,6 +249,9 @@ pub unsafe extern "C" fn scheduled_count_parallel_drop(fragment: *mut ParallelFr
 #[cfg(test)]
 mod tests {
     use std::thread;
+
+    use crate::count::{CountCall, NativeCountPlan};
+    use crate::native_type;
 
     use arrow_array::{Int64Array, RecordBatch};
     use arrow_schema::{DataType, Field, Schema};
@@ -424,22 +404,38 @@ mod tests {
         unsafe extern "C" fn running(_: *mut c_void) -> bool {
             false
         }
+        let calls = [CountCall {
+            kind: 0,
+            arguments: std::ptr::null(),
+            width: 0,
+            output_type: native_type::FieldType {
+                tp: 8,
+                flags: 1,
+                width: 20,
+                decimal: 0,
+                collate: 63,
+                array: 0,
+            },
+        }];
         let mut fragment = std::ptr::null_mut();
         let mut outputs = 0;
         let status = unsafe {
-            scheduled_count_parallel_new(
+            NativeCountPlan {
+                result_page_rows: 1,
+                input: std::ptr::null(),
+                input_width: 0,
+                groups: std::ptr::null(),
+                group_count: 0,
+                output_groups: std::ptr::null(),
+                output_group_count: 0,
+                calls: calls.as_ptr(),
+                call_count: calls.len(),
+                zone: std::ptr::null(),
+                execution: 0,
+                final_agg: true,
+            }
+            .test_open_parallel(
                 FlashCountHost::refusing(),
-                1,
-                std::ptr::null(),
-                0,
-                std::ptr::null(),
-                0,
-                std::ptr::null(),
-                0,
-                std::ptr::null(),
-                0,
-                std::ptr::null(),
-                false,
                 0,
                 1,
                 running,

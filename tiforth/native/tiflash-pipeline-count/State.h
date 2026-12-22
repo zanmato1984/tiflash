@@ -26,11 +26,11 @@ class FragmentBoundaryReceipt;
 
 extern "C" {
 struct CountFragment;
+struct BoundCountPlan;
 struct ParallelCountFragment;
 struct CountZone;
 CountZone * scheduled_count_zone(BoundFlashDagSettings, bool, BoundFlashMessage);
 void scheduled_count_drop_zone(CountZone *);
-enum class CountExecution : uint32_t { Breaker, Local, Streaming };
 enum class CountKind : uint32_t
 {
     Rows, Null, Column, Distinct, Subtotal, Min, Max, FirstRow, RawApproxDistinct, DecimalSum, SumInt,
@@ -42,6 +42,23 @@ struct CountCall
     size_t width;
     BoundFlashType output_type{};
 };
+struct NativeCountPlan
+{
+    size_t result_page_rows;
+    const BoundFlashType * input;
+    size_t input_width;
+    const size_t * groups;
+    size_t group_count;
+    const size_t * output_groups;
+    size_t output_group_count;
+    const CountCall * calls;
+    size_t call_count;
+    const CountZone * zone;
+    CountExecution execution;
+    bool final_agg;
+};
+int scheduled_count_bind(const NativeCountPlan *, BoundCountPlan **);
+void scheduled_count_drop_plan(BoundCountPlan *);
 struct CountPage
 {
     const BoundFlashOutput * columns;
@@ -55,28 +72,16 @@ struct CountStats
 {
     size_t borrowed, merges, reads, runnable_inputs;
 };
-int scheduled_count_new(FlashCountHost, size_t, const BoundFlashType *, size_t, const size_t *, size_t,
-                        const size_t *, size_t, const CountCall *, size_t, const CountZone *, CountExecution,
-                        bool, bool (*)(void *), CountFragment **);
+int scheduled_count_open(const BoundCountPlan *, FlashCountHost, bool (*)(void *), CountFragment **);
 int scheduled_count_offer(CountFragment *, const BoundFlashPage *);
-int scheduled_count_parallel_new(
+int scheduled_count_parallel_open(
+    const BoundCountPlan *,
     FlashCountHost,
-    size_t,
-    const BoundFlashType *,
-    size_t,
-    const size_t *,
-    size_t,
-    const size_t *,
-    size_t,
-    const CountCall *,
-    size_t,
-    const CountZone *,
-    bool,
-    size_t,
-    size_t,
+    size_t lanes,
+    size_t partitions,
     bool (*)(void *),
     ParallelCountFragment **,
-    size_t *);
+    size_t * output_count);
 int scheduled_count_parallel_offer(const ParallelCountFragment *, size_t, const BoundFlashPage *);
 int scheduled_count_parallel_merge(const ParallelCountFragment *, size_t);
 int scheduled_count_parallel_publish(const ParallelCountFragment *);
@@ -84,21 +89,10 @@ int scheduled_count_parallel_read(const ParallelCountFragment *, size_t, CountPa
 void scheduled_count_parallel_drop(ParallelCountFragment *);
 // A shared Local or ForceStreaming task group. Each host lease transfers
 // at entry, and success writes one independent fragment handle per lane.
-int scheduled_count_transform_group_new(
+int scheduled_count_transform_group_open(
+    const BoundCountPlan *,
     const FlashCountHost *,
-    size_t,
-    size_t,
-    const BoundFlashType *,
-    size_t,
-    const size_t *,
-    size_t,
-    const size_t *,
-    size_t,
-    const CountCall *,
-    size_t,
-    const CountZone *,
-    CountExecution,
-    bool,
+    size_t lanes,
     bool (*)(void *),
     CountFragment **);
 int scheduled_count_transform(CountFragment *, const BoundFlashPage *);

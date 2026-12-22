@@ -448,7 +448,7 @@ enum BoundCountPlan {
     Hash(BoundHashAggPlan, HashAggRoute),
 }
 
-struct BoundCount {
+pub struct BoundCount {
     schema: Arc<Schema>,
     declared_output: Arc<arrays::DeclaredOutput>,
     fsp: Box<[u8]>,
@@ -476,7 +476,7 @@ fn shape_hash(
 
 impl BoundCount {
     fn open(
-        self,
+        &self,
         host: FlashCountHost,
         cancelled: unsafe extern "C" fn(*mut c_void) -> bool,
         input_lanes: NonZeroUsize,
@@ -486,7 +486,7 @@ impl BoundCount {
         let check_host = host.clone();
         let memory = HostMemory::new(host);
         let check = move || check_cancelled(&check_host, cancelled);
-        let (operator, outputs) = match self.plan {
+        let (operator, outputs) = match &self.plan {
             BoundCountPlan::Scalar(plan) => {
                 let bound = plan.with_input_tasks(input_lanes);
                 let outputs = bound.output_tasks();
@@ -496,7 +496,7 @@ impl BoundCount {
                 (CountOperator::Breaker(sink), outputs)
             }
             BoundCountPlan::Hash(plan, route) => {
-                let bound = shape_hash(&plan, route, input_lanes, merge_lanes)?;
+                let bound = shape_hash(plan, *route, input_lanes, merge_lanes)?;
                 match route {
                     HashAggRoute::Resident => {
                         let outputs = bound.output_tasks();
@@ -527,9 +527,9 @@ impl BoundCount {
         };
         Ok((
             NativeInput {
-                schema: self.schema,
-                declared_output: self.declared_output,
-                fsp: self.fsp,
+                schema: self.schema.clone(),
+                declared_output: self.declared_output.clone(),
+                fsp: self.fsp.clone(),
                 memory,
                 fit_decimal_results: self.fit_decimal_results,
             },
@@ -541,18 +541,18 @@ impl BoundCount {
     /// Attach all native lanes to one BP channel and one task group. Its
     /// terminals, waits and working state are indexed by the host lane.
     fn open_transform_group(
-        self,
+        &self,
         hosts: Vec<FlashCountHost>,
         cancelled: unsafe extern "C" fn(*mut c_void) -> bool,
     ) -> Result<Vec<Fragment>, Error> {
         let (BoundCountPlan::Hash(plan, route), Some(dop)) =
-            (self.plan, NonZeroUsize::new(hosts.len()))
+            (&self.plan, NonZeroUsize::new(hosts.len()))
         else {
             return Err(Error::InvalidInput(
                 "COUNT requires grouped native transform lanes",
             ));
         };
-        let bound = shape_hash(&plan, route, dop, NonZeroUsize::MIN)?;
+        let bound = shape_hash(plan, *route, dop, NonZeroUsize::MIN)?;
         let lanes = dop.get();
         let hosts: Vec<_> = hosts.into_iter().map(Arc::new).collect();
         let check_host = hosts[0].clone();
@@ -822,6 +822,14 @@ unsafe fn bind_count(binding: CountBinding<'_>, execution: u32) -> Result<BoundC
             page_rows,
         )
         .map_err(plan_step)?;
+        // Refuse an incompatible SQL route before the host commits the
+        // fragment. Actual task counts are applied when it opens.
+        bound
+            .check_shape(HashAggShape {
+                route,
+                ..HashAggShape::resident(NonZeroUsize::MIN)
+            })
+            .map_err(phase_step)?;
         BoundCountPlan::Hash(bound, route)
     };
     let output_types = match &plan {
@@ -849,9 +857,9 @@ unsafe fn bind_count(binding: CountBinding<'_>, execution: u32) -> Result<BoundC
     })
 }
 
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn scheduled_count_new(
-    host: FlashCountHost,
+/// Host declarations are borrowed only until the SQL plan has been bound.
+#[repr(C)]
+pub struct NativeCountPlan {
     result_page_rows: usize,
     input: *const native_type::FieldType,
     input_width: usize,
@@ -864,24 +872,98 @@ pub unsafe extern "C" fn scheduled_count_new(
     zone: *const CountZone,
     execution: u32,
     final_agg: bool,
+}
+
+impl NativeCountPlan {
+    unsafe fn bind(&self) -> Result<BoundCount, Error> {
+        let binding = CountBinding {
+            input: unsafe { slice(self.input, self.input_width)? },
+            groups: unsafe { slice(self.groups, self.group_count)? },
+            output_groups: unsafe { slice(self.output_groups, self.output_group_count)? },
+            calls: unsafe { slice(self.calls, self.call_count)? },
+            page_rows: NonZeroUsize::new(self.result_page_rows)
+                .ok_or(Error::InvalidInput("invalid native result page size"))?,
+            zone: unsafe { self.zone.as_ref() },
+            final_agg: self.final_agg,
+        };
+        unsafe { bind_count(binding, self.execution) }
+    }
+}
+
+#[cfg(test)]
+impl NativeCountPlan {
+    unsafe fn with_test_plan(self, run: impl FnOnce(&BoundCount) -> i32) -> i32 {
+        let mut plan = std::ptr::null_mut();
+        let status = unsafe { scheduled_count_bind(&self, &mut plan) };
+        if status != 0 {
+            return status;
+        }
+        let plan = unsafe { Box::from_raw(plan) };
+        run(&plan)
+    }
+
+    unsafe fn test_open(
+        self,
+        host: FlashCountHost,
+        cancelled: unsafe extern "C" fn(*mut c_void) -> bool,
+        out: *mut *mut Fragment,
+    ) -> i32 {
+        unsafe { self.with_test_plan(|plan| scheduled_count_open(plan, host, cancelled, out)) }
+    }
+
+    unsafe fn test_open_parallel(
+        self,
+        host: FlashCountHost,
+        lanes: usize,
+        partitions: usize,
+        cancelled: unsafe extern "C" fn(*mut c_void) -> bool,
+        out: &mut *mut parallel::ParallelFragment,
+        output_count: &mut usize,
+    ) -> i32 {
+        unsafe {
+            self.with_test_plan(|plan| {
+                parallel::scheduled_count_parallel_open(
+                    plan,
+                    host,
+                    lanes,
+                    partitions,
+                    cancelled,
+                    out,
+                    output_count,
+                )
+            })
+        }
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn scheduled_count_bind(
+    declarations: &NativeCountPlan,
+    out: &mut *mut BoundCount,
+) -> i32 {
+    construct(|| {
+        let plan = unsafe { declarations.bind()? };
+        *out = Box::into_raw(Box::new(plan));
+        Ok(0)
+    })
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn scheduled_count_drop_plan(plan: *mut BoundCount) {
+    unsafe { drop(Box::from_raw(plan)) };
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn scheduled_count_open(
+    plan: &BoundCount,
+    host: FlashCountHost,
     cancelled: unsafe extern "C" fn(*mut c_void) -> bool,
     out: *mut *mut Fragment,
 ) -> i32 {
     construct(|| {
         let out = NonNull::new(out).ok_or(Error::InvalidInput("missing fragment destination"))?;
-        let binding = CountBinding {
-            input: unsafe { slice(input, input_width)? },
-            groups: unsafe { slice(groups, group_count)? },
-            output_groups: unsafe { slice(output_groups, output_group_count)? },
-            calls: unsafe { slice(calls, call_count)? },
-            page_rows: NonZeroUsize::new(result_page_rows)
-                .ok_or(Error::InvalidInput("invalid native result page size"))?,
-            zone: unsafe { zone.as_ref() },
-            final_agg,
-        };
-        let bound = unsafe { bind_count(binding, execution)? };
         let (input, operator, _) =
-            bound.open(host, cancelled, NonZeroUsize::MIN, NonZeroUsize::MIN)?;
+            plan.open(host, cancelled, NonZeroUsize::MIN, NonZeroUsize::MIN)?;
         let terminals = Arc::new(Terminals::new(1, 1));
         let stage = match operator {
             CountOperator::Breaker(sink) => Stage::new(sink, terminals.clone())?,
@@ -896,46 +978,24 @@ pub unsafe extern "C" fn scheduled_count_new(
 /// Transfer all of the native lane allocators and return one independent
 /// handle per lane. The handles share the compiled BP tasks.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn scheduled_count_transform_group_new(
+pub unsafe extern "C" fn scheduled_count_transform_group_open(
+    plan: &BoundCount,
     hosts: *const FlashCountHost,
     lanes: usize,
-    result_page_rows: usize,
-    input: *const native_type::FieldType,
-    input_width: usize,
-    groups: *const usize,
-    group_count: usize,
-    output_groups: *const usize,
-    output_group_count: usize,
-    calls: *const CountCall,
-    call_count: usize,
-    zone: *const CountZone,
-    execution: u32,
-    final_agg: bool,
     cancelled: unsafe extern "C" fn(*mut c_void) -> bool,
     out: *mut *mut Fragment,
 ) -> i32 {
     construct(|| {
         let hosts = unsafe { slice(hosts, lanes)? }
             .iter()
-            // The caller transfers each lease, including if binding fails.
+            // The caller transfers each lease, including if opening fails.
             .map(|host| unsafe { std::ptr::from_ref(host).read() })
             .collect();
         if lanes == 0 {
             return Err(Error::InvalidInput("missing transform tasks"));
         }
         let out = NonNull::new(out).ok_or(Error::InvalidInput("missing transform destinations"))?;
-        let binding = CountBinding {
-            input: unsafe { slice(input, input_width)? },
-            groups: unsafe { slice(groups, group_count)? },
-            output_groups: unsafe { slice(output_groups, output_group_count)? },
-            calls: unsafe { slice(calls, call_count)? },
-            page_rows: NonZeroUsize::new(result_page_rows)
-                .ok_or(Error::InvalidInput("invalid native result page size"))?,
-            zone: unsafe { zone.as_ref() },
-            final_agg,
-        };
-        let bound = unsafe { bind_count(binding, execution)? };
-        for (lane, fragment) in bound
+        for (lane, fragment) in plan
             .open_transform_group(hosts, cancelled)?
             .into_iter()
             .enumerate()
@@ -1217,12 +1277,12 @@ mod tests {
         false
     }
 
-    /// A constructor classifies its failure before the host commits a route:
+    /// Binding classifies its failure before the host commits a route:
     /// an execution shape or a call TiForth does not bind declines with the
     /// part of the request it is about, and a request the host should never
     /// send breaks the contract.
     #[test]
-    fn a_failed_construction_says_whether_it_declined() {
+    fn a_failed_plan_binding_says_whether_it_declined() {
         let field = |tp, flags| native_type::FieldType {
             tp,
             flags,
@@ -1242,59 +1302,56 @@ mod tests {
             output_type: field(8, 0),
         };
         let zone = CountZone(CivilTimeZone::UTC);
-        let start = |calls: &[CountCall], execution| {
+        let bind = |calls: &[CountCall], execution| {
             crate::failure::take();
-            let mut fragment = std::ptr::null_mut();
-            let status = unsafe {
-                scheduled_count_new(
-                    FlashCountHost::granting(),
-                    1,
-                    input.as_ptr(),
-                    input.len(),
-                    groups.as_ptr(),
-                    groups.len(),
-                    groups.as_ptr(),
-                    groups.len(),
-                    calls.as_ptr(),
-                    calls.len(),
-                    &zone,
-                    execution,
-                    false,
-                    running,
-                    &mut fragment,
-                )
+            let declarations = NativeCountPlan {
+                result_page_rows: 1,
+                input: input.as_ptr(),
+                input_width: input.len(),
+                groups: groups.as_ptr(),
+                group_count: groups.len(),
+                output_groups: groups.as_ptr(),
+                output_group_count: groups.len(),
+                calls: calls.as_ptr(),
+                call_count: calls.len(),
+                zone: &zone,
+                execution,
+                final_agg: false,
             };
-            if !fragment.is_null() {
-                unsafe { scheduled_count_drop(fragment) };
+            let mut plan = std::ptr::null_mut();
+            let status = unsafe { scheduled_count_bind(&declarations, &mut plan) };
+            assert_eq!(status == 0, !plan.is_null());
+            if !plan.is_null() {
+                unsafe { scheduled_count_drop_plan(plan) };
             }
             status
         };
         // Native ForceStreaming (2) passes any aggregate through; TiForth's
-        // streams only COUNT subtotals, so a MAX there declines the phase.
-        assert_eq!(start(&[call(6)], 2), FAILED);
+        // streaming route handles COUNT subtotals, so a MAX declines.
+        assert_eq!(bind(&[call(6)], 2), FAILED);
         assert_failed_as(
             FailureKind::Decline(DeclineScope::Phase),
             "ForceStreaming requires grouped scalar COUNT partial rows",
         );
         // The same MAX binds in a blocking aggregate.
-        assert_eq!(start(&[call(6)], 0), 0);
+        assert_eq!(bind(&[call(6)], 0), 0);
         assert_eq!(take_through_abi(), None);
         // A raw approximate DISTINCT state over a BIGINT is a call TiForth
         // does not bind, in any phase.
         for execution in [0, 2] {
-            assert_eq!(start(&[call(8)], execution), FAILED);
+            assert_eq!(bind(&[call(8)], execution), FAILED);
             assert_failed_as(
                 FailureKind::Decline(DeclineScope::Function),
                 "raw approximate DISTINCT requires a byte column",
             );
         }
-        assert_eq!(start(&[call(6)], 77), FAILED);
+        assert_eq!(bind(&[call(6)], 77), FAILED);
         assert_failed_as(
             FailureKind::Mismatch,
             "unknown scheduled aggregation execution 77",
         );
         // No host binding sends an unknown call kind.
-        assert_eq!(start(&[call(99)], 0), FAILED);
+        assert_eq!(bind(&[call(99)], 0), FAILED);
         assert_failed_as(FailureKind::Mismatch, "invalid native aggregate arguments");
         // Nor a MAX of a slot it did not declare.
         let missing = [7usize];
@@ -1304,7 +1361,7 @@ mod tests {
             width: 1,
             output_type: field(8, 0),
         };
-        assert_eq!(start(&[max_of_missing], 0), FAILED);
+        assert_eq!(bind(&[max_of_missing], 0), FAILED);
         assert_failed_as(FailureKind::Mismatch, "MIN/MAX argument is out of range");
     }
 
@@ -1769,23 +1826,21 @@ mod tests {
     #[test]
     fn a_failed_count_call_leaves_its_reason() {
         let status = unsafe {
-            scheduled_count_new(
-                FlashCountHost::refusing(),
-                1,
-                std::ptr::null(),
-                0,
-                std::ptr::null(),
-                0,
-                std::ptr::null(),
-                0,
-                std::ptr::null(),
-                0,
-                std::ptr::null(),
-                0,
-                false,
-                running,
-                std::ptr::null_mut(),
-            )
+            NativeCountPlan {
+                result_page_rows: 1,
+                input: std::ptr::null(),
+                input_width: 0,
+                groups: std::ptr::null(),
+                group_count: 0,
+                output_groups: std::ptr::null(),
+                output_group_count: 0,
+                calls: std::ptr::null(),
+                call_count: 0,
+                zone: std::ptr::null(),
+                execution: 0,
+                final_agg: false,
+            }
+            .test_open(FlashCountHost::refusing(), running, std::ptr::null_mut())
         };
         assert_eq!(status, FAILED);
         assert_failed_as(
@@ -1869,23 +1924,21 @@ mod tests {
             crate::failure::take();
             let mut fragment = std::ptr::null_mut();
             let status = unsafe {
-                scheduled_count_new(
-                    FlashCountHost::granting(),
-                    1,
-                    input.as_ptr(),
-                    input.len(),
-                    groups.as_ptr(),
-                    groups.len(),
-                    groups.as_ptr(),
-                    groups.len(),
-                    calls.as_ptr(),
-                    calls.len(),
-                    &zone,
-                    0,
+                NativeCountPlan {
+                    result_page_rows: 1,
+                    input: input.as_ptr(),
+                    input_width: input.len(),
+                    groups: groups.as_ptr(),
+                    group_count: groups.len(),
+                    output_groups: groups.as_ptr(),
+                    output_group_count: groups.len(),
+                    calls: calls.as_ptr(),
+                    call_count: calls.len(),
+                    zone: &zone,
+                    execution: 0,
                     final_agg,
-                    running,
-                    &mut fragment,
-                )
+                }
+                .test_open(FlashCountHost::granting(), running, &mut fragment)
             };
             assert_eq!(
                 (status, take_through_abi()),

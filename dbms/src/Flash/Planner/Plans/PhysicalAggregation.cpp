@@ -33,6 +33,8 @@
 #include <Operators/AutoPassThroughAggregateTransform.h>
 #include <Operators/LocalAggregateTransform.h>
 
+#include <optional>
+
 #include "tiflash-pipeline-count/Hooks.h"
 
 namespace DB
@@ -132,6 +134,33 @@ PhysicalPlanNodePtr PhysicalAggregation::build(
         aggregate_descriptions,
         aggregate_call_names,
         expr_after_agg_actions);
+#ifdef TIFORTH_SERVER_ADAPTER
+    std::optional<CountExecution> tiforth_execution;
+    if (fine_grained_shuffle.enabled())
+    {
+        if (!auto_pass_through_switcher.enabled())
+            tiforth_execution = CountExecution::Local;
+    }
+    else if (!auto_pass_through_switcher.enabled())
+        tiforth_execution = CountExecution::Breaker;
+    else if (auto_pass_through_switcher.forceStreaming())
+        tiforth_execution = CountExecution::Streaming;
+
+    if (tiforth_execution)
+        physical_agg->tiforth_plan = TiForthCount::prepareAggregate(
+            context,
+            aggregation,
+            *tiforth_execution,
+            physical_agg->is_final_agg,
+            child->getSampleBlock(),
+            before_agg_actions->getSampleBlock(),
+            aggregation_keys,
+            aggregate_descriptions,
+            collators,
+            key_ref_agg_func,
+            agg_func_ref_key,
+            &aggregate_call_names);
+#endif
     return physical_agg;
 }
 
@@ -328,7 +357,8 @@ void PhysicalAggregation::buildPipelineExecGroupImpl(
             aggregation_collators,
             key_ref_agg_func,
             agg_func_ref_key,
-            &aggregate_call_names))
+            &aggregate_call_names,
+            tiforth_plan.get()))
     {
         executeExpression(exec_context, group_builder, expr_after_agg, log);
         return;
@@ -440,7 +470,8 @@ void PhysicalAggregation::buildPipeline(
             is_final_agg,
             aggregate_descriptions,
             aggregate_call_names,
-            aggregate_context);
+            aggregate_context,
+            tiforth_plan);
         // Break the pipeline for agg_build.
         auto agg_build_builder = builder.breakPipeline(agg_build);
         // agg_build pipeline.
