@@ -403,7 +403,7 @@ pub unsafe fn bind(
         None
     };
     let flags = settings.flags;
-    let prepared = stream::prepare(&declared, &outputs, selection, settings)?;
+    let prepared = stream::prepare(&declared, &outputs, &output_nullable, selection, settings)?;
     Ok(Plan {
         outputs,
         flags,
@@ -792,6 +792,30 @@ mod tests {
             .collect();
         assert_eq!(nullable, [true, true, false, false]);
         assert_eq!(plan.output_nullable, [true; 4]);
+    }
+
+    #[test]
+    fn projection_evaluates_native_null_using_the_plan_output_declaration() {
+        let source = [bigint(1)];
+        let columns = [crate::arrays::testing::bigints(&[7, 99], Some(&[0, 1]))];
+        for flags in [0, 1] {
+            let nodes = [
+                node(bigint(1), COLUMN, 0, S::UNSPECIFIED, &[]),
+                node(bigint(1), INT64, 1, S::UNSPECIFIED, &[]),
+                node(bigint(flags), CALL, 0, S::PLUS_INT, &[0, 1]),
+            ];
+            let plan = unsafe { bind(&source, &nodes, &[2], false, &dag()) }.unwrap();
+            assert!(!plan.outputs[0].1.result_type().nullable);
+            let output = stream::execute(&plan, &columns, 2);
+            if flags == 0 {
+                let output = output.unwrap();
+                assert_eq!(output.len(), 1);
+                assert_eq!(output[0].1, [Some(arrow_buffer::i256::from_i128(8)), None]);
+            } else {
+                let failure = output.unwrap_err();
+                assert!(failure.text.contains("NullabilityViolation"), "{failure:?}");
+            }
+        }
     }
 
     /// Go's MPP AVG split divides by `CASE WHEN count = 0 THEN 1 ELSE count

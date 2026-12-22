@@ -402,6 +402,7 @@ pub struct Prepared {
 pub(super) fn prepare(
     fields: &[LogicalField<'_>],
     outputs: &[(String, BoundExpression)],
+    output_nullable: &[bool],
     selection: Option<Arc<SelectionPlan>>,
     settings: StatementSettings,
 ) -> Result<Prepared, Failure> {
@@ -429,11 +430,12 @@ pub(super) fn prepare(
     let operator = match selection {
         Some(selection) => Operator::Selection(selection),
         None => Operator::Projection(Box::new(
-            Projection::build_bound(
+            Projection::build_bound_with_output_nullability(
                 outputs,
                 logical,
                 HostMemory::new(Arc::new(Unprovisioned)),
                 0,
+                output_nullable,
             )
             .map_err(Failure::transport)?,
         )),
@@ -815,18 +817,13 @@ mod tests {
     fn receive_physical_null(
         memory: HostMemory,
         build: impl FnOnce(LogicalSchema<'static>, HostMemory) -> SharedPipeOp<TiForthTypes>,
-        output_nullable: Option<bool>,
         written: &mut Rows,
     ) -> Result<(), Failure> {
         let schema = Arc::new(Schema::new(vec![Field::new("0", DataType::Int64, false)]));
         let logical = LogicalSchema::new(&DECLARED_VALUE).unwrap();
-        let declared = match output_nullable {
-            None => Declared::Input(schema.clone()),
-            Some(nullable) => Declared::Outputs(arrays::DeclaredOutput::new(vec![nullable])),
-        };
         let run = Run::assemble(
             build(logical, memory.clone()),
-            declared,
+            Declared::Input(schema.clone()),
             None,
             memory,
             vec![HostLane {
@@ -870,49 +867,10 @@ mod tests {
                     .instance(memory, ExpressionConfig::default(), 1)
                     .unwrap()
             },
-            None,
             &mut written,
         )
         .unwrap();
         assert_eq!(written, [values(&[7])]);
-    }
-
-    #[test]
-    fn projection_evaluates_a_physical_null_before_native_receipt() {
-        use tiforth_functions::scalar::{BIGINT, Scalar, ScalarFunction};
-
-        let build = |logical, memory: HostMemory| {
-            let expression = BoundExpression::call(
-                ScalarFunction::PlusInt,
-                [
-                    BoundExpression::column(0, logical).unwrap(),
-                    BoundExpression::literal(BIGINT, Scalar::I64(Some(1))).unwrap(),
-                ],
-            )
-            .unwrap();
-            let projection = Projection::build_bound(
-                &[("answer".to_owned(), expression)],
-                logical,
-                memory.clone(),
-                0,
-            )
-            .unwrap();
-            Operator::Projection(Box::new(projection))
-                .instance(memory, ExpressionConfig::default(), 1)
-                .unwrap()
-        };
-        let memory = HostMemory::new(Arc::new(LaneMemory::default()));
-        let mut written = Rows::new();
-        let failure = receive_physical_null(memory.clone(), build, Some(false), &mut written)
-            .expect_err("NULL cannot reach a NOT NULL output");
-        assert!(failure.text.contains("NullabilityViolation"), "{failure:?}");
-        assert!(written.is_empty());
-
-        receive_physical_null(memory, build, Some(true), &mut written).unwrap();
-        assert_eq!(
-            written,
-            [vec![Some(arrow_buffer::i256::from_i128(8)), None]]
-        );
     }
 
     #[test]
@@ -922,7 +880,6 @@ mod tests {
         receive_physical_null(
             memory,
             |_, _| Arc::new(tiforth_operator::limit::Limit::new(0, 1)),
-            None,
             &mut written,
         )
         .unwrap();
