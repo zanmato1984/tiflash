@@ -1539,7 +1539,15 @@ Prepared bindPrepared(
     bound.calls = bindAggregates(
         original, original_input, input, keys, aggregates, key_ref_agg_func, agg_func_ref_key, final,
         aggregate_call_names, argument_collations);
-    bound.output = Aggregator::Params::getHeader(input, bound.groups, aggregates, key_ref_agg_func, true);
+    // Planning samples can declare a grouping column without holding a column object.
+    Block header_input = input;
+    for (const auto key_slot : bound.groups)
+    {
+        auto & key = header_input.getByPosition(key_slot);
+        if (!key.column)
+            key.column = key.type->createColumn();
+    }
+    bound.output = Aggregator::Params::getHeader(header_input, bound.groups, aggregates, key_ref_agg_func, true);
     bindingInvariant(bound.output.columns() == bound.output_groups.size() + bound.calls.size(),
         "a different native result width");
     for (size_t i = 0; i < bound.calls.size(); ++i)
