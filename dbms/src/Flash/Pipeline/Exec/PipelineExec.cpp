@@ -19,6 +19,8 @@
 #include <Operators/OperatorHelper.h>
 #include <common/logger_useful.h>
 
+#include "tiflash-bound/RouteLog.h"
+
 namespace DB
 {
 namespace FailPoints
@@ -80,7 +82,7 @@ PipelineExec::PipelineExec(
     TransformOps && transform_ops_,
     SinkOpPtr && sink_op_,
     bool has_pipeline_breaker_wait_time_,
-    std::unique_ptr<TiForthBound::RouteRecords> route_records_)
+    TiForthBound::RouteRecordsPtr route_records_)
     : source_op(std::move(source_op_))
     , transform_ops(std::move(transform_ops_))
     , sink_op(std::move(sink_op_))
@@ -89,6 +91,8 @@ PipelineExec::PipelineExec(
 {
     FAIL_POINT_TRIGGER_EXCEPTION(FailPoints::random_pipeline_model_execute_prefix_failpoint);
 }
+
+PipelineExec::~PipelineExec() = default;
 
 template <bool record_routes>
 void PipelineExec::executePrefixImpl()

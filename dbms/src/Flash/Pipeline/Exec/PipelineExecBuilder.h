@@ -23,7 +23,7 @@ struct PipelineExecBuilder
     SourceOpPtr source_op;
     TransformOps transform_ops;
     SinkOpPtr sink_op;
-    std::unique_ptr<TiForthBound::RouteRecords> route_records;
+    TiForthBound::RouteRecordsPtr route_records;
 
     void setSourceOp(SourceOpPtr && source_op_);
     void appendTransformOp(TransformOpPtr && transform_op);

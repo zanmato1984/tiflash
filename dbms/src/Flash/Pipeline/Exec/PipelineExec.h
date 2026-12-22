@@ -18,10 +18,18 @@
 
 #include <memory>
 
-#include "../../../../../tiforth/native/tiflash-bound/RouteLog.h"
-
 namespace DB
 {
+namespace TiForthBound
+{
+class RouteRecords;
+struct RouteRecordsDeleter
+{
+    void operator()(RouteRecords *) const noexcept;
+};
+using RouteRecordsPtr = std::unique_ptr<RouteRecords, RouteRecordsDeleter>;
+} // namespace TiForthBound
+
 // The executor for push model operator.
 // A pipeline will generate multiple pipeline_execs.
 // data flow: source --> transform --> .. --> transform --> sink
@@ -33,7 +41,8 @@ public:
         TransformOps && transform_ops_,
         SinkOpPtr && sink_op_,
         bool has_pipeline_breaker_wait_time_,
-        std::unique_ptr<TiForthBound::RouteRecords> route_records_);
+        TiForthBound::RouteRecordsPtr route_records_ = {});
+    ~PipelineExec();
 
     void executePrefix();
     void executeSuffix();
@@ -85,7 +94,7 @@ private:
     SourceOpPtr source_op;
     TransformOps transform_ops;
     SinkOpPtr sink_op;
-    std::unique_ptr<TiForthBound::RouteRecords> route_records;
+    TiForthBound::RouteRecordsPtr route_records;
     bool has_pipeline_breaker_wait_time = false;
     bool source_prefix_executed = false;
 

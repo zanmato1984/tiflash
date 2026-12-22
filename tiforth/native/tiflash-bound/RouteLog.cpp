@@ -100,11 +100,12 @@ void addRecord(
         record.set("cause", cause);
     std::ostringstream json;
     record.stringify(json);
-    auto line = std::move(json).str();
-    probeRecord(line);
-    records.add(executor, std::move(line));
+    records.add(executor, std::move(json).str());
 }
 } // namespace
+
+void RouteRecordsDeleter::operator()(RouteRecords * records) const noexcept
+{ delete records; }
 
 RouteRecords::RouteRecords(LoggerPtr log_)
     : log(std::move(log_))
@@ -117,7 +118,10 @@ void RouteRecords::opened(const Operator & executor) const
 {
     if (const auto entry = records.find(&executor); entry != records.end())
         for (const auto & line : entry->second)
+        {
+            probeRecord(line);
             LOG_INFO(log, "TiForth executor route {}", line);
+        }
 }
 
 bool isTiForthExecutor(const Operator & executor)
@@ -139,7 +143,7 @@ void recordRoute(
     if (!route)
         return;
     if (!lane.route_records)
-        lane.route_records = std::make_unique<RouteRecords>(ctx.getDAGContext()->log);
+        lane.route_records.reset(new RouteRecords(ctx.getDAGContext()->log));
     auto & records = *lane.route_records;
     const auto stmt = routeStatement(ctx);
     const bool on = route->enabled;
