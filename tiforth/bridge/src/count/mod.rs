@@ -1607,35 +1607,35 @@ mod tests {
     }
 
     #[test]
-    fn grouped_count_and_sum_read_physical_validity() {
+    fn grouped_sum_and_max_read_physical_validity() {
         use arrow_buffer::i256;
 
         let keys = [23, 23];
-        let values = [0, 7];
+        let values = [99, 7];
         let nulls = [1, 0];
         let columns = [
             arrays::testing::bigints(&keys, None),
             arrays::testing::bigints(&values, Some(&nulls)),
         ];
-        let calls = [count_test_call(2, &[1]), count_test_call(10, &[1])];
+        let calls = [count_test_call(10, &[1]), count_test_call(6, &[1])];
         for filter_null in [false, true] {
             let result = receive_count(&[0], &calls, &columns, filter_null).unwrap();
-            assert_eq!(result, [23, 1, 7].map(|value| Some(i256::from_i128(value))));
+            assert_eq!(result, [23, 7, 7].map(|value| Some(i256::from_i128(value))));
         }
     }
 
     #[test]
-    fn scalar_count_reads_physical_validity() {
+    fn scalar_sum_reads_physical_validity() {
         use arrow_buffer::i256;
 
-        let values = [0, 7];
+        let values = [99, 7];
         let nulls = [1, 0];
         let columns = [arrays::testing::bigints(&values, Some(&nulls))];
-        let calls = [count_test_call(2, &[0])];
+        let calls = [count_test_call(10, &[0])];
         for filter_null in [false, true] {
             assert_eq!(
                 receive_count(&[], &calls, &columns, filter_null).unwrap(),
-                [Some(i256::from_i128(1))]
+                [Some(i256::from_i128(7))]
             );
         }
     }
