@@ -1467,28 +1467,39 @@ mod tests {
         }
     }
 
-    fn receive_local_count(filter_null: bool) -> Result<Vec<Option<arrow_buffer::i256>>, String> {
-        let field = native_type::FieldType {
-            tp: 8,
-            flags: 1,
-            width: 20,
-            decimal: 0,
-            collate: 63,
-            array: 0,
-        };
+    const NOT_NULL_BIGINT: native_type::FieldType = native_type::FieldType {
+        tp: 8,
+        flags: 1,
+        width: 20,
+        decimal: 0,
+        collate: 63,
+        array: 0,
+    };
+
+    fn count_test_call(kind: u32, arguments: &[usize]) -> CountCall {
+        CountCall {
+            kind,
+            arguments: arguments.as_ptr(),
+            width: arguments.len(),
+            output_type: NOT_NULL_BIGINT,
+        }
+    }
+
+    fn receive_local_count(
+        groups: &[usize],
+        calls: &[CountCall],
+        columns: &[arrays::Column],
+        filter_null: bool,
+    ) -> Result<Vec<Option<arrow_buffer::i256>>, String> {
+        let fields = vec![NOT_NULL_BIGINT; columns.len()];
         let zone = CountZone(CivilTimeZone::UTC);
         let bound = unsafe {
             bind_count(
                 CountBinding {
-                    input: &[field],
-                    groups: &[0],
-                    output_groups: &[0],
-                    calls: &[CountCall {
-                        kind: 0,
-                        arguments: std::ptr::null(),
-                        width: 0,
-                        output_type: field,
-                    }],
+                    input: &fields,
+                    groups,
+                    output_groups: groups,
+                    calls,
                     zone: Some(&zone),
                     page_rows: NonZeroUsize::new(8).unwrap(),
                     final_agg: false,
@@ -1503,15 +1514,18 @@ mod tests {
             .open_transform_group(vec![FlashCountHost::granting()], running)
             .unwrap();
         let fragment = &mut fragments[0];
-        let values = [0, 7];
-        let nulls = [1, 0];
-        let columns = [arrays::testing::bigints(&values, Some(&nulls))];
-        let page = arrays::testing::page(&columns, values.len());
+        let page = arrays::testing::page(columns, 2);
         let mut batch = fragment
             .input
             .import(NonNull::from(&page))
             .unwrap_or_else(|error| panic!("native ingest rejected the physical NULL: {error}"));
-        assert!(batch.page().column(0).is_null(0));
+        assert!(
+            batch
+                .page()
+                .columns()
+                .iter()
+                .any(|column| column.is_null(0))
+        );
         if filter_null {
             // The Selection survivor is the second row of the same input page.
             batch = batch.narrow(1, 1).unwrap();
@@ -1551,9 +1565,23 @@ mod tests {
         Ok(values)
     }
 
+    fn receive_local_count_with_null_key(
+        filter_null: bool,
+    ) -> Result<Vec<Option<arrow_buffer::i256>>, String> {
+        let keys = [0, 7];
+        let nulls = [1, 0];
+        receive_local_count(
+            &[0],
+            &[count_test_call(0, &[])],
+            &[arrays::testing::bigints(&keys, Some(&nulls))],
+            filter_null,
+        )
+    }
+
     #[test]
     fn local_count_rejects_a_null_declared_key_at_host_receipt() {
-        let reason = receive_local_count(false).expect_err("a NOT NULL key reached the host");
+        let reason =
+            receive_local_count_with_null_key(false).expect_err("a NOT NULL key reached the host");
         assert!(reason.contains("NullabilityViolation"), "{reason}");
     }
 
@@ -1562,8 +1590,63 @@ mod tests {
         use arrow_buffer::i256;
 
         assert_eq!(
-            receive_local_count(true).unwrap(),
+            receive_local_count_with_null_key(true).unwrap(),
             [Some(i256::from_i128(7)), Some(i256::from_i128(1))]
+        );
+    }
+
+    #[test]
+    fn grouped_count_and_sum_read_physical_validity() {
+        use arrow_buffer::i256;
+
+        let keys = [23, 23];
+        let values = [0, 7];
+        let nulls = [1, 0];
+        let columns = [
+            arrays::testing::bigints(&keys, None),
+            arrays::testing::bigints(&values, Some(&nulls)),
+        ];
+        let calls = [count_test_call(2, &[1]), count_test_call(10, &[1])];
+        for filter_null in [false, true] {
+            let result = receive_local_count(&[0], &calls, &columns, filter_null).unwrap();
+            assert_eq!(result, [23, 1, 7].map(|value| Some(i256::from_i128(value))));
+        }
+    }
+
+    #[test]
+    fn scalar_count_reads_physical_validity() {
+        use arrow_buffer::i256;
+
+        let values = [0, 7];
+        let nulls = [1, 0];
+        let columns = [arrays::testing::bigints(&values, Some(&nulls))];
+        let calls = [count_test_call(2, &[0])];
+        for filter_null in [false, true] {
+            assert_eq!(
+                receive_local_count(&[], &calls, &columns, filter_null).unwrap(),
+                [Some(i256::from_i128(1))]
+            );
+        }
+    }
+
+    #[test]
+    fn first_row_rejects_a_null_result_only_at_host_receipt() {
+        use arrow_buffer::i256;
+
+        let keys = [23, 23];
+        let values = [0, 7];
+        let nulls = [1, 0];
+        let columns = [
+            arrays::testing::bigints(&keys, None),
+            arrays::testing::bigints(&values, Some(&nulls)),
+        ];
+        let calls = [count_test_call(7, &[1])];
+        let reason = receive_local_count(&[0], &calls, &columns, false)
+            .expect_err("FIRST_ROW delivered a NULL under NOT NULL");
+        assert!(reason.contains("NullabilityViolation"), "{reason}");
+        assert_eq!(
+            receive_local_count(&[0], &calls, &columns, true).unwrap(),
+            [23, 7].map(|value| Some(i256::from_i128(value)))
         );
     }
 
