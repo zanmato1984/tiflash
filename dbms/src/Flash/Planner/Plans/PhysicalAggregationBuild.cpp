@@ -57,11 +57,6 @@ void PhysicalAggregationBuild::buildPipelineExecGroupImpl(
             before_agg_header,
             aggregation_keys,
             aggregate_descriptions,
-            aggregation_collators,
-            key_ref_agg_func,
-            agg_func_ref_key,
-            is_final_agg,
-            &aggregate_call_names,
             tiforth_plan.get());
         if (aggregate_context->tiforth_bound)
             return;

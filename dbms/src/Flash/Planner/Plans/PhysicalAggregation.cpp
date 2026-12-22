@@ -132,36 +132,36 @@ PhysicalPlanNodePtr PhysicalAggregation::build(
         AggregationInterpreterHelper::isFinalAgg(aggregation),
         auto_pass_through_switcher,
         aggregate_descriptions,
-        aggregate_call_names,
         expr_after_agg_actions);
-#ifdef TIFORTH_SERVER_ADAPTER
-    std::optional<CountExecution> tiforth_execution;
-    if (fine_grained_shuffle.enabled())
+    if (const auto * dag = context.getDAGContext(); dag && dag->tiforth.enabled)
     {
-        if (!auto_pass_through_switcher.enabled())
-            tiforth_execution = CountExecution::Local;
-    }
-    else if (!auto_pass_through_switcher.enabled())
-        tiforth_execution = CountExecution::Breaker;
-    else if (auto_pass_through_switcher.forceStreaming())
-        tiforth_execution = CountExecution::Streaming;
+        std::optional<CountExecution> tiforth_execution;
+        if (fine_grained_shuffle.enabled())
+        {
+            if (!auto_pass_through_switcher.enabled())
+                tiforth_execution = CountExecution::Local;
+        }
+        else if (!auto_pass_through_switcher.enabled())
+            tiforth_execution = CountExecution::Breaker;
+        else if (auto_pass_through_switcher.forceStreaming())
+            tiforth_execution = CountExecution::Streaming;
 
-    if (tiforth_execution)
-        physical_agg->tiforth_plan = TiForthCount::prepareAggregate(
-            context,
-            executor_id,
-            aggregation,
-            *tiforth_execution,
-            physical_agg->is_final_agg,
-            child,
-            before_agg_actions,
-            aggregation_keys,
-            aggregate_descriptions,
-            collators,
-            key_ref_agg_func,
-            agg_func_ref_key,
-            &aggregate_call_names);
-#endif
+        if (tiforth_execution)
+            physical_agg->tiforth_plan = TiForthCount::prepareAggregate(
+                context,
+                executor_id,
+                aggregation,
+                *tiforth_execution,
+                physical_agg->is_final_agg,
+                child,
+                before_agg_actions,
+                aggregation_keys,
+                aggregate_descriptions,
+                collators,
+                key_ref_agg_func,
+                agg_func_ref_key,
+                &aggregate_call_names);
+    }
     return physical_agg;
 }
 
@@ -332,7 +332,6 @@ void PhysicalAggregation::buildPipelineExecGroupImpl(
 
     const auto * dag = context.getDAGContext();
     const bool tiforth_enabled = dag && dag->tiforth.enabled;
-    const auto original_input = tiforth_enabled ? group_builder.getCurrentHeader() : Block{};
     executeExpression(exec_context, group_builder, before_agg_actions, log);
 
     Block before_agg_header = group_builder.getCurrentHeader();
@@ -348,17 +347,7 @@ void PhysicalAggregation::buildPipelineExecGroupImpl(
             group_builder,
             log,
             executor_id,
-            fine_grained_shuffle.enabled(),
-            auto_pass_through_switcher.forceStreaming(),
-            is_final_agg,
-            original_input,
             before_agg_header,
-            aggregation_keys,
-            aggregate_descriptions,
-            aggregation_collators,
-            key_ref_agg_func,
-            agg_func_ref_key,
-            &aggregate_call_names,
             tiforth_plan.get()))
     {
         executeExpression(exec_context, group_builder, expr_after_agg, log);
@@ -470,7 +459,6 @@ void PhysicalAggregation::buildPipeline(
             agg_func_ref_key,
             is_final_agg,
             aggregate_descriptions,
-            aggregate_call_names,
             aggregate_context,
             tiforth_plan);
         // Break the pipeline for agg_build.

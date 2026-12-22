@@ -53,7 +53,6 @@ public:
         bool is_final_agg_,
         AutoPassThroughSwitcher auto_pass_through_switcher_,
         const AggregateDescriptions & aggregate_descriptions_,
-        const Names & aggregate_call_names_,
         const ExpressionActionsPtr & expr_after_agg_)
         : PhysicalUnary(executor_id_, PlanType::Aggregation, schema_, fine_grained_shuffle_, req_id, child_)
         , before_agg_actions(before_agg_actions_)
@@ -64,7 +63,6 @@ public:
         , is_final_agg(is_final_agg_)
         , auto_pass_through_switcher(auto_pass_through_switcher_)
         , aggregate_descriptions(aggregate_descriptions_)
-        , aggregate_call_names(aggregate_call_names_)
         , expr_after_agg(expr_after_agg_)
     {}
 
@@ -94,7 +92,6 @@ private:
     const bool is_final_agg;
     const AutoPassThroughSwitcher auto_pass_through_switcher;
     AggregateDescriptions aggregate_descriptions;
-    Names aggregate_call_names;
     ExpressionActionsPtr expr_after_agg;
     std::shared_ptr<const TiForthCount::PreparedCount> tiforth_plan;
     HashTableStatsProfileInfoPtr hash_table_stats_profile_info;

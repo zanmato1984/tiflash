@@ -65,30 +65,15 @@ bool bindBuild(
     Block & input_header,
     const Names & keys,
     AggregateDescriptions & aggregates,
-    const std::unordered_map<String, TiDB::TiDBCollatorPtr> & collators,
-    const KeyRefAggFuncMap &,
-    const AggFuncRefKeyMap &,
-    bool final,
-    const Names * aggregate_call_names = nullptr,
-    const PreparedCount * prepared = nullptr);
+    const PreparedCount * prepared);
 bool bindTransform(
     const Context &,
     PipelineExecutorContext &,
     PipelineExecGroupBuilder &,
     const LoggerPtr &,
     const String &,
-    bool local,
-    bool streaming,
-    bool final,
-    const Block &,
-    const Block &,
-    const Names &,
-    const AggregateDescriptions &,
-    const std::unordered_map<String, TiDB::TiDBCollatorPtr> &,
-    const KeyRefAggFuncMap &,
-    const AggFuncRefKeyMap &,
-    const Names * aggregate_call_names = nullptr,
-    const PreparedCount * prepared = nullptr);
+    const Block & input,
+    const PreparedCount * prepared);
 bool projectResult(PipelineExecutorContext &, PipelineExecGroupBuilder &, const ExpressionActionsPtr &);
 bool finishBuild(PipelineExecutorContext &, const AggregateContext *, EventPtr * = nullptr);
 bool bindResult(

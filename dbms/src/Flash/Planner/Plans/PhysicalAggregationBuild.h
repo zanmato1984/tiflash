@@ -46,7 +46,6 @@ public:
         const AggFuncRefKeyMap & agg_func_ref_key_,
         bool is_final_agg_,
         const AggregateDescriptions & aggregate_descriptions_,
-        const Names & aggregate_call_names_,
         const AggregateContextPtr & aggregate_context_,
         std::shared_ptr<const TiForthCount::PreparedCount> tiforth_plan_)
         : PhysicalUnary(executor_id_, PlanType::AggregationBuild, schema_, FineGrainedShuffle{}, req_id, child_)
@@ -57,7 +56,6 @@ public:
         , agg_func_ref_key(agg_func_ref_key_)
         , is_final_agg(is_final_agg_)
         , aggregate_descriptions(aggregate_descriptions_)
-        , aggregate_call_names(aggregate_call_names_)
         , aggregate_context(aggregate_context_)
         , tiforth_plan(std::move(tiforth_plan_))
     {
@@ -85,7 +83,6 @@ private:
     AggFuncRefKeyMap agg_func_ref_key;
     bool is_final_agg;
     AggregateDescriptions aggregate_descriptions;
-    Names aggregate_call_names;
     AggregateContextPtr aggregate_context;
     std::shared_ptr<const TiForthCount::PreparedCount> tiforth_plan;
 

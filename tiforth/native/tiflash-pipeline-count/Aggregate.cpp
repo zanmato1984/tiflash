@@ -1610,31 +1610,22 @@ Prepared bindPrepared(
     return bound;
 }
 
-// A fragment constructor runs before its route is committed, so take its
-// failure now. A capability the bridge declines (FailureKind::Decline) runs
-// the aggregate natively, with the inventory code of the part of the request
-// it declined (DeclineScope): the execution phase or mode F21, a grouping key
-// F22, an aggregate function or its value type F23, a COUNT form F25. A
-// request that broke the bridge contract, or a kind or scope the bridge could
-// not classify, is an internal error. Any other reason is returned for the
-// caller to report once the route is committed, as before; the host's own
-// error (such as a quota refusal) wins over the bridge's classification.
-std::optional<std::string> takeInitializationFailure(
-    int status,
-    bool host_error,
-    const char * phase,
-    bool allow_decline = true)
+// Pending failure reasons belong to the calling thread. Read them before
+// another bridge operation. A quota refusal carries the host's own exception.
+std::optional<TiForthBridge::ClassifiedFailure> takeFailureForStatus(int status)
 {
     if (status == 0 || status == 1)
         return {};
-    auto failure = TiForthBridge::takeClassifiedFailure();
+    return TiForthBridge::takeClassifiedFailure();
+}
+
+std::optional<std::string> takeBindingFailure(int status)
+{
+    auto failure = takeFailureForStatus(status);
     if (!failure)
         return {};
-    if (!host_error && failure->kind == TiForthBridge::FailureKind::Decline)
+    if (failure->kind == TiForthBridge::FailureKind::Decline)
     {
-        if (!allow_decline)
-            throw std::logic_error(
-                "TiForth aggregate planned for this route refused the runtime shape: " + failure->reason);
         const String source = "tiforth_aggregate_decline";
         const String reason = failure->reason.empty()
             ? "the bridge declined a construction whose reason could not be copied"
@@ -1653,9 +1644,24 @@ std::optional<std::string> takeInitializationFailure(
                 break;
         }
         throw std::logic_error(
-            "internal error: TiForth aggregate bridge decline without a scope at " + std::string(phase) + ": "
-            + failure->reason);
+            "internal error: TiForth aggregate bridge binding decline without a scope: " + failure->reason);
     }
+    if (failure->kind == TiForthBridge::FailureKind::Mismatch)
+        throw std::logic_error(
+            "internal error: TiForth aggregate bridge contract mismatch at binding: " + failure->reason);
+    return std::move(failure->reason);
+}
+
+// Opening a prepared plan can fail due to quota, cancellation or a broken
+// bridge contract. It cannot change the planner's choice of route.
+std::optional<std::string> takeOpenFailure(int status, bool host_error, const char * phase)
+{
+    auto failure = takeFailureForStatus(status);
+    if (!failure)
+        return {};
+    if (!host_error && failure->kind == TiForthBridge::FailureKind::Decline)
+        throw std::logic_error(
+            "TiForth aggregate planned for this route refused the runtime shape: " + failure->reason);
     if (!host_error && failure->kind == TiForthBridge::FailureKind::Mismatch)
         throw std::logic_error(
             "internal error: TiForth aggregate bridge contract mismatch at " + std::string(phase) + ": "
@@ -1732,12 +1738,17 @@ bool spillRequested(const Context & ctx)
 
 struct PreparedCount
 {
+    explicit PreparedCount(CountExecution execution_)
+        : execution(execution_)
+    {}
+
     struct Prefix
     {
         TiForthBound::ExpressionInput expressions;
         ColumnNumbers slots;
         Block aggregate_input;
     };
+    const CountExecution execution;
     std::optional<Prepared> descriptor;
     BoundCountPtr bound{nullptr, scheduled_count_drop_plan};
     std::optional<BindingDecline> decline;
@@ -1800,15 +1811,26 @@ std::shared_ptr<const PreparedCount> prepareAggregate(
     const Names * aggregate_call_names)
 {
     const auto * dag = ctx.getDAGContext();
-    if (!dag || !dag->tiforth.enabled || !TiForthBound::registered(ctx)
-        || dag->getExecutionMode() != ExecutionMode::Pipeline)
+    if (!dag || !dag->tiforth.enabled || dag->getExecutionMode() != ExecutionMode::Pipeline)
         return {};
-    const auto & original_input = child->getSampleBlock();
-    const auto & input = before_aggregate->getSampleBlock();
-    if (final && hasUnboundFinalSum(aggregation, original_input, aggregates, aggregate_call_names))
+    const auto * fixture = active.load();
+    const bool classic = fixture && &fixture->ctx == &ctx;
+    if (classic ? !fixture->enabled : !TiForthBound::registered(ctx))
         return {};
 
-    auto plan = std::make_shared<PreparedCount>();
+    const auto & original_input = child->getSampleBlock();
+    const auto & input = before_aggregate->getSampleBlock();
+#ifdef TIFORTH_COUNT_GTEST_ACCOUNT
+    if (classic && fixture->planner_call_names)
+        aggregate_call_names = &*fixture->planner_call_names;
+#endif
+    if (!classic && final && hasUnboundFinalSum(aggregation, original_input, aggregates, aggregate_call_names))
+    {
+        LOG_INFO(dag->log, "TiForth F17: adapter does not bind Sum/FinalMode, executor {}", executor_id);
+        return {};
+    }
+
+    auto plan = std::make_shared<PreparedCount>(execution);
     try
     {
         if (execution == CountExecution::Breaker)
@@ -1836,8 +1858,8 @@ std::shared_ptr<const PreparedCount> prepareAggregate(
         int status = 0;
         plan->bound = bindBridgePlan(ctx, *plan->descriptor, execution, final, status);
         if (status != 0)
-            failBridge(Audit{}, status, "binding", takeInitializationFailure(status, false, "binding"));
-        if (execution == CountExecution::Breaker)
+            failBridge(Audit{}, status, "binding", takeBindingFailure(status));
+        if (execution == CountExecution::Breaker && !classic)
         {
             plan->prefix = preparePrefix(plan->bound.get(), *plan->descriptor, child, before_aggregate);
             if (plan->prefix)
@@ -1867,31 +1889,14 @@ struct StartedTransforms
 // same SQL plan opens every scalar lane or one grouped task group; actual
 // task counts affect execution state only.
 StartedTransforms startTransforms(
-    const Context & ctx,
     PipelineExecutorContext & exec,
     const Prepared & plan,
-    CountExecution execution,
-    bool final,
     const BoundCountPlan * bound,
     size_t lanes,
     [[maybe_unused]] const std::shared_ptr<Audit> & fixture_grants)
 {
     StartedTransforms started;
-    if (!lanes)
-        return started;
-    const bool planned = bound != nullptr;
-    BoundCountPtr late_plan(nullptr, scheduled_count_drop_plan);
-    if (!bound)
-    {
-        late_plan = bindBridgePlan(ctx, plan, execution, final, started.status);
-        if (started.status != 0)
-        {
-            started.audit = std::make_shared<Audit>();
-            started.reason = takeInitializationFailure(started.status, false, "binding");
-            return started;
-        }
-        bound = late_plan.get();
-    }
+    require(lanes && bound, "missing native aggregate transform plan or lanes");
     started.lanes.resize(lanes);
     const auto & tracker = exec.getMemoryTracker();
     if (!plan.groups.empty())
@@ -1922,8 +1927,7 @@ StartedTransforms startTransforms(
             });
             const bool host_error = failed != started.lanes.end();
             started.audit = host_error ? failed->audit : started.lanes.front().audit;
-            started.reason
-                = takeInitializationFailure(started.status, host_error, "transform initialization", !planned);
+            started.reason = takeOpenFailure(started.status, host_error, "transform initialization");
         }
         return started;
     }
@@ -1937,11 +1941,7 @@ StartedTransforms startTransforms(
         lane.fragment.reset(fragment);
         if (status != 0)
         {
-            started.reason = takeInitializationFailure(
-                status,
-                static_cast<bool>(lane.audit->error),
-                "transform initialization",
-                !planned);
+            started.reason = takeOpenFailure(status, static_cast<bool>(lane.audit->error), "transform initialization");
             started.status = status;
             started.audit = lane.audit;
             break;
@@ -1958,16 +1958,10 @@ bool installBuild(
     const LoggerPtr & log,
     const String & executor_id,
     const AggregateContext * aggregate,
-    const Block & original_input,
     const Block & input_header,
     const Names & keys,
     const AggregateDescriptions & aggregates,
-    const std::unordered_map<String, TiDB::TiDBCollatorPtr> & collators,
-    const KeyRefAggFuncMap & key_ref_agg_func,
-    const AggFuncRefKeyMap & agg_func_ref_key,
-    bool final,
     const std::optional<size_t> & projected_key,
-    const Names * aggregate_call_names,
     const PreparedCount * prepared)
 {
     if (!run || &run->ctx != &ctx)
@@ -1980,8 +1974,6 @@ bool installBuild(
         auto tracker = ctx.getProcessListElement()->getMemoryTrackerPtr();
         tracker->setLimit(tracker->getLimit() + run->mock_scan_buffer_bytes);
     }
-    if (run->planner_call_names)
-        aggregate_call_names = &*run->planner_call_names;
 #endif
     if (run->traced)
     {
@@ -1998,7 +1990,8 @@ bool installBuild(
         run->native_aggregate_ids.push_back(executor_id);
         return false;
     }
-    const auto & agg = originalAggregation(ctx, executor_id);
+    if (!prepared)
+        return false;
     const size_t build_lanes = group.concurrency();
     bindingInvariant(build_lanes > 0, "a native aggregate without a build lane");
     bool parallel = false;
@@ -2007,11 +2000,33 @@ bool installBuild(
     // fixture trace still needs its dedicated queue and audit hooks.
     parallel = !run->traced;
 #endif
-    // Prepare and construct the native aggregate before committing its route.
-    // A decline up to the commit leaves this Run unbound: the aggregate runs
-    // natively, and finishBuild and bindResult find no bound executor.
-    std::optional<Prepared> late_plan;
-    const Prepared * plan = nullptr;
+    // Only the classic driver lacks multiple build lanes. This execution
+    // constraint does not cause a second SQL binding.
+    if (!parallel && build_lanes != 1)
+    {
+        declineRoute(
+            *run,
+            ctx,
+            log,
+            executor_id,
+            BindingDecline(
+                "F19",
+                "tiflash_aggregate_binding",
+                "a native concurrency that requires multiple build lanes"));
+        return false;
+    }
+    if (prepared->decline)
+    {
+        declineRoute(*run, ctx, log, executor_id, *prepared->decline);
+        return false;
+    }
+
+    require(prepared->execution == CountExecution::Breaker, "expected a planned blocking aggregate");
+    const auto & plan = *prepared->descriptor;
+    const auto * bound = prepared->bound.get();
+    for (const auto & name : plan.input)
+        bindingInvariant(input_header.has(name), "a planned aggregate input was pruned");
+
     FragmentPtr fragment{nullptr, scheduled_count_drop};
 #ifdef TIFORTH_SERVER_ADAPTER
     std::shared_ptr<ParallelCountOrigin> parallel_origin;
@@ -2022,101 +2037,50 @@ bool installBuild(
 #endif
     int status = 0;
     std::optional<std::string> failure;
-    try
-    {
-        BoundCountPtr late_bound(nullptr, scheduled_count_drop_plan);
-        const BoundCountPlan * bound = nullptr;
-        if (prepared)
-        {
-            if (prepared->decline)
-                throw *prepared->decline;
-            require(parallel, "a planned native aggregate requires the server task-group driver");
-            plan = &*prepared->descriptor;
-            bound = prepared->bound.get();
-            for (const auto & name : plan->input)
-                bindingInvariant(input_header.has(name), "a planned aggregate input was pruned");
-        }
-        else
-        {
-            declineBinding(!spillRequested(ctx), "F21", "native aggregation spill without a bound spill service");
-            declineBinding(
-                parallel || build_lanes == 1,
-                "F19",
-                "a native concurrency that requires multiple build lanes");
-            late_plan.emplace(bindPrepared(
-                ctx,
-                agg,
-                CountExecution::Breaker,
-                final,
-                original_input,
-                input_header,
-                keys,
-                aggregates,
-                collators,
-                key_ref_agg_func,
-                agg_func_ref_key,
-                aggregate_call_names));
-            plan = &*late_plan;
-            late_bound = bindBridgePlan(ctx, *plan, CountExecution::Breaker, final, status);
-            if (status != 0)
-                failBridge(*run->audit, status, "binding", takeInitializationFailure(status, false, "binding"));
-            bound = late_bound.get();
-        }
 #ifdef TIFORTH_SERVER_ADAPTER
-        if (parallel)
-        {
-            parallel_origin = std::shared_ptr<ParallelCountOrigin>(
-                new ParallelCountOrigin(exec, ctx, log, build_lanes),
-                releaseParallelOrigin);
-            // Keep an owner in C++ through initialization so a Rust bind error
-            // can still propagate the originating tracker exception.
-            auto * owner = new std::shared_ptr<ParallelCountOrigin>(parallel_origin);
-            std::optional<NativeCountPrefix> prefix;
-            if (prepared && prepared->prefix)
-            {
-                const auto & input = *prepared->prefix;
-                prefix.emplace(
-                    NativeCountPrefix{
-                        input.expressions.pipes.data(),
-                        input.expressions.pipes.size(),
-                        input.slots.data(),
-                        input.slots.size(),
-                        {parallel_origin.get(), reportParallelCondition},
-                    });
-            }
-            ParallelCountFragment * started = nullptr;
-            status = scheduled_count_parallel_open(
-                bound,
-                prefix ? &*prefix : nullptr,
-                {owner, allocateParallel, releaseParallel, dropParallelHandle},
-                build_lanes,
-                build_lanes,
-                cancelledParallel,
-                &started,
-                &parallel_outputs);
-            parallel_fragment.reset(started);
-            failure = takeInitializationFailure(
-                status,
-                static_cast<bool>(parallelError(*parallel_origin)),
-                "initialization",
-                !prepared);
-        }
-        else
-#endif
-        {
-            const auto & tracker = exec.getMemoryTracker();
-            auto origin = std::make_unique<Origin>(tracker, run->audit, exec, run->retain_page != 0);
-            CountFragment * started = nullptr;
-            status
-                = scheduled_count_open(bound, {origin.release(), allocate, release, dropOrigin}, cancelled, &started);
-            fragment.reset(started);
-            failure = takeInitializationFailure(status, static_cast<bool>(run->audit->error), "build initialization");
-        }
-    }
-    catch (const BindingDecline & decline)
+    if (parallel)
     {
-        declineRoute(*run, ctx, log, executor_id, decline);
-        return false;
+        parallel_origin = std::shared_ptr<ParallelCountOrigin>(
+            new ParallelCountOrigin(exec, ctx, log, build_lanes),
+            releaseParallelOrigin);
+        // Keep an owner in C++ through initialization so a Rust bind error
+        // can still propagate the originating tracker exception.
+        auto * owner = new std::shared_ptr<ParallelCountOrigin>(parallel_origin);
+        std::optional<NativeCountPrefix> prefix;
+        if (prepared->prefix)
+        {
+            const auto & input = *prepared->prefix;
+            prefix.emplace(
+                NativeCountPrefix{
+                    input.expressions.pipes.data(),
+                    input.expressions.pipes.size(),
+                    input.slots.data(),
+                    input.slots.size(),
+                    {parallel_origin.get(), reportParallelCondition},
+                });
+        }
+        ParallelCountFragment * started = nullptr;
+        status = scheduled_count_parallel_open(
+            bound,
+            prefix ? &*prefix : nullptr,
+            {owner, allocateParallel, releaseParallel, dropParallelHandle},
+            build_lanes,
+            build_lanes,
+            cancelledParallel,
+            &started,
+            &parallel_outputs);
+        parallel_fragment.reset(started);
+        failure = takeOpenFailure(status, static_cast<bool>(parallelError(*parallel_origin)), "initialization");
+    }
+    else
+#endif
+    {
+        const auto & tracker = exec.getMemoryTracker();
+        auto origin = std::make_unique<Origin>(tracker, run->audit, exec, run->retain_page != 0);
+        CountFragment * started = nullptr;
+        status = scheduled_count_open(bound, {origin.release(), allocate, release, dropOrigin}, cancelled, &started);
+        fragment.reset(started);
+        failure = takeOpenFailure(status, static_cast<bool>(run->audit->error), "build initialization");
     }
 
     // Commit the route. Nothing from here on may decline (binding_gate.py).
@@ -2124,16 +2088,17 @@ bool installBuild(
     run->route = Route::Unsupported;
     ++run->bind_attempts;
     run->bound_executor_id = executor_id;
-    run->submitted_aggregations.push_back(agg.SerializeAsString());
+    run->submitted_aggregations.push_back(originalAggregation(ctx, executor_id).SerializeAsString());
     run->boundary_receipt = TiForthBound::fragmentBoundaryReceipt(ctx, executor_id, log->identifier());
-    run->aggregate_header = plan->output;
-    run->input_names = plan->input;
-    run->prehashed_input = plan->prehashed_input;
-    run->scalar_count_layout = plan->groups.size() == 1 && plan->output_groups.size() == 1 && plan->calls.size() == 1
-        && removeNullable(input_header.getByName(run->input_names[plan->groups[0]]).type)->getTypeId() == TypeIndex::Int64;
+    run->aggregate_header = plan.output;
+    run->input_names = plan.input;
+    run->prehashed_input = plan.prehashed_input;
+    run->scalar_count_layout = plan.groups.size() == 1 && plan.output_groups.size() == 1 && plan.calls.size() == 1
+        && removeNullable(input_header.getByName(run->input_names[plan.groups[0]]).type)->getTypeId()
+            == TypeIndex::Int64;
     if (projected_key)
-        run->input_names[plan->groups.front()] = group.getCurrentHeader().getByPosition(*projected_key).name;
-    if (prepared && prepared->prefix)
+        run->input_names[plan.groups.front()] = group.getCurrentHeader().getByPosition(*projected_key).name;
+    if (prepared->prefix)
         run->input_names = prepared->prefix->expressions.input_names;
 #ifdef TIFORTH_SERVER_ADAPTER
     if (parallel)
@@ -2147,7 +2112,7 @@ bool installBuild(
         require(run->parallel_fragment && run->parallel_outputs, "missing multi-lane HashAgg");
         run->route = Route::Selected;
         run->aggregate = aggregate;
-        run->folded_input_projection = projected_key.has_value() || (prepared && prepared->prefix.has_value());
+        run->folded_input_projection = projected_key.has_value() || prepared->prefix.has_value();
         size_t lane = 0;
         group.transform([&](auto & builder) {
             auto sink = std::make_unique<ParallelBuild>(exec, log->identifier(), *run, lane++);
@@ -2198,11 +2163,6 @@ bool bindBuild(
     Block & input_header,
     const Names & keys,
     AggregateDescriptions & aggregates,
-    const std::unordered_map<String, TiDB::TiDBCollatorPtr> & collators,
-    const KeyRefAggFuncMap & key_ref_agg_func,
-    const AggFuncRefKeyMap & agg_func_ref_key,
-    bool final,
-    const Names * aggregate_call_names,
     const PreparedCount * prepared)
 {
     auto * query = registeredQuery(ctx, exec);
@@ -2210,16 +2170,6 @@ bool bindBuild(
     const auto * prefix = prepared && prepared->prefix ? &*prepared->prefix : nullptr;
     if (prefix)
         require(query && query->enabled, "a folded aggregate input requires the Pipeline query registration");
-    // Without TiForth state the native build copies no header for TiForth.
-    const auto original_input = run ? group.getCurrentHeader() : Block{};
-    if (!prefix && query && query->enabled && final
-        && hasUnboundFinalSum(originalAggregation(ctx, executor_id), original_input, aggregates, aggregate_call_names))
-    {
-        // The route record retains the F17 inventory reason. This diagnostic
-        // records the specific unimplemented SUM without changing the schema.
-        LOG_INFO(log, "TiForth F17: adapter does not bind Sum/FinalMode, executor {}", executor_id);
-        run = nullptr;
-    }
     // Each build and convergence pair owns its fragment. The older fixture
     // uses the root Run for its traced single-aggregate contract.
     if (run && &run->ctx == &ctx
@@ -2243,8 +2193,9 @@ bool bindBuild(
             run = branch.get();
         }
     }
-    const auto projected_key
-        = prefix ? std::optional<size_t>{} : projectBuildKey(run, ctx, group, actions, keys, input_header);
+    const auto projected_key = !prepared || prepared->decline || prefix
+        ? std::optional<size_t>{}
+        : projectBuildKey(run, ctx, group, actions, keys, input_header);
     if (prefix)
     {
         input_header = prefix->aggregate_input;
@@ -2265,16 +2216,10 @@ bool bindBuild(
         log,
         executor_id,
         aggregate,
-        original_input,
         input_header,
         keys,
         aggregates,
-        collators,
-        key_ref_agg_func,
-        agg_func_ref_key,
-        final,
         projected_key,
-        aggregate_call_names,
         prepared);
     if (projected_key && !selected)
         executeExpression(exec, group, actions, log);
@@ -2287,97 +2232,43 @@ bool bindTransform(
     PipelineExecGroupBuilder & group,
     const LoggerPtr & log,
     const String & executor_id,
-    bool local,
-    bool streaming,
-    bool final,
-    const Block & original_input,
     const Block & input,
-    const Names & keys,
-    const AggregateDescriptions & aggregates,
-    const std::unordered_map<String, TiDB::TiDBCollatorPtr> & collators,
-    const KeyRefAggFuncMap & key_ref_agg_func,
-    const AggFuncRefKeyMap & agg_func_ref_key,
-    const Names * aggregate_call_names,
     const PreparedCount * prepared)
 {
     auto * query = registeredQuery(ctx, exec);
     auto * run = query ? query : active.load();
     if (!run || &run->ctx != &ctx)
         return false;
-    const bool eligible = run->enabled && (local || streaming);
-    if (!eligible)
+    if (!run->enabled || !prepared)
     {
         std::lock_guard lock(run->branches_mutex);
         ++run->native_aggregates;
         run->native_aggregate_ids.push_back(executor_id);
         return false;
     }
-    const auto & original = originalAggregation(ctx, executor_id);
-    if (query && final && hasUnboundFinalSum(original, original_input, aggregates, aggregate_call_names))
-    {
-        LOG_INFO(log, "TiForth F17: adapter does not bind Sum/FinalMode, executor {}", executor_id);
-        return false;
-    }
-    // Prepare and construct every lane before committing the route. A
-    // decline up to the commit runs this aggregate natively.
-    const auto execution = local ? CountExecution::Local : CountExecution::Streaming;
-    std::optional<Prepared> late_plan;
-    const Prepared * plan = nullptr;
-    StartedTransforms started;
-    try
-    {
-        if (prepared)
-        {
-            if (prepared->decline)
-                throw *prepared->decline;
-            plan = &*prepared->descriptor;
-            for (const auto & name : plan->input)
-                bindingInvariant(input.has(name), "a planned aggregate input was pruned");
-        }
-        else
-        {
-            declineBinding(
-                !local || !ctx.getDAGContext()->isInAutoSpillMode(),
-                "F21",
-                "local native automatic spill without a bound spill service");
-            late_plan.emplace(bindPrepared(
-                ctx,
-                original,
-                execution,
-                final,
-                original_input,
-                input,
-                keys,
-                aggregates,
-                collators,
-                key_ref_agg_func,
-                agg_func_ref_key,
-                aggregate_call_names));
-            plan = &*late_plan;
-        }
-        // The legacy fixture reports the whole transform group. Each task
-        // keeps its own input and allocator error state.
-        started = startTransforms(
-            ctx,
-            exec,
-            *plan,
-            execution,
-            final,
-            prepared ? prepared->bound.get() : nullptr,
-            group.concurrency(),
-#ifdef TIFORTH_COUNT_GTEST_ACCOUNT
-            query ? nullptr : run->audit
-#else
-            nullptr
-#endif
-        );
-    }
-    catch (const BindingDecline & decline)
+    if (prepared->decline)
     {
         std::lock_guard lock(run->branches_mutex);
-        declineRoute(*run, ctx, log, executor_id, decline);
+        declineRoute(*run, ctx, log, executor_id, *prepared->decline);
         return false;
     }
+    const auto execution = prepared->execution;
+    require(execution != CountExecution::Breaker, "expected a planned aggregate transform");
+    const auto & plan = *prepared->descriptor;
+    for (const auto & name : plan.input)
+        bindingInvariant(input.has(name), "a planned aggregate input was pruned");
+    // Each task keeps its own input and allocator error state.
+    auto started = startTransforms(
+        exec,
+        plan,
+        prepared->bound.get(),
+        group.concurrency(),
+#ifdef TIFORTH_COUNT_GTEST_ACCOUNT
+        query ? nullptr : run->audit
+#else
+        nullptr
+#endif
+    );
 
     // Commit the route. Nothing from here on may decline (binding_gate.py).
     if (query)
@@ -2391,7 +2282,7 @@ bool bindTransform(
     run->route = Route::Selected;
     ++run->bind_attempts;
     run->bound_executor_id = executor_id;
-    run->submitted_aggregations.push_back(original.SerializeAsString());
+    run->submitted_aggregations.push_back(originalAggregation(ctx, executor_id).SerializeAsString());
     if (started.status != 0)
     {
         started.audit->failure_phase = "transform initialization";
@@ -2405,12 +2296,12 @@ bool bindTransform(
             exec,
             log->identifier(),
             ctx,
-            plan->output,
-            plan->input,
-            plan->prehashed_input,
+            plan.output,
+            plan.input,
+            plan.prehashed_input,
             std::move(started.lanes.at(index)),
             execution,
-            plan->groups.empty(),
+            plan.groups.empty(),
             executor_id,
             index,
             receipt);
