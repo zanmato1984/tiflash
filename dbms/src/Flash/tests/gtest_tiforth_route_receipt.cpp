@@ -386,6 +386,74 @@ try
 }
 CATCH
 
+TEST_F(TiForthRouteReceiptTest, FusedProjectionsPreserveWholeBlockErrorOrder)
+try
+{
+    enablePipeline(true);
+    constexpr size_t rows = 16384;
+    std::vector<Int64> first_values(rows, 0);
+    std::vector<Int64> second_values(rows, 0);
+    first_values[8192] = std::numeric_limits<Int64>::max();
+    second_values[4096] = std::numeric_limits<Int64>::max();
+    context.addMockTable(
+        {"test_db", "projection_errors"},
+        {{"a", TiDB::TP::TypeLongLong, false}, {"b", TiDB::TP::TypeLongLong, false}},
+        {toVec<Int64>("a", first_values), toVec<Int64>("b", second_values)},
+        1);
+    const UInt64 was_block_size = context.context->getSettingsRef().max_block_size;
+    const UInt64 was_enabled = context.context->getSettingsRef().tiforth_enabled;
+    const UInt64 was_receipt = context.context->getSettingsRef().tiforth_route_receipt;
+    SCOPE_EXIT({
+        context.context->setSetting("max_block_size", Field(was_block_size));
+        context.context->setSetting("tiforth_enabled", Field(was_enabled));
+        context.context->setSetting("tiforth_route_receipt", Field(was_receipt));
+    });
+    context.context->setSetting("max_block_size", Field(UInt64{rows}));
+    context.context->setSetting("tiforth_route_receipt", Field(UInt64{1}));
+    const auto first_expr = plusInt(col("a"), lit(Field(Int64{3})));
+    const auto second_expr = plusInt(col("b"), lit(Field(Int64{1})));
+    const auto first
+        = likeTiDB(context.scan("test_db", "projection_errors").project({col("b"), first_expr}).build(context));
+    const auto second = likeTiDB(context.scan("test_db", "projection_errors").project({second_expr}).build(context));
+    const auto chain = likeTiDB(context.scan("test_db", "projection_errors")
+                                    .project({col("b"), first_expr})
+                                    .project({col(first_expr->getColumnName()), second_expr})
+                                    .build(context));
+
+    const auto failure = [&](const auto & request) -> std::pair<int, String> {
+        try
+        {
+            executeStreams(request, 1);
+        }
+        catch (const DB::Exception & error)
+        {
+            return {error.code(), error.message()};
+        }
+        ADD_FAILURE() << "expected a Projection overflow";
+        return {};
+    };
+    for (const bool enabled : {false, true})
+    {
+        SCOPED_TRACE(enabled);
+        context.context->setSetting("tiforth_enabled", Field(UInt64(enabled)));
+        const auto first_error = failure(first);
+        ASSERT_NE(first_error, failure(second));
+        TiForthBound::ReceiptProbe probe;
+        TiForthBound::installReceiptProbe(&probe);
+        SCOPE_EXIT({ TiForthBound::installReceiptProbe(nullptr); });
+        EXPECT_EQ(failure(chain), first_error);
+        if (enabled)
+        {
+            const auto & root = chain->root_executor();
+            const auto & child = root.projection().child();
+            const auto routes = byPlan(probe.records);
+            ASSERT_TRUE(routes.contains(child.executor_id()));
+            EXPECT_EQ(routes.at(child.executor_id())->getValue<String>("folded_into"), root.executor_id());
+        }
+    }
+}
+CATCH
+
 TEST_F(TiForthRouteReceiptTest, GroupedLocalDrainsEachNativeTask)
 try
 {
