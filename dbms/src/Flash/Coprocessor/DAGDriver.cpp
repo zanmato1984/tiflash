@@ -335,14 +335,14 @@ void DAGDriver<Kind>::recordError(Int32 err_code, const String & err_msg)
         cop_response->Clear();
         tipb::Error * error = cop_response->mutable_error();
         error->set_code(err_code);
-        TiForthBound::setWireMessage(*error, err_msg);
+        TiForthBound::setErrorMessage(context.getSettingsRef().tiforth_enabled, *error, err_msg);
     }
     else if constexpr (Kind == DAGRequestKind::CopStream)
     {
         tipb::SelectResponse dag_response;
         tipb::Error * error = dag_response.mutable_error();
         error->set_code(err_code);
-        TiForthBound::setWireMessage(*error, err_msg);
+        TiForthBound::setErrorMessage(context.getSettingsRef().tiforth_enabled, *error, err_msg);
         coprocessor::Response err_response;
         err_response.set_data(dag_response.SerializeAsString());
         cop_writer->Write(err_response);
@@ -352,7 +352,7 @@ void DAGDriver<Kind>::recordError(Int32 err_code, const String & err_msg)
         tipb::SelectResponse dag_response;
         tipb::Error * error = dag_response.mutable_error();
         error->set_code(err_code);
-        TiForthBound::setWireMessage(*error, err_msg);
+        TiForthBound::setErrorMessage(context.getSettingsRef().tiforth_enabled, *error, err_msg);
         coprocessor::BatchResponse err_response;
         err_response.set_data(dag_response.SerializeAsString());
         batch_cop_writer->Write(err_response);

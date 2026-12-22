@@ -22,6 +22,7 @@
 #include <map>
 
 #include "../../../../tiforth/native/tiflash-bound/BoundPlan.h"
+#include "../../../../tiforth/native/tiflash-bound/BoundDiagnostic.h"
 
 namespace DB::tests
 {
@@ -233,4 +234,36 @@ try
         below->getValue<Poco::UInt64>("total_ns") - below->getValue<Poco::UInt64>("boundary_in_ns"));
 }
 CATCH
+
+// With the switch off a coprocessor error carries upstream's message byte for
+// byte, including one that is not UTF-8 (DAGDriver::recordError). With it on,
+// the displayed message is sanitized and the MySQL bytes travel in field 3.
+TEST(TiForthErrorMessageTest, SwitchOffKeepsUpstreamWireMessage)
+{
+    const String message = "Data too long for column 's' at row 1";
+    const String raw = String("bad bytes \xff\xfe in ") + "'" + String("\xff") + "'";
+    for (const auto & text : {message, raw})
+    {
+        tipb::Error upstream;
+        upstream.set_code(1366);
+        upstream.set_msg(text);
+
+        tipb::Error off;
+        off.set_code(1366);
+        TiForthBound::setErrorMessage(false, off, text);
+        ASSERT_EQ(off.SerializeAsString(), upstream.SerializeAsString());
+        ASSERT_EQ(off.msg(), text);
+        ASSERT_EQ(off.unknown_fields().field_count(), 0);
+
+        tipb::Error on;
+        on.set_code(1366);
+        TiForthBound::setErrorMessage(true, on, text);
+        ASSERT_EQ(TiForthBound::mysqlMessage(on), text);
+    }
+    tipb::Error on;
+    TiForthBound::setErrorMessage(true, on, raw);
+    ASSERT_NE(on.msg(), raw);
+    ASSERT_EQ(on.unknown_fields().field_count(), 1);
+}
+
 } // namespace DB::tests

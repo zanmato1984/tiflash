@@ -29,6 +29,18 @@ inline void setWireMessage(tipb::Error & error, const String & message)
     error.mutable_unknown_fields()->AddLengthDelimited(mysql_message_field, message);
 }
 
+// The error a coprocessor response carries. With the TiForth switch off the
+// message is upstream's, byte for byte, as plan.md C-1 requires of the off
+// arm. With it on, a message that is not UTF-8 is displayed sanitized and its
+// MySQL bytes travel in mysql_message.
+inline void setErrorMessage(bool tiforth_enabled, tipb::Error & error, const String & message)
+{
+    if (tiforth_enabled)
+        setWireMessage(error, message);
+    else
+        error.set_msg(message);
+}
+
 inline const String & mysqlMessage(const tipb::Error & error)
 {
     const auto & fields = error.unknown_fields();
