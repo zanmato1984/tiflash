@@ -522,7 +522,7 @@ int reportParallelCondition(
     void * state,
     bool warning,
     uint16_t code,
-    const char *,
+    const char * sqlstate,
     const char * message,
     size_t size) noexcept
 {
@@ -531,7 +531,13 @@ int reportParallelCondition(
     {
         const String text(message, size);
         if (!warning)
-            throw DB::Exception(text, code);
+        {
+            TiForthBound::recordExecutionFailure(origin.ctx, {code, String(sqlstate, 5), "tiforth_execution", text});
+            std::lock_guard account(origin.error_mutex);
+            if (!origin.error)
+                origin.error = std::make_exception_ptr(DB::Exception(text, code));
+            return 0;
+        }
         tipb::Error condition;
         condition.set_code(code);
         TiForthBound::setWireMessage(condition, text);

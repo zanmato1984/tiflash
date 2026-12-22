@@ -1106,6 +1106,14 @@ std::optional<ExpressionInput> expressionInput(const PhysicalPlanNodePtr & child
     return bound ? bound->fragmentInput() : std::nullopt;
 }
 
+void recordExecutionFailure(const Context & ctx, const Failure & failure)
+{
+    std::lock_guard lock(registration_mutex);
+    const auto entry = registrations.find(&ctx);
+    if (entry != registrations.end())
+        entry->second.audit->recordFailure(failure);
+}
+
 void recordFoldedInput(const Context & ctx, const String & root_id, const FoldedRoutes & members)
 {
     if (!routeReceipt(ctx))

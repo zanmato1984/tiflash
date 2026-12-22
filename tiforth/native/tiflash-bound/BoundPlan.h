@@ -198,6 +198,7 @@ struct ExpressionInput
     FoldedRoutes members;
 };
 std::optional<ExpressionInput> expressionInput(const PhysicalPlanNodePtr &);
+void recordExecutionFailure(const Context &, const Failure &);
 void recordFoldedInput(const Context &, const String & root_id, const FoldedRoutes &);
 void install(
     PipelineExecutorContext &,
