@@ -1440,6 +1440,106 @@ mod tests {
         }
     }
 
+    fn receive_local_count(filter_null: bool) -> Result<Vec<Option<arrow_buffer::i256>>, String> {
+        let field = native_type::FieldType {
+            tp: 8,
+            flags: 1,
+            width: 20,
+            decimal: 0,
+            collate: 63,
+            array: 0,
+        };
+        let zone = CountZone(CivilTimeZone::UTC);
+        let bound = unsafe {
+            bind_count(
+                CountBinding {
+                    input: &[field],
+                    groups: &[0],
+                    output_groups: &[0],
+                    calls: &[CountCall {
+                        kind: 0,
+                        arguments: std::ptr::null(),
+                        width: 0,
+                        output_type: field,
+                    }],
+                    zone: Some(&zone),
+                    page_rows: NonZeroUsize::new(8).unwrap(),
+                    final_agg: false,
+                },
+                1,
+                NonZeroUsize::MIN,
+                NonZeroUsize::MIN,
+            )
+        }
+        .unwrap();
+        let mut fragments = bound
+            .open_transform_group(vec![FlashCountHost::granting()], running)
+            .unwrap();
+        let fragment = &mut fragments[0];
+        let values = [0, 7];
+        let nulls = [1, 0];
+        let columns = [arrays::native::bigints(&values, Some(&nulls))];
+        let page = arrays::native::page(&columns, values.len());
+        let mut batch = fragment
+            .input
+            .import(NonNull::from(&page))
+            .unwrap_or_else(|error| panic!("native ingest rejected the physical NULL: {error}"));
+        assert!(batch.page().column(0).is_null(0));
+        if filter_null {
+            // The Selection survivor is the second row of the same input page.
+            batch = batch.narrow(1, 1).unwrap();
+        }
+        Fragment::supply_input(&fragment.terminals.input[0], Some(batch)).unwrap();
+        let mut output = Page {
+            columns: std::ptr::null(),
+            width: 0,
+            rows: 0,
+            handle: std::ptr::null_mut(),
+            eof_after: false,
+            boundary: std::ptr::null_mut(),
+        };
+        assert_eq!(
+            unsafe { scheduled_count_read(fragment, &mut output) },
+            NEED_INPUT
+        );
+        assert_eq!(
+            unsafe { scheduled_count_transform(fragment, std::ptr::null()) },
+            0
+        );
+        let status = unsafe { scheduled_count_read(fragment, &mut output) };
+        if status != 0 {
+            assert_eq!(status, FAILED);
+            assert!(output.handle.is_null());
+            return Err(take_through_abi().expect("the host rejection has a reason"));
+        }
+        let values = unsafe {
+            let columns = std::slice::from_raw_parts(output.columns, output.width);
+            let values = columns
+                .iter()
+                .flat_map(|column| arrays::native::values(column, output.rows).1)
+                .collect();
+            scheduled_count_drop_page(output.handle);
+            values
+        };
+        Ok(values)
+    }
+
+    #[test]
+    fn local_count_rejects_a_null_declared_key_at_host_receipt() {
+        let reason = receive_local_count(false).expect_err("a NOT NULL key reached the host");
+        assert!(reason.contains("NullabilityViolation"), "{reason}");
+    }
+
+    #[test]
+    fn local_count_allows_a_physical_null_in_a_filtered_row() {
+        use arrow_buffer::i256;
+
+        assert_eq!(
+            receive_local_count(true).unwrap(),
+            [Some(i256::from_i128(7)), Some(i256::from_i128(1))]
+        );
+    }
+
     #[test]
     fn a_call_declines_as_a_count_or_as_a_function() {
         assert_eq!(
