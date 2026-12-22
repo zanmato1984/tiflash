@@ -297,6 +297,64 @@ try
 }
 CATCH
 
+TEST_F(TiForthRouteReceiptTest, GroupedLocalDrainsEachNativeTask)
+try
+{
+    enablePipeline(true);
+    const UInt64 was_enabled = context.context->getSettingsRef().tiforth_enabled;
+    const UInt64 was_receipt = context.context->getSettingsRef().tiforth_route_receipt;
+    SCOPE_EXIT({
+        context.context->setSetting("tiforth_enabled", Field(was_enabled));
+        context.context->setSetting("tiforth_route_receipt", Field(was_receipt));
+    });
+
+    constexpr size_t streams = 4;
+    const MockColumnInfoVec schema{{"g", TiDB::TP::TypeLongLong, false}, {"v", TiDB::TP::TypeLongLong, true}};
+    context.addExchangeReceiver(
+        "count_partitioned",
+        schema,
+        {toVec<Int64>("g", {7, 9, 8, 7, 9, 11, 11, 8}), toNullableVec<Int64>("v", {9, {}, {}, 3, 2, {}, 8, {}})},
+        streams,
+        {schema.front()});
+    const auto request = context.receive("count_partitioned", streams)
+                             .aggregation({Count(col("v"))}, {col("g")}, streams)
+                             .build(context);
+    const auto & aggregate = request->root_executor();
+    ASSERT_EQ(aggregate.fine_grained_shuffle_stream_count(), streams);
+
+    const auto native = runArm(request, false, true, streams);
+    const auto tiforth = runArm(request, true, true, streams);
+    ASSERT_COLUMNS_EQ_UR(native.result, tiforth.result);
+    ASSERT_EQ(tiforth.result.size(), 2U);
+    std::map<Int64, UInt64> groups;
+    const auto & counts = *tiforth.result[0].column;
+    const auto & keys = *tiforth.result[1].column;
+    for (size_t row = 0; row < keys.size(); ++row)
+        EXPECT_TRUE(groups.emplace(keys[row].safeGet<Int64>(), counts[row].safeGet<UInt64>()).second);
+    EXPECT_EQ(groups, (std::map<Int64, UInt64>{{7, 2}, {8, 0}, {9, 1}, {11, 1}}));
+
+    std::map<UInt64, UInt64> task_rows;
+    for (const auto & line : tiforth.boundaries)
+    {
+        const auto record = Poco::JSON::Parser().parse(line).extract<Poco::JSON::Object::Ptr>();
+        if (record->getValue<String>("plan_id") != aggregate.executor_id())
+            continue;
+        SCOPED_TRACE(line);
+        EXPECT_EQ(record->getValue<String>("operator"), "TiForthHashAggLocal");
+        const auto rows = record->getValue<Poco::UInt64>("boundary_out_rows");
+        EXPECT_TRUE(task_rows.emplace(record->getValue<Poco::UInt64>("lane"), rows).second);
+    }
+    ASSERT_EQ(task_rows.size(), streams);
+    UInt64 total_rows = 0;
+    for (const auto & [lane, rows] : task_rows)
+    {
+        EXPECT_LT(lane, streams);
+        total_rows += rows;
+    }
+    EXPECT_EQ(total_rows, groups.size());
+}
+CATCH
+
 // Boundary conversion is measured apart from TiForth's execution (plan #190
 // section 10). Each TiForth operator lane writes one boundary record with the
 // receipt, and none without it. On known data the byte and row counts are
