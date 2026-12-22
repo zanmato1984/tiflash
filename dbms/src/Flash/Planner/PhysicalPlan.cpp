@@ -44,6 +44,8 @@
 #include <Flash/Statistics/traverseExecutors.h>
 #include <Interpreters/Context.h>
 
+#include "tiflash-bound/BoundPlan.h"
+
 namespace DB
 {
 namespace
@@ -102,9 +104,14 @@ void PhysicalPlan::build(const tipb::Executor * executor)
     switch (executor->tp())
     {
     case tipb::ExecType::TypeLimit:
+    {
         GET_METRIC(tiflash_coprocessor_executor_count, type_limit).Increment();
-        pushBack(PhysicalLimit::build(executor_id, log, executor->limit(), popBack()));
+        auto child = popBack();
+        if (TiForthBound::registered(context))
+            TiForthBound::limitChild(child, executor_id, executor->limit().limit());
+        pushBack(PhysicalLimit::build(executor_id, log, executor->limit(), child));
         break;
+    }
     case tipb::ExecType::TypeTopN:
         GET_METRIC(tiflash_coprocessor_executor_count, type_topn).Increment();
         pushBack(PhysicalTopN::build(context, executor_id, log, executor->topn(), popBack()));
