@@ -764,9 +764,11 @@ BoundaryLane::BoundaryLane(
 // conversion; materialize_ns is the bridge gathering carried rows before
 // output, TiForth's execution like the native Filter's. tiforth_exec_ns is the
 // operator's time less its boundaries and includes both.
-void BoundaryLane::recordOpen() const
+void Metered::recordOpen(const LoggerPtr & log) const
 {
-    for (const auto & line : open_records)
+    if (!open_records)
+        return;
+    for (const auto & line : *open_records)
     {
         probeRecord(line);
         LOG_INFO(log, "TiForth executor route {}", line);

@@ -76,7 +76,7 @@ bool join(PlanType type)
 }
 
 void addRecord(
-    BoundaryLane * boundary,
+    Metered * metered,
     const LoggerPtr & log,
     const String & stmt,
     const String & id,
@@ -100,8 +100,8 @@ void addRecord(
     std::ostringstream json;
     record.stringify(json);
     auto line = std::move(json).str();
-    if (boundary)
-        boundary->addOpenRecord(std::move(line));
+    if (metered)
+        metered->addOpenRecord(std::move(line));
     else
     {
         probeRecord(line);
@@ -126,18 +126,16 @@ void recordRoute(const Context & ctx, const PhysicalPlanNode & plan, Operator & 
         return;
     const auto & log = ctx.getDAGContext()->log;
     auto * metered = dynamic_cast<Metered *>(&executor);
-    auto * boundary = metered ? metered->boundary.get() : nullptr;
-    RUNTIME_CHECK(!metered || boundary);
     const auto stmt = routeStatement(ctx);
     const bool on = route->enabled;
     const String name = aggregation(type) ? "Aggregation" : join(type) ? "Join" : type.toString();
     if (hostOperator(type))
-        addRecord(boundary, log, stmt, id, name, on, "host");
+        addRecord(metered, log, stmt, id, name, on, "host");
     else if (metered)
-        addRecord(boundary, log, stmt, id, name, on, "tiforth");
+        addRecord(metered, log, stmt, id, name, on, "tiforth");
     else
         addRecord(
-            boundary,
+            metered,
             log,
             stmt,
             id,
@@ -153,7 +151,7 @@ void recordRoute(const Context & ctx, const PhysicalPlanNode & plan, Operator & 
     // separate from the retained storage read.
     if (const auto * scan = dynamic_cast<const PhysicalTableScan *>(&plan); scan && scan->hasFilterConditions())
         addRecord(
-            boundary,
+            metered,
             log,
             stmt,
             scan->getFilterConditionsId(),
@@ -163,7 +161,7 @@ void recordRoute(const Context & ctx, const PhysicalPlanNode & plan, Operator & 
             on ? "F03" : "switch_off");
     if (const auto * scan = dynamic_cast<const PhysicalMockTableScan *>(&plan); scan && scan->hasFilterConditions())
         addRecord(
-            boundary,
+            metered,
             log,
             stmt,
             scan->getFilterConditionsId(),

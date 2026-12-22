@@ -105,9 +105,6 @@ public:
 
     bool round_trip_in = false, round_trip_out = false;
 
-    void addOpenRecord(String line) { open_records.push_back(std::move(line)); }
-    void recordOpen() const;
-
 private:
     String stmt, plan_id, op;
     size_t lane;
@@ -118,7 +115,6 @@ private:
     UInt64 entered = 0, arrived = 0, total = 0;
     UInt64 in_span = 0, in_staged = 0, in_rows = 0, in_blocks = 0;
     UInt64 out_span = 0, out_bytes = 0, out_rows = 0;
-    std::vector<String> open_records;
 };
 using BoundaryLanePtr = std::unique_ptr<BoundaryLane>;
 
@@ -130,11 +126,17 @@ struct Metered
 {
     BoundaryLanePtr boundary;
 
-    void recordOpen() const
+    void addOpenRecord(String line)
     {
-        if (boundary)
-            boundary->recordOpen();
+        if (!open_records)
+            open_records = std::make_unique<std::vector<String>>();
+        open_records->push_back(std::move(line));
     }
+
+    void recordOpen(const LoggerPtr &) const;
+
+private:
+    std::unique_ptr<std::vector<String>> open_records;
 };
 
 // Before `op` joins a pipeline lane: when the operator before it is also
