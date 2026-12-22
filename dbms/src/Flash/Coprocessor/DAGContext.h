@@ -546,6 +546,17 @@ public:
 
     RuntimeFilterMgr runtime_filter_mgr;
 
+    /// TiForth adapter (tiforth/native): the query's `tiforth_enabled` and
+    /// `tiforth_route_receipt` settings, read once before Pipeline planning
+    /// (executeQuery.cpp). With both off the query registers nothing with the
+    /// adapter, and its hooks return without a lock or an allocation.
+    struct TiForthState
+    {
+        bool enabled = false;
+        bool route_receipt = false;
+        bool registered() const { return enabled || route_receipt; }
+    } tiforth;
+
 private:
     void initExecutorIdToJoinIdMap();
     void initOutputInfo();
