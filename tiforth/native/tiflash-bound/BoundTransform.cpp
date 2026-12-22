@@ -110,7 +110,8 @@ public:
         }
         if (!block)
         {
-            checkPush(tiflash_push_plan(run.get(), task_id, nullptr, failure.receiver()));
+            if (!checkPush(tiflash_push_plan(run.get(), task_id, nullptr, failure.receiver())))
+                return OperatorStatus::CANCELLED;
             ++audit.eof;
             return OperatorStatus::HAS_OUTPUT;
         }
@@ -120,12 +121,13 @@ public:
             for (size_t i = 0; i < block.rows() && demand->remaining; ++i)
             {
                 const auto before = emitted;
-                pushRow(block, i);
+                if (!pushRow(block, i))
+                    return OperatorStatus::CANCELLED;
                 demand->remaining -= emitted - before;
             }
         }
-        else
-            push(std::move(block));
+        else if (!push(std::move(block)))
+            return OperatorStatus::CANCELLED;
         block = finishOutput();
         return OperatorStatus::HAS_OUTPUT;
     }
@@ -194,7 +196,8 @@ private:
         resetOutput();
         while (next_row < pending.rows())
         {
-            pushRow(pending, next_row++);
+            if (!pushRow(pending, next_row++))
+                return OperatorStatus::CANCELLED;
             if (emitted)
             {
                 if (demand)
@@ -209,16 +212,18 @@ private:
         return OperatorStatus::NEED_INPUT;
     }
 
-    void pushRow(const Block & input, size_t index)
+    bool pushRow(const Block & input, size_t index)
     {
         Columns row;
         for (const auto & column : input)
             row.push_back(column.column->cut(index, 1));
         const auto before = emitted;
-        push(input.cloneWithColumns(std::move(row)));
+        if (!push(input.cloneWithColumns(std::move(row))))
+            return false;
         TiForthBlocks::require(emitted - before <= 1, "a single input row expanded");
+        return true;
     }
-    void push(Block block)
+    bool push(Block block)
     {
         auto * lane = boundary.get();
         const UInt64 arrived = lane ? lane->arrival() : 0;
@@ -234,19 +239,22 @@ private:
         const int rc = tiflash_push_plan(run.get(), task_id, &page, failure.receiver());
         if (lane)
             lane->imported(arrived);
-        checkPush(rc);
+        return checkPush(rc);
     }
-    void checkPush(int rc)
+    bool checkPush(int rc)
     {
         if (account->failure)
             std::rethrow_exception(account->failure);
         if (callback_error)
             std::rethrow_exception(callback_error);
+        if (rc == bound_flash_cancelled)
+            return false;
         if (rc)
         {
             audit.recordFailure(failure);
             failure.check(false);
         }
+        return true;
     }
 
     static int write(void * raw, const BoundFlashOutput * cols, size_t width, size_t rows) noexcept

@@ -237,14 +237,12 @@ pub unsafe extern "C" fn tiflash_push_plan(
     msg: Message,
 ) -> i32 {
     let page = (!page.is_null()).then(|| unsafe { ptr::read(page) });
-    i32::from(
-        msg.run(|| {
-            unsafe { p.as_ref() }
-                .ok_or_else(|| Failure::transport_text("missing TiFlash expression run".into()))?
-                .push(task, page)
-        })
-        .is_none(),
-    )
+    msg.run(|| {
+        unsafe { p.as_ref() }
+            .ok_or_else(|| Failure::transport_text("missing TiFlash expression run".into()))?
+            .push(task, page)
+    })
+    .map_or(1, |status| status as i32)
 }
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn tiflash_drop_plan_run(p: *mut stream::Run) {
