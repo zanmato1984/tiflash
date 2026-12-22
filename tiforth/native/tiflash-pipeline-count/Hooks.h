@@ -17,7 +17,8 @@ enum class CountExecution : uint32_t
 {
     Breaker,
     Local,
-    Streaming
+    Streaming,
+    Auto
 };
 
 namespace DB

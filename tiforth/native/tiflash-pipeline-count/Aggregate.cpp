@@ -950,6 +950,8 @@ public:
     {
         if (scalar)
             return "TiForthScalarAggLocal";
+        if (execution == CountExecution::Auto)
+            return "TiForthHashAggAuto";
         return execution == CountExecution::Streaming ? "TiForthHashAggForceStreaming" : "TiForthHashAggLocal";
     }
 
@@ -1835,7 +1837,7 @@ std::shared_ptr<const PreparedCount> prepareAggregate(
     {
         if (execution == CountExecution::Breaker)
             declineBinding(!spillRequested(ctx), "F21", "native aggregation spill without a bound spill service");
-        if (execution == CountExecution::Local)
+        if (execution == CountExecution::Local || execution == CountExecution::Auto)
             declineBinding(
                 !dag->isInAutoSpillMode(),
                 "F21",

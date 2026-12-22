@@ -145,6 +145,8 @@ PhysicalPlanNodePtr PhysicalAggregation::build(
             tiforth_execution = CountExecution::Breaker;
         else if (auto_pass_through_switcher.forceStreaming())
             tiforth_execution = CountExecution::Streaming;
+        else if (auto_pass_through_switcher.isAuto())
+            tiforth_execution = CountExecution::Auto;
 
         if (tiforth_execution)
             physical_agg->tiforth_plan = TiForthCount::prepareAggregate(

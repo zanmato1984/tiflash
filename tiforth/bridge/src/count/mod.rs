@@ -467,6 +467,7 @@ pub struct BoundCount {
     fsp: Box<[u8]>,
     fit_decimal_results: bool,
     plan: BoundCountPlan,
+    preaggregate_limit: Option<NonZeroUsize>,
 }
 
 fn shape_hash(
@@ -519,8 +520,12 @@ impl BoundCount {
                         (CountOperator::Breaker(sink), outputs)
                     }
                     HashAggRoute::Local => {
-                        let pipe = bound
-                            .local_partition::<Types>(0, memory.clone(), check)
+                        let pipe = self
+                            .local_pipe(
+                                &bound,
+                                std::iter::repeat_n(memory.clone(), input_lanes.get()),
+                                check,
+                            )
                             .map_err(phase_step)?;
                         (CountOperator::Pipe(pipe), NonZeroUsize::MIN)
                     }
@@ -551,6 +556,18 @@ impl BoundCount {
         ))
     }
 
+    fn local_pipe(
+        &self,
+        bound: &HashAgg,
+        memories: impl ExactSizeIterator<Item = HostMemory>,
+        check: impl Fn() -> Result<(), arrow_schema::ArrowError> + Send + Sync + 'static,
+    ) -> Result<SharedPipeOp<Types>, AggregateError> {
+        match self.preaggregate_limit {
+            Some(limit) => bound.local_partial_with_task_memory(0, memories, limit, check),
+            None => bound.local_partition_with_task_memory(0, memories, check),
+        }
+    }
+
     /// Attach all native lanes to one BP channel and one task group. Its
     /// terminals, waits and working state are indexed by the host lane.
     fn open_transform_group(
@@ -577,9 +594,7 @@ impl BoundCount {
             .map(|host| HostMemory::new(host))
             .collect();
         let pipe = match route {
-            HashAggRoute::Local => {
-                bound.local_partition_with_task_memory::<Types>(0, memories.iter().cloned(), check)
-            }
+            HashAggRoute::Local => self.local_pipe(&bound, memories.iter().cloned(), check),
             HashAggRoute::ForceStreaming => bound.force_streaming_with_task_memory::<Types>(
                 memories.clone().into_boxed_slice(),
                 check,
@@ -790,10 +805,19 @@ unsafe fn bind_count(binding: CountBinding<'_>, execution: u32) -> Result<BoundC
         )
         .map_err(call_step(call))?;
     }
-    let route = match execution {
-        0 => HashAggRoute::Resident,
-        1 => HashAggRoute::Local,
-        2 => HashAggRoute::ForceStreaming,
+    let (route, preaggregate_limit) = match execution {
+        0 => (HashAggRoute::Resident, None),
+        1 => (HashAggRoute::Local, None),
+        2 => (HashAggRoute::ForceStreaming, None),
+        // Native Auto measures the pre-hash and adjustment windows in one
+        // max_block_size unit (AutoPassThroughHashAggContext). Use that
+        // group's count as the partial table flush point in each lane.
+        3 if !groups.is_empty() && !final_agg => (HashAggRoute::Local, Some(page_rows)),
+        3 => {
+            return Err(Error::InvalidInput(
+                "TiFlash Auto requires a grouped partial aggregation",
+            ));
+        }
         _ => {
             return Err(Error::Protocol(format!(
                 "unknown scheduled aggregation execution {execution}"
@@ -867,6 +891,7 @@ unsafe fn bind_count(binding: CountBinding<'_>, execution: u32) -> Result<BoundC
         fsp: input_fsp,
         fit_decimal_results,
         plan,
+        preaggregate_limit,
     })
 }
 
@@ -1559,6 +1584,81 @@ mod tests {
         collate: 63,
         array: 0,
     };
+
+    #[test]
+    fn auto_count_flushes_full_partial_tables_then_accepts_more_input() {
+        use arrow_array::Int64Array;
+        use std::collections::BTreeMap;
+
+        let groups = [0];
+        let zone = CountZone(CivilTimeZone::UTC);
+        let count = count_test_call(0, &[]);
+        let bound = unsafe {
+            bind_count(
+                CountBinding {
+                    input: &[NOT_NULL_BIGINT],
+                    groups: &groups,
+                    output_groups: &groups,
+                    calls: &[count],
+                    zone: Some(&zone),
+                    page_rows: NonZeroUsize::new(2).unwrap(),
+                    final_agg: false,
+                },
+                3,
+            )
+        }
+        .unwrap();
+        let mut fragment = bound
+            .open_transform_group(vec![FlashCountHost::granting()], running)
+            .unwrap()
+            .pop()
+            .unwrap();
+        let mut merged = BTreeMap::new();
+        let mut read = |fragment: &mut Fragment, terminal| -> usize {
+            let mut pages = 0;
+            loop {
+                let mut page = Page {
+                    columns: std::ptr::null(),
+                    width: 0,
+                    rows: 0,
+                    handle: std::ptr::null_mut(),
+                    eof_after: false,
+                    boundary: std::ptr::null_mut(),
+                };
+                let status = unsafe { scheduled_count_read(fragment, &mut page) };
+                if status == terminal {
+                    return pages;
+                }
+                assert_eq!(status, 0);
+                pages += 1;
+                let output = unsafe { Box::from_raw(page.handle.cast::<OutputPage>()) };
+                let [keys, counts] = output.batch.columns() else {
+                    panic!("expected one key and one subtotal");
+                };
+                let keys = keys.as_any().downcast_ref::<Int64Array>().unwrap();
+                let counts = counts.as_any().downcast_ref::<Int64Array>().unwrap();
+                for (&key, &count) in keys.values().iter().zip(counts.values().iter()) {
+                    *merged.entry(key).or_insert(0) += count;
+                }
+            }
+        };
+        for (keys, expected_pages) in [(vec![7, 7], 0), (vec![9, 11], 2), (vec![7, 7, 7], 0)] {
+            let input = RecordBatch::try_new(
+                fragment.input.schema.clone(),
+                vec![Arc::new(Int64Array::from(keys))],
+            )
+            .unwrap();
+            Fragment::supply_input(
+                &fragment.terminals.input[0],
+                Some(Batch::all(Arc::new(input))),
+            )
+            .unwrap();
+            assert_eq!(read(&mut fragment, NEED_INPUT), expected_pages);
+        }
+        Fragment::supply_input(&fragment.terminals.input[0], None).unwrap();
+        assert_eq!(read(&mut fragment, EOF), 1);
+        assert_eq!(merged, BTreeMap::from([(7, 5), (9, 1), (11, 1)]));
+    }
 
     fn count_test_call(kind: u32, arguments: &[usize]) -> CountCall {
         CountCall {

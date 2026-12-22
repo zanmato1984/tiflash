@@ -480,6 +480,53 @@ TEST_F(TiForthRouteReceiptTest, ProjectionFeedsBlockingCountWithoutAnIntermediat
     }
 }
 
+TEST_F(TiForthRouteReceiptTest, AutoAggregationFeedsFinalCount)
+{
+    enablePipeline(true);
+    const auto original_block_size = context.context->getSettingsRef().max_block_size;
+    const UInt64 was_enabled = context.context->getSettingsRef().tiforth_enabled;
+    const UInt64 was_receipt = context.context->getSettingsRef().tiforth_route_receipt;
+    SCOPE_EXIT({
+        context.context->setSetting("max_block_size", Field(UInt64(original_block_size)));
+        context.context->setSetting("tiforth_enabled", Field(was_enabled));
+        context.context->setSetting("tiforth_route_receipt", Field(was_receipt));
+    });
+    context.context->setSetting("max_block_size", Field(UInt64{2}));
+    context.addMockTable(
+        {"test_db", "auto_receipt"},
+        {{"g", TiDB::TP::TypeLongLong, false}, {"v", TiDB::TP::TypeLongLong, true}},
+        {toVec<Int64>("g", {1, 2, 1, 3, 2, 4}), toNullableVec<Int64>("v", {10, {}, 11, 12, 13, 14})});
+
+    const auto count = Count(col("v"));
+    const auto request = context.scan("test_db", "auto_receipt")
+                             .aggregation({count}, {col("g")})
+                             .aggregation({Sum(col(count->getColumnName()))}, {col("g")})
+                             .build(context);
+    auto & final = *request->mutable_root_executor()->mutable_aggregation();
+    auto & partial = *final.mutable_child()->mutable_aggregation();
+    partial.set_pre_agg_mode(tipb::TiFlashPreAggMode::Auto);
+    auto & subtotal = *partial.mutable_agg_func(0);
+    auto & sum = *final.mutable_agg_func(0);
+    subtotal.set_aggfuncmode(tipb::AggFunctionMode::Partial1Mode);
+    sum.set_aggfuncmode(tipb::AggFunctionMode::FinalMode);
+    for (auto * field :
+         {subtotal.mutable_field_type(), sum.mutable_field_type(), sum.mutable_children(0)->mutable_field_type()})
+    {
+        field->set_tp(TiDB::TypeLongLong);
+        field->set_flag(TiDB::ColumnFlagNotNull);
+    }
+    const auto native = runArm(request, false, true);
+    const auto selected = runArm(request, true, true);
+    ASSERT_COLUMNS_EQ_UR(native.result, selected.result);
+    const auto routes = byPlan(selected.records);
+    ASSERT_TRUE(routes.contains(final.child().executor_id()));
+    EXPECT_EQ(routes.at(final.child().executor_id())->getValue<String>("engine"), "tiforth");
+    ASSERT_TRUE(routes.contains(request->root_executor().executor_id()));
+    EXPECT_EQ(routes.at(request->root_executor().executor_id())->getValue<String>("engine"), "tiforth");
+    ASSERT_EQ(selected.result.size(), 2U);
+    EXPECT_EQ(selected.result.front().column->size(), 4U);
+}
+
 TEST_F(TiForthRouteReceiptTest, InternalAggregationIsNotLimitedByMaxMemoryUsage)
 try
 {
