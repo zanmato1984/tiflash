@@ -11,7 +11,7 @@ use std::{
     cell::RefCell,
     ffi::c_void,
     sync::{
-        Arc, Mutex, OnceLock,
+        Arc, Mutex,
         atomic::{AtomicBool, AtomicPtr, Ordering},
     },
 };
@@ -246,33 +246,15 @@ enum Declared {
     /// Selection survivors carry the host's input declaration.
     Input(SchemaRef),
     /// Projection results carry the host's NOT NULL flag of each root.
-    Outputs {
-        nullable: Vec<bool>,
-        schema: OnceLock<SchemaRef>,
-    },
+    Outputs(arrays::DeclaredOutput),
 }
 impl Declared {
     fn schema(&self, physical: &Schema) -> Result<&SchemaRef, ArrowError> {
         match self {
             Self::Input(schema) => Ok(schema),
-            Self::Outputs { nullable, schema } => {
-                if nullable.len() != physical.fields().len() {
-                    return Err(invalid("bound output width changed"));
-                }
-                Ok(schema.get_or_init(|| {
-                    Arc::new(Schema::new_with_metadata(
-                        physical
-                            .fields()
-                            .iter()
-                            .zip(nullable)
-                            .map(|(field, nullable)| {
-                                field.as_ref().clone().with_nullable(*nullable)
-                            })
-                            .collect::<Vec<_>>(),
-                        physical.metadata().clone(),
-                    ))
-                }))
-            }
+            Self::Outputs(declared) => declared
+                .schema(physical)
+                .ok_or_else(|| invalid("bound output width changed")),
         }
     }
 }
@@ -535,10 +517,7 @@ impl Run {
         let (declared, narrow) = match prepared.operator {
             Operator::Selection(_) => (Declared::Input(prepared.schema.clone()), None),
             Operator::Projection(_) => (
-                Declared::Outputs {
-                    nullable: plan.output_nullable.clone(),
-                    schema: OnceLock::new(),
-                },
+                Declared::Outputs(arrays::DeclaredOutput::new(plan.output_nullable.clone())),
                 Some(memory.clone()),
             ),
         };
@@ -761,10 +740,7 @@ mod tests {
 
     #[test]
     fn projection_result_honours_the_declared_not_null_flag() {
-        let declared = Declared::Outputs {
-            nullable: vec![false],
-            schema: OnceLock::new(),
-        };
+        let declared = Declared::Outputs(arrays::DeclaredOutput::new(vec![false]));
         let valid = block(vec![Some(1), Some(2)]);
         let schema = declared.schema(valid.schema_ref()).unwrap();
         let received = tiforth_types::slice_as_declared(schema, &valid, 0..2).unwrap();
@@ -775,10 +751,7 @@ mod tests {
             tiforth_types::slice_as_declared(schema, &null, 0..2).err(),
             Some(ErrorCode::NullabilityViolation)
         );
-        let nullable = Declared::Outputs {
-            nullable: vec![true],
-            schema: OnceLock::new(),
-        };
+        let nullable = Declared::Outputs(arrays::DeclaredOutput::new(vec![true]));
         let schema = nullable.schema(null.schema_ref()).unwrap();
         assert!(tiforth_types::slice_as_declared(schema, &null, 0..2).is_ok());
     }
