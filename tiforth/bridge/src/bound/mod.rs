@@ -222,6 +222,9 @@ pub struct WarningBudget {
 pub struct FragmentPipe {
     plan: *const plan::Plan,
     warning_budget: *const WarningBudget,
+    input_slots: *const usize,
+    input_count: usize,
+    prune_inputs: bool,
 }
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn tiflash_start_expression_fragment(
@@ -252,7 +255,16 @@ pub unsafe extern "C" fn tiflash_start_expression_fragment(
                         max_rows: budget.max_rows,
                     }
                 });
-                Ok((plan, budget))
+                let inputs = if pipe.prune_inputs {
+                    Some(unsafe { slice(pipe.input_slots, pipe.input_count) }?)
+                } else {
+                    None
+                };
+                Ok(stream::PlannedPipe {
+                    plan,
+                    budget,
+                    inputs,
+                })
             })
             .collect::<Result<Vec<_>, Failure>>()?;
         stream::Run::start_fragment(&pipes, lanes)

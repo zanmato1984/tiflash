@@ -243,6 +243,37 @@ TEST_F(TiForthRouteReceiptTest, RecordsOriginalChildrenForTreeAndFlatRequests)
     }
 }
 
+TEST_F(TiForthRouteReceiptTest, ProjectionPrunesInputsWithoutDroppingRows)
+{
+    enablePipeline(true);
+    const UInt64 was_enabled = context.context->getSettingsRef().tiforth_enabled;
+    const UInt64 was_receipt = context.context->getSettingsRef().tiforth_route_receipt;
+    SCOPE_EXIT({
+        context.context->setSetting("tiforth_enabled", Field(was_enabled));
+        context.context->setSetting("tiforth_route_receipt", Field(was_receipt));
+    });
+
+    for (const bool filter : {false, true})
+    {
+        for (const bool constant : {false, true})
+        {
+            SCOPED_TRACE(fmt::format("filter={} constant={}", filter, constant));
+            auto input = context.scan("test_db", "boundary");
+            if (filter)
+                input.filter(gt(col("a"), lit(Field(Int64{1}))));
+            const auto request = likeTiDB(input.project({constant ? lit(Field(Int64{7})) : col("s")}).build(context));
+            const auto off = runArm(request, false, true);
+            const auto on = runArm(request, true, true);
+            ASSERT_COLUMNS_EQ_UR(off.result, on.result);
+            ASSERT_EQ(on.result.size(), 1);
+            EXPECT_EQ(on.result.front().column->size(), filter ? 3 : 4);
+            EXPECT_EQ(on.expression_binds, filter ? 2 : 1);
+            EXPECT_EQ(on.expression_compiles, 1);
+            EXPECT_EQ(on.closes.size(), 1);
+        }
+    }
+}
+
 TEST_F(TiForthRouteReceiptTest, ExpressionStageCompilesOnceForTwoTasks)
 try
 {

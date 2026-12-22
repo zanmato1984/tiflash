@@ -29,6 +29,7 @@ use tiforth_operator::{
     expression_program::ExpressionConfig,
     projection::Projection,
     selection::{SelectionPipe, SelectionPlan},
+    slot_projection::SlotProjection,
 };
 use tiforth_types::{
     LogicalField, LogicalSchema, RecordBatchLayout, SqlKind, statement::ReportedCondition,
@@ -328,6 +329,7 @@ struct Pipe {
     end: Arc<End>,
     inner: SharedPipeOp<TiForthTypes>,
     has_next_pipe: bool,
+    selected_inputs: Option<SlotProjection>,
 }
 
 impl PipeOperator<TiForthTypes> for Pipe {
@@ -344,6 +346,15 @@ impl PipeOperator<TiForthTypes> for Pipe {
                 return Err(invalid("BP expression resumed without an offer"));
             }
         }
+        let input = match (input, &self.selected_inputs) {
+            (Some(input), Some(projection)) => {
+                let OpOutput::PipeEven(selected) = projection.pipe(ctx, tid, Some(input))? else {
+                    return Err(invalid("unexpected input column projection transition"));
+                };
+                Some(selected)
+            }
+            (input, _) => input,
+        };
         let out = self.inner.pipe(ctx, tid, input)?;
         // Rows handed on ahead of a row's error end this push too: the host
         // emits them as this block's output, and the error is raised when
@@ -482,20 +493,34 @@ const _: fn() = || {
     shared::<Run>();
 };
 
+pub(super) struct PlannedPipe<'a> {
+    pub plan: &'a Plan,
+    pub budget: Option<ReadOnlyWarningBudget>,
+    pub inputs: Option<&'a [usize]>,
+}
+
 impl Run {
     pub(super) fn start_fragment(
-        plans: &[(&Plan, Option<ReadOnlyWarningBudget>)],
+        plans: &[PlannedPipe<'_>],
         host_lanes: Vec<HostLane>,
     ) -> Result<Self, Failure> {
         let first = plans
             .first()
             .ok_or_else(|| Failure::protocol("empty TiFlash expression fragment"))?
-            .0;
-        let last = plans.last().expect("nonempty expression fragment").0;
+            .plan;
+        let last = plans.last().expect("nonempty expression fragment").plan;
         let lane_memory = Arc::new(LaneMemory::default());
         let memory = HostMemory::new(lane_memory.clone());
         let mut pipes = Vec::with_capacity(plans.len());
-        for (index, &(plan, warning_budget)) in plans.iter().enumerate() {
+        for (
+            index,
+            &PlannedPipe {
+                plan,
+                budget,
+                inputs,
+            },
+        ) in plans.iter().enumerate()
+        {
             let mut config = ExpressionConfig::default()
                 .context(plan.prepared.statement.clone())
                 .diagnostics(|_, level, condition| {
@@ -506,7 +531,7 @@ impl Run {
                 });
             // Each budget belongs to the statement's evaluation of this
             // operator. The budgets and bound programs are shared by lanes.
-            if let Some(budget) = warning_budget {
+            if let Some(budget) = budget {
                 config = config.warning_budget(budget);
             }
             let pipe = match &plan.prepared.operator {
@@ -536,7 +561,10 @@ impl Run {
                 }
             };
             lane_memory.check_protocol()?;
-            pipes.push(pipe);
+            pipes.push((
+                pipe,
+                inputs.map(|slots| SlotProjection::select(slots.into())),
+            ));
         }
         let (declared, narrow) = match last.prepared.operator {
             Operator::Selection(_) => (Declared::Input(last.prepared.schema.clone()), None),
@@ -559,7 +587,7 @@ impl Run {
     }
     /// The BP task that runs all pipes between a native offer and the output sink.
     fn assemble(
-        pipes: Vec<SharedPipeOp<TiForthTypes>>,
+        pipes: Vec<(SharedPipeOp<TiForthTypes>, Option<SlotProjection>)>,
         declared: Declared,
         narrow: Option<HostMemory>,
         memory: HostMemory,
@@ -580,11 +608,12 @@ impl Run {
         let metered = pipes
             .into_iter()
             .enumerate()
-            .map(|(index, inner)| {
+            .map(|(index, (inner, selected_inputs))| {
                 Arc::new(Pipe {
                     end: input.clone(),
                     inner,
                     has_next_pipe: index + 1 < count,
+                    selected_inputs,
                 }) as SharedPipeOp<TiForthTypes>
             })
             .collect();
@@ -672,12 +701,20 @@ pub(super) fn execute(
     columns: &[arrays::Column],
     rows: usize,
 ) -> Result<Written, Failure> {
-    execute_fragment(&[plan], columns, rows)
+    execute_fragment(
+        &[PlannedPipe {
+            plan,
+            budget: None,
+            inputs: None,
+        }],
+        columns,
+        rows,
+    )
 }
 
 #[cfg(test)]
 pub(super) fn execute_fragment(
-    plans: &[&Plan],
+    plans: &[PlannedPipe<'_>],
     columns: &[arrays::Column],
     rows: usize,
 ) -> Result<Written, Failure> {
@@ -699,9 +736,8 @@ pub(super) fn execute_fragment(
         write,
         ..Sink::DETACHED
     };
-    let pipes: Vec<_> = plans.iter().map(|&plan| (plan, None)).collect();
     let run = Run::start_fragment(
-        &pipes,
+        plans,
         vec![HostLane {
             memory: FlashMemory::system(),
             sink,
@@ -865,7 +901,7 @@ mod tests {
         let schema = Arc::new(Schema::new(vec![Field::new("0", DataType::Int64, false)]));
         let logical = LogicalSchema::new(&DECLARED_VALUE).unwrap();
         let run = Run::assemble(
-            vec![build(logical, memory.clone())],
+            vec![(build(logical, memory.clone()), None)],
             Declared::Input(schema.clone()),
             None,
             memory,
@@ -946,7 +982,7 @@ mod tests {
             pending: (0..written.len()).map(|_| Mutex::default()).collect(),
         });
         Run::assemble(
-            vec![inner],
+            vec![(inner, None)],
             Declared::Input(schema.clone()),
             None,
             memory,
@@ -982,7 +1018,7 @@ mod tests {
             let downstream = Arc::new(FailAtThirdRow(downstream_called.clone()));
             let mut written = Rows::new();
             let run = Run::assemble(
-                vec![upstream, downstream],
+                vec![(upstream, None), (downstream, None)],
                 Declared::Input(schema.clone()),
                 None,
                 memory,

@@ -162,6 +162,9 @@ struct BoundFlashFragmentPipe
 {
     const BoundFlashPlan * plan;
     const BoundFlashWarningBudget * warning_budget;
+    const size_t * input_slots;
+    size_t input_count;
+    bool prune_inputs;
 };
 struct BoundFlashRun;
 // The pipe descriptors are borrowed for compilation. Lane memory leases transfer;
