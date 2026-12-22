@@ -42,8 +42,11 @@ use tiforth_memory::{HostMemory, MemoryError};
 use tiforth_operator::{
     aggregate::{AggregateError, AggregateErrorKind},
     batch_rows::materialize,
-    hash_agg::{HashAgg, HashAggColumn, HashAggOutput, HashAggPlan, HashAggRoute, HashAggShape},
-    scalar_agg::{ScalarAgg, ScalarAggEmptyInput, ScalarAggPlan},
+    hash_agg::{
+        BoundHashAggPlan, HashAgg, HashAggColumn, HashAggOutput, HashAggPlan, HashAggRoute,
+        HashAggShape,
+    },
+    scalar_agg::{BoundScalarAggPlan, ScalarAgg, ScalarAggEmptyInput, ScalarAggPlan},
 };
 use tiforth_pipeline::types::Batch;
 use tiforth_types::{
@@ -441,8 +444,8 @@ enum CountOperator {
 }
 
 enum BoundCountPlan {
-    Scalar(ScalarAgg),
-    Hash(HashAgg, HashAggRoute),
+    Scalar(BoundScalarAggPlan),
+    Hash(BoundHashAggPlan, HashAggRoute),
 }
 
 struct BoundCount {
@@ -453,50 +456,74 @@ struct BoundCount {
     plan: BoundCountPlan,
 }
 
+fn shape_hash(
+    plan: &BoundHashAggPlan,
+    route: HashAggRoute,
+    input_lanes: NonZeroUsize,
+    merge_lanes: NonZeroUsize,
+) -> Result<HashAgg, Error> {
+    let shape = HashAggShape {
+        route,
+        merge_tasks: if route == HashAggRoute::Resident {
+            merge_lanes
+        } else {
+            NonZeroUsize::MIN
+        },
+        ..HashAggShape::resident(input_lanes)
+    };
+    plan.with_shape(shape).map_err(plan_step)
+}
+
 impl BoundCount {
     fn open(
         self,
         host: FlashCountHost,
         cancelled: unsafe extern "C" fn(*mut c_void) -> bool,
+        input_lanes: NonZeroUsize,
+        merge_lanes: NonZeroUsize,
     ) -> Result<(NativeInput, CountOperator, NonZeroUsize), Error> {
         let host = Arc::new(host);
         let check_host = host.clone();
         let memory = HostMemory::new(host);
         let check = move || check_cancelled(&check_host, cancelled);
         let (operator, outputs) = match self.plan {
-            BoundCountPlan::Scalar(bound) => {
+            BoundCountPlan::Scalar(plan) => {
+                let bound = plan.with_input_tasks(input_lanes);
                 let outputs = bound.output_tasks();
                 let sink = bound
                     .sink_with_cancel::<Types>(memory.clone(), check)
                     .map_err(phase_step)?;
                 (CountOperator::Breaker(sink), outputs)
             }
-            BoundCountPlan::Hash(bound, route) => match route {
-                HashAggRoute::Resident => {
-                    let outputs = bound.output_tasks();
-                    let sink = bound
-                        .sink_with_cancel::<Types>(memory.clone(), check)
-                        .map_err(phase_step)?;
-                    (CountOperator::Breaker(sink), outputs)
+            BoundCountPlan::Hash(plan, route) => {
+                let bound = shape_hash(&plan, route, input_lanes, merge_lanes)?;
+                match route {
+                    HashAggRoute::Resident => {
+                        let outputs = bound.output_tasks();
+                        let sink = bound
+                            .sink_with_cancel::<Types>(memory.clone(), check)
+                            .map_err(phase_step)?;
+                        (CountOperator::Breaker(sink), outputs)
+                    }
+                    HashAggRoute::Local => {
+                        let pipe = bound
+                            .local_partition::<Types>(0, memory.clone(), check)
+                            .map_err(phase_step)?;
+                        (CountOperator::Pipe(pipe), NonZeroUsize::MIN)
+                    }
+                    HashAggRoute::ForceStreaming => {
+                        let pipe = bound
+                            .force_streaming::<Types>(memory.clone(), check)
+                            .map_err(phase_step)?;
+                        (CountOperator::Pipe(pipe), NonZeroUsize::MIN)
+                    }
+                    _ => {
+                        return Err(Error::Protocol(format!(
+                            "unhandled scheduled aggregation route {route:?}"
+                        )));
+                    }
                 }
-                HashAggRoute::Local => {
-                    let pipe = bound
-                        .local_partition::<Types>(0, memory.clone(), check)
-                        .map_err(phase_step)?;
-                    (CountOperator::Pipe(pipe), NonZeroUsize::MIN)
-                }
-                HashAggRoute::ForceStreaming => {
-                    let pipe = bound
-                        .force_streaming::<Types>(memory.clone(), check)
-                        .map_err(phase_step)?;
-                    (CountOperator::Pipe(pipe), NonZeroUsize::MIN)
-                }
-                _ => {
-                    return Err(Error::Protocol(format!(
-                        "unhandled scheduled aggregation route {route:?}"
-                    )));
-                }
-            },
+            }
         };
         Ok((
             NativeInput {
@@ -518,13 +545,14 @@ impl BoundCount {
         hosts: Vec<FlashCountHost>,
         cancelled: unsafe extern "C" fn(*mut c_void) -> bool,
     ) -> Result<Vec<Fragment>, Error> {
-        let (BoundCountPlan::Hash(bound, route), Some(dop)) =
+        let (BoundCountPlan::Hash(plan, route), Some(dop)) =
             (self.plan, NonZeroUsize::new(hosts.len()))
         else {
             return Err(Error::InvalidInput(
                 "COUNT requires grouped native transform lanes",
             ));
         };
+        let bound = shape_hash(&plan, route, dop, NonZeroUsize::MIN)?;
         let lanes = dop.get();
         let hosts: Vec<_> = hosts.into_iter().map(Arc::new).collect();
         let check_host = hosts[0].clone();
@@ -640,12 +668,7 @@ fn phase_step(error: AggregateError) -> Error {
 
 /// Check native descriptors, call shapes and types before allocating any
 /// state from the native query's memory service.
-unsafe fn bind_count(
-    binding: CountBinding<'_>,
-    execution: u32,
-    input_lanes: NonZeroUsize,
-    merge_lanes: NonZeroUsize,
-) -> Result<BoundCount, Error> {
+unsafe fn bind_count(binding: CountBinding<'_>, execution: u32) -> Result<BoundCount, Error> {
     let CountBinding {
         input,
         groups,
@@ -777,26 +800,16 @@ unsafe fn bind_count(
         } else {
             ScalarAggEmptyInput::SkipEmpty
         };
-        let bound = ScalarAgg::bind_with_empty_input(
+        let bound = ScalarAgg::bind_plan(
             schema.clone(),
             logical,
             ScalarAggPlan { calls, outputs },
-            input_lanes,
             empty_input,
         )
         .map_err(plan_step)?;
         BoundCountPlan::Scalar(bound)
     } else {
-        let shape = HashAggShape {
-            route,
-            merge_tasks: if route == HashAggRoute::Resident {
-                merge_lanes
-            } else {
-                NonZeroUsize::MIN
-            },
-            ..HashAggShape::resident(input_lanes)
-        };
-        let bound = HashAgg::bind(
+        let bound = HashAgg::bind_plan(
             schema.clone(),
             logical,
             HashAggPlan {
@@ -806,7 +819,6 @@ unsafe fn bind_count(
             },
             zone.ok_or(Error::InvalidInput("missing grouping time zone"))?
                 .0,
-            shape,
             page_rows,
         )
         .map_err(plan_step)?;
@@ -867,9 +879,9 @@ pub unsafe extern "C" fn scheduled_count_new(
             zone: unsafe { zone.as_ref() },
             final_agg,
         };
-        let bound =
-            unsafe { bind_count(binding, execution, NonZeroUsize::MIN, NonZeroUsize::MIN)? };
-        let (input, operator, _) = bound.open(host, cancelled)?;
+        let bound = unsafe { bind_count(binding, execution)? };
+        let (input, operator, _) =
+            bound.open(host, cancelled, NonZeroUsize::MIN, NonZeroUsize::MIN)?;
         let terminals = Arc::new(Terminals::new(1, 1));
         let stage = match operator {
             CountOperator::Breaker(sink) => Stage::new(sink, terminals.clone())?,
@@ -908,8 +920,9 @@ pub unsafe extern "C" fn scheduled_count_transform_group_new(
             // The caller transfers each lease, including if binding fails.
             .map(|host| unsafe { std::ptr::from_ref(host).read() })
             .collect();
-        let lanes =
-            NonZeroUsize::new(lanes).ok_or(Error::InvalidInput("missing transform tasks"))?;
+        if lanes == 0 {
+            return Err(Error::InvalidInput("missing transform tasks"));
+        }
         let out = NonNull::new(out).ok_or(Error::InvalidInput("missing transform destinations"))?;
         let binding = CountBinding {
             input: unsafe { slice(input, input_width)? },
@@ -921,7 +934,7 @@ pub unsafe extern "C" fn scheduled_count_transform_group_new(
             zone: unsafe { zone.as_ref() },
             final_agg,
         };
-        let bound = unsafe { bind_count(binding, execution, lanes, NonZeroUsize::MIN)? };
+        let bound = unsafe { bind_count(binding, execution)? };
         for (lane, fragment) in bound
             .open_transform_group(hosts, cancelled)?
             .into_iter()
@@ -1410,8 +1423,6 @@ mod tests {
                     final_agg: false,
                 },
                 1,
-                NonZeroUsize::new(2).unwrap(),
-                NonZeroUsize::MIN,
             )
         }
         .unwrap();
@@ -1508,12 +1519,17 @@ mod tests {
                     final_agg: false,
                 },
                 u32::from(grouped),
-                NonZeroUsize::MIN,
-                NonZeroUsize::MIN,
             )
         }
         .unwrap();
-        let (input, operator, _) = bound.open(FlashCountHost::granting(), running).unwrap();
+        let (input, operator, _) = bound
+            .open(
+                FlashCountHost::granting(),
+                running,
+                NonZeroUsize::MIN,
+                NonZeroUsize::MIN,
+            )
+            .unwrap();
         let terminals = Arc::new(Terminals::new(1, 1));
         let stage = match operator {
             CountOperator::Breaker(sink) => Stage::new(sink, terminals.clone()),
