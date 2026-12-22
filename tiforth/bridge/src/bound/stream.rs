@@ -430,7 +430,7 @@ pub(super) fn prepare(
     let operator = match selection {
         Some(selection) => Operator::Selection(selection),
         None => Operator::Projection(Box::new(
-            Projection::build_bound_with_output_nullability(
+            Projection::build_bound(
                 outputs,
                 logical,
                 HostMemory::new(Arc::new(Unprovisioned)),

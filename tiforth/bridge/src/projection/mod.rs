@@ -292,16 +292,14 @@ fn bind(
             2 => DataType::UInt64,
             _ => return Err(invalid("unexpected result type")),
         };
-        if arrow.name() != host.name()?
-            || arrow.data_type() != &ty
-            || arrow.is_nullable() != (host.nullable != 0)
-        {
+        if arrow.name() != host.name()? || arrow.data_type() != &ty {
             return Err(invalid("bound schema differs from TiFlash"));
         }
     }
     let memory = HostMemory::new(Arc::new(account));
-    let pipe =
-        Projection::build_bound(&outputs_bound, schema, memory.clone(), 0).map_err(invalid)?;
+    let output_nullable: Vec<_> = outputs.iter().map(|output| output.nullable != 0).collect();
+    let pipe = Projection::build_bound(&outputs_bound, schema, memory.clone(), 0, &output_nullable)
+        .map_err(invalid)?;
     let arrow_schema = Schema::new(
         logical
             .iter()
