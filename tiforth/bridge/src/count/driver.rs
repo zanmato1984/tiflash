@@ -237,16 +237,17 @@ impl Stage {
         pipe: SharedPipeOp<Types>,
         terminals: Arc<Terminals>,
     ) -> Result<Self, Error> {
+        let lanes = terminals.input.len();
         let input = Pipeline::new(
             "hashagg-transform",
             vec![PipelineChannel::new(terminals.clone(), vec![pipe])],
             terminals,
         );
-        let compiled = compile(&input, 1).map_err(Error::Compile)?;
+        let compiled = compile(&input, lanes).map_err(Error::Compile)?;
         if !completion(&compiled)?.groups().is_empty() {
             return Err(Error::InvalidState("unexpected native transform frontend"));
         }
-        Ok(Self::Piping(DataTasks::new(&compiled, 1)?))
+        Ok(Self::Piping(DataTasks::new(&compiled, lanes)?))
     }
 
     pub(super) fn seal(&mut self) -> Result<(), Error> {
