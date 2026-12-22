@@ -282,7 +282,7 @@ mod tests {
     use tiforth_memory::{HostMemory, SystemAllocator};
     use tiforth_operator::{
         hash_agg::{HashAgg, HashAggColumn, HashAggOutput, HashAggPlan, HashAggShape},
-        scalar_agg::{ScalarAgg, ScalarAggPlan},
+        scalar_agg::{ScalarAgg, ScalarAggEmptyInput, ScalarAggPlan},
     };
     use tiforth_types::{LogicalField, LogicalSchema, SqlKind, SqlType};
 
@@ -325,7 +325,7 @@ mod tests {
         };
         let inputs = NonZeroUsize::new(lanes.len()).unwrap();
         let (sink, outputs) = if keyed {
-            let bound = HashAgg::bind(
+            let bound = HashAgg::bind_plan(
                 schema.clone(),
                 logical,
                 HashAggPlan {
@@ -340,24 +340,27 @@ mod tests {
                     ],
                 },
                 CivilTimeZone::UTC,
-                HashAggShape {
-                    merge_tasks: inputs,
-                    ..HashAggShape::resident(inputs)
-                },
                 NonZeroUsize::MIN,
             )
+            .and_then(|bound| {
+                bound.with_shape(HashAggShape {
+                    merge_tasks: inputs,
+                    ..HashAggShape::resident(inputs)
+                })
+            })
             .unwrap();
             (bound.sink(memory).unwrap(), inputs.get())
         } else {
-            let bound = ScalarAgg::bind(
+            let bound = ScalarAgg::bind_plan(
                 schema.clone(),
                 logical,
                 ScalarAggPlan {
                     calls,
                     outputs: vec![count],
                 },
-                inputs,
+                ScalarAggEmptyInput::EmitDefault,
             )
+            .map(|bound| bound.with_input_tasks(inputs))
             .unwrap();
             (bound.sink(memory).unwrap(), 1)
         };
