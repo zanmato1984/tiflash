@@ -465,6 +465,13 @@ fn stage(input: &Arc<End>, pipe: &Arc<Pipe>) -> Result<Task<TiForthTypes>, Failu
     }
     Ok(tasks.task().clone())
 }
+#[repr(i32)]
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum PushStatus {
+    Complete = 0,
+    Cancelled = 2,
+}
+
 pub struct Run {
     task: Task<TiForthTypes>,
     context: Ctx,
@@ -559,7 +566,11 @@ impl Run {
             fsp,
         })
     }
-    pub(super) fn push(&self, task: usize, input: Option<arrays::Page>) -> Result<(), Failure> {
+    pub(super) fn push(
+        &self,
+        task: usize,
+        input: Option<arrays::Page>,
+    ) -> Result<PushStatus, Failure> {
         let lane = self.input.lanes.get(task).ok_or_else(|| {
             Failure::transport_text(format!("invalid TiFlash expression task {task}"))
         })?;
@@ -577,7 +588,7 @@ impl Run {
         task: usize,
         lane: &Lane,
         input: Option<arrays::Page>,
-    ) -> Result<(), Failure> {
+    ) -> Result<PushStatus, Failure> {
         let eof = input.is_none();
         if let Some(page) = &input {
             lane.boundary.store(page.boundary(), Ordering::Relaxed);
@@ -596,10 +607,11 @@ impl Run {
                 .run(&self.context, task)
                 .map_err(Failure::transport)?
             {
-                TaskStatus::Finished if eof => return Ok(()),
+                TaskStatus::Finished if eof => return Ok(PushStatus::Complete),
                 TaskStatus::Continue if !eof && lane.done.load(Ordering::Relaxed) => {
-                    return Ok(());
+                    return Ok(PushStatus::Complete);
                 }
+                TaskStatus::Cancelled => return Ok(PushStatus::Cancelled),
                 TaskStatus::Continue if !eof => {}
                 _ => return Err(Failure::transport("unexpected BP expression transition")),
             }
@@ -809,7 +821,7 @@ mod tests {
         .unwrap_or_else(|failure| panic!("{failure:?}"))
     }
 
-    fn push(run: &Run, lane: usize, values: &[i64]) -> Result<(), Failure> {
+    fn push(run: &Run, lane: usize, values: &[i64]) -> Result<PushStatus, Failure> {
         let columns = [arrays::native::column(values.as_ptr().cast(), 0, None, 4)];
         run.push(lane, Some(arrays::native::page(&columns, values.len())))
     }
@@ -821,7 +833,7 @@ mod tests {
             .collect()
     }
 
-    fn assert_row_error(result: Result<(), Failure>) {
+    fn assert_row_error(result: Result<PushStatus, Failure>) {
         let failure = result.expect_err("the push after the rows raises the row's error");
         assert!(failure.text.contains(ROW_ERROR), "{failure:?}");
     }
@@ -841,7 +853,7 @@ mod tests {
     }
 
     #[test]
-    fn two_native_lanes_keep_their_outputs_and_deferred_errors_in_one_graph() {
+    fn two_native_lanes_keep_their_outputs_and_cancel_on_a_siblings_error() {
         let mut first = Rows::new();
         let mut second = Rows::new();
         let run = failing_run(1, &mut [&mut first, &mut second]);
@@ -852,7 +864,9 @@ mod tests {
         assert_eq!(second, [values(&[8])]);
         assert_row_error(run.push(0, None));
         assert_eq!(second, [values(&[8])]);
-        assert_row_error(run.push(1, None));
+        // The first failing task cancels the shared BP stage. The sibling
+        // must report cancellation without replacing the original SQL error.
+        assert_eq!(run.push(1, None).unwrap(), PushStatus::Cancelled);
         assert_eq!(first, [values(&[1])]);
     }
 

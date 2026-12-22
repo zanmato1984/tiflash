@@ -156,6 +156,8 @@ BoundFlashRun * tiflash_start_plan(
     size_t lane_count,
     BoundFlashMessage);
 // Non-null page transfers its owner regardless of outcome. A null page signals EOF.
+// Returns 0 on success, 1 for a new error, 2 when a sibling has already failed.
+inline constexpr int bound_flash_cancelled = 2;
 int tiflash_push_plan(const BoundFlashRun *, size_t task, const BoundFlashPage *, BoundFlashMessage);
 void tiflash_drop_plan_run(BoundFlashRun *);
 }
