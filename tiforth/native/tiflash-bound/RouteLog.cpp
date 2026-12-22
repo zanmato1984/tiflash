@@ -149,8 +149,13 @@ void recordRoute(const Context & ctx, const PhysicalPlanNode & plan, Operator & 
     else if (metered)
     {
         addRecord(metered, log, stmt, id, name, graph.at(id), on, "tiforth");
-        for (const auto & [child, op] : foldedRoutes(ctx, id))
-            addRecord(metered, log, stmt, child, op, graph.at(child), on, "tiforth", nullptr, {}, id);
+        // A blocking aggregate opens both input sinks and a result source.
+        // Folded input expressions open only with the sinks.
+        if (type != PlanType::AggregationConvergent)
+        {
+            for (const auto & [child, op] : foldedRoutes(ctx, id))
+                addRecord(metered, log, stmt, child, op, graph.at(child), on, "tiforth", nullptr, {}, id);
+        }
     }
     else
         addRecord(

@@ -155,6 +155,22 @@ public:
         }
         return records;
     }
+
+    static void expectBlockingAggregateOpens(
+        const std::vector<String> & lines, const tipb::Executor & aggregate, size_t input_streams)
+    {
+        std::map<String, size_t> opens;
+        for (const auto & line : lines)
+        {
+            const auto record = Poco::JSON::Parser().parse(line).extract<Poco::JSON::Object::Ptr>();
+            ++opens[record->getValue<String>("plan_id")];
+        }
+        const auto & projection = aggregate.aggregation().child();
+        EXPECT_EQ(opens[projection.projection().child().executor_id()], input_streams);
+        EXPECT_EQ(opens[projection.executor_id()], input_streams);
+        // There is also one source that publishes the aggregated result.
+        EXPECT_EQ(opens[aggregate.executor_id()], input_streams + 1);
+    }
 };
 
 TEST_F(TiForthRouteReceiptTest, SwitchOffWithoutReceiptCostsNothing)
@@ -440,25 +456,23 @@ try
         ADD_FAILURE() << "expected a Projection overflow";
         return {};
     };
-    for (const bool enabled : {false, true})
-    {
-        SCOPED_TRACE(enabled);
-        context.context->setSetting("tiforth_enabled", Field(UInt64(enabled)));
-        const auto first_error = failure(first);
-        ASSERT_NE(first_error, failure(second));
-        TiForthBound::ReceiptProbe probe;
-        TiForthBound::installReceiptProbe(&probe);
-        SCOPE_EXIT({ TiForthBound::installReceiptProbe(nullptr); });
-        EXPECT_EQ(failure(chain), first_error);
-        if (enabled)
-        {
-            const auto & root = chain->root_executor();
-            const auto & child = root.projection().child();
-            const auto routes = byPlan(probe.records);
-            ASSERT_TRUE(routes.contains(child.executor_id()));
-            EXPECT_EQ(routes.at(child.executor_id())->getValue<String>("folded_into"), root.executor_id());
-        }
-    }
+    // Native TiFlash wraps signed addition overflow (#refine:#94).
+    // Go reports 1690, which both standalone TiForth stages and the fused plan must preserve.
+    context.context->setSetting("tiforth_enabled", Field(UInt64{1}));
+    const auto first_error = failure(first);
+    const auto second_error = failure(second);
+    EXPECT_EQ(first_error.first, 1690);
+    EXPECT_EQ(second_error.first, 1690);
+    ASSERT_NE(first_error, second_error);
+    TiForthBound::ReceiptProbe probe;
+    TiForthBound::installReceiptProbe(&probe);
+    SCOPE_EXIT({ TiForthBound::installReceiptProbe(nullptr); });
+    EXPECT_EQ(failure(chain), first_error);
+    const auto & root = chain->root_executor();
+    const auto & child = root.projection().child();
+    const auto routes = byPlan(probe.records);
+    ASSERT_TRUE(routes.contains(child.executor_id()));
+    EXPECT_EQ(routes.at(child.executor_id())->getValue<String>("folded_into"), root.executor_id());
 }
 CATCH
 
@@ -542,6 +556,8 @@ TEST_F(TiForthRouteReceiptTest, ProjectionFeedsBlockingCountWithoutAnIntermediat
             const auto native = runArm(request, false, true, lanes);
             const auto selected = runArm(request, true, true, lanes);
             ASSERT_COLUMNS_EQ_UR(native.result, selected.result);
+            expectBlockingAggregateOpens(native.records, aggregate, lanes);
+            expectBlockingAggregateOpens(selected.records, aggregate, lanes);
             const auto routes = byPlan(selected.records);
             ASSERT_TRUE(routes.contains(projection.executor_id()));
             EXPECT_EQ(routes.at(projection.executor_id())->getValue<String>("folded_into"), aggregate.executor_id());
@@ -606,6 +622,8 @@ TEST_F(TiForthRouteReceiptTest, ProjectionFeedsDecimalSumWithoutAnIntermediateBl
     const auto native = runArm(request, false, true);
     const auto selected = runArm(request, true, true);
     ASSERT_COLUMNS_EQ_UR(native.result, selected.result);
+    expectBlockingAggregateOpens(native.records, aggregate, 1);
+    expectBlockingAggregateOpens(selected.records, aggregate, 1);
     const auto routes = byPlan(selected.records);
     ASSERT_TRUE(routes.contains(aggregate.executor_id()));
     EXPECT_EQ(routes.at(aggregate.executor_id())->getValue<String>("engine"), "tiforth");
