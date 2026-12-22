@@ -31,6 +31,7 @@
 #include <ext/scope_guard.h>
 #include <limits>
 #include <map>
+#include <string_view>
 #include <tuple>
 
 namespace DB::tests
@@ -140,11 +141,17 @@ public:
     static std::map<String, Poco::JSON::Object::Ptr> byPlan(const std::vector<String> & lines)
     {
         std::map<String, Poco::JSON::Object::Ptr> records;
+        std::map<String, std::string_view> serialized;
         for (const auto & line : lines)
         {
             auto record = Poco::JSON::Parser().parse(line).extract<Poco::JSON::Object::Ptr>();
             EXPECT_EQ(record->getValue<String>("host"), "tiflash") << line;
-            EXPECT_TRUE(records.emplace(record->getValue<String>("plan_id"), record).second) << line;
+            const auto id = record->getValue<String>("plan_id");
+            // Each task can open the same node. The routing decision must agree across opens.
+            if (const auto [previous, inserted] = serialized.emplace(id, line); inserted)
+                records.emplace(id, std::move(record));
+            else
+                EXPECT_EQ(previous->second, std::string_view{line}) << id;
         }
         return records;
     }
