@@ -143,6 +143,14 @@
 
 [profiles]
 [profiles.default]
+## Run supported Pipeline operators through TiForth. The rollout keeps this
+## off by default until aggregation compatibility is complete.
+# tiforth_enabled = false
+## Write a TiForth route record for every Pipeline executor to the INFO log,
+## whether or not TiForth is enabled. For tests and replays; keep it off in
+## production.
+# tiforth_route_receipt = false
+
 ## The memory usage limit for the generated intermediate data when a single
 ## coprocessor query is executed. The default value is 0, which means no limit.
 # max_memory_usage = 0
