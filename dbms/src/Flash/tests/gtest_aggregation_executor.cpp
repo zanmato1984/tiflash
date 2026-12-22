@@ -1881,8 +1881,11 @@ try
            toNullableVec<Int32>({1, 2}),
            toNullableVec<String>({"a", "b"}),
            toNullableVec<String>({"a", "b"})};
+    // GROUP BY without ORDER BY promises no row order; this case checks the
+    // zero-row blocks a semi join yields at max_block_size=1, not the order of
+    // the hash table that emits the groups.
     WRAP_FOR_TEST_BEGIN
-    ASSERT_COLUMNS_EQ_R(executeStreams(req), expected);
+    ASSERT_COLUMNS_EQ_UR(executeStreams(req), expected);
     WRAP_FOR_TEST_END
 }
 CATCH
