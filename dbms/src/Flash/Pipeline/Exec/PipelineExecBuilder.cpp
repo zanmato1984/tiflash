@@ -43,7 +43,8 @@ PipelineExecPtr PipelineExecBuilder::build(bool has_pipeline_breaker_wait_time)
         std::move(source_op),
         std::move(transform_ops),
         std::move(sink_op),
-        has_pipeline_breaker_wait_time);
+        has_pipeline_breaker_wait_time,
+        std::move(route_records));
 }
 
 OperatorProfileInfoPtr PipelineExecBuilder::getCurProfileInfo() const
