@@ -4,8 +4,8 @@ use super::{Failure, arrays, memory::FlashMemory, plan::Plan};
 use crate::boundary::Boundary;
 use arrow_schema::{ArrowError, Field, Schema, SchemaRef};
 use broken_pipeline::{
-    OpOutput, PipeOperator, Pipeline, PipelineChannel, SharedPipeOp, SinkOperator, SourceOperator,
-    Task, TaskContext, TaskStatus, compile,
+    OpOutput, PipeOperator, Pipeline, PipelineChannel, PipelineTypes, SharedPipeOp, SinkOperator,
+    SourceOperator, Task, TaskContext, TaskStatus, compile,
 };
 use std::{
     cell::RefCell,
@@ -26,7 +26,7 @@ use tiforth_memory::{HostAllocator, HostBlock, HostMemory, MemoryError, Retained
 use tiforth_operator::{
     Batch, TiForthTypes,
     batch_rows::materialize,
-    expression_program::ExpressionConfig,
+    expression_program::{ExpressionConfig, ProgramError},
     projection::Projection,
     selection::{SelectionPipe, SelectionPlan},
     slot_projection::SlotProjection,
@@ -390,19 +390,39 @@ enum Operator {
     Projection,
 }
 
-fn selection_pipe(
-    plan: Arc<SelectionPlan>,
+fn expression_pipe<T>(
+    plan: &Plan,
     memory: HostMemory,
     config: ExpressionConfig,
     lanes: usize,
-) -> Result<SharedPipeOp<TiForthTypes>, Failure> {
-    // Native TiFlash evaluates the surviving rows of the offered block
-    // through all predicates before handing them to the next operator.
-    SelectionPipe::from_bound(plan, memory, lanes)
-        .with_compacted_survivors()
-        .with_config(config)
-        .map(|pipe| Arc::new(pipe) as SharedPipeOp<TiForthTypes>)
-        .map_err(Failure::transport)
+    at_host_output: bool,
+) -> Result<SharedPipeOp<T>, Failure>
+where
+    T: PipelineTypes<Batch = Batch> + 'static,
+    T::Error: From<ArrowError> + From<ProgramError>,
+{
+    match &plan.prepared.operator {
+        Operator::Selection(selection) => {
+            // Keep one native block's survivors together for the next pipe.
+            let pipe = SelectionPipe::from_bound(selection.clone(), memory, lanes)
+                .with_compacted_survivors()
+                .with_config(config)
+                .map_err(Failure::transport)?;
+            Ok(Arc::new(pipe))
+        }
+        Operator::Projection => {
+            let input = plan.prepared.input.schema().map_err(Failure::transport)?;
+            let projection = if at_host_output {
+                Projection::<T>::build_bound(&plan.outputs, input, memory, 0, &plan.output_nullable)
+            } else {
+                Projection::<T>::build_bound_for_fragment(&plan.outputs, input, memory, 0)
+            }
+            .map_err(Failure::transport)?;
+            Ok(Arc::new(
+                projection.with_config(config).map_err(Failure::transport)?,
+            ))
+        }
+    }
 }
 
 /// The SQL declarations and the bound operator before building BP tasks.
@@ -534,32 +554,13 @@ impl Run {
             if let Some(budget) = budget {
                 config = config.warning_budget(budget);
             }
-            let pipe = match &plan.prepared.operator {
-                Operator::Selection(selection) => {
-                    selection_pipe(selection.clone(), memory.clone(), config, host_lanes.len())?
-                }
-                Operator::Projection => {
-                    let input = plan.prepared.input.schema().map_err(Failure::transport)?;
-                    let projection = if index + 1 == plans.len() {
-                        Projection::build_bound(
-                            &plan.outputs,
-                            input,
-                            memory.clone(),
-                            0,
-                            &plan.output_nullable,
-                        )
-                    } else {
-                        Projection::build_bound_for_fragment(
-                            &plan.outputs,
-                            input,
-                            memory.clone(),
-                            0,
-                        )
-                    }
-                    .map_err(Failure::transport)?;
-                    Arc::new(projection.with_config(config).map_err(Failure::transport)?)
-                }
-            };
+            let pipe = expression_pipe(
+                plan,
+                memory.clone(),
+                config,
+                host_lanes.len(),
+                index + 1 == plans.len(),
+            )?;
             lane_memory.check_protocol()?;
             pipes.push((
                 pipe,
