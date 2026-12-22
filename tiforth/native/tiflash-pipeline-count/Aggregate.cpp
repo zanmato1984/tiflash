@@ -88,10 +88,17 @@ struct Origin
     std::shared_ptr<Audit> audit;
     const PipelineExecutorContext & exec;
     std::optional<RetainedTrackerChain> retained;
-    Origin(MemoryTrackerPtr account, std::shared_ptr<Audit> events, const PipelineExecutorContext & exec_, bool retain)
+    bool trace_grants;
+    Origin(
+        MemoryTrackerPtr account,
+        std::shared_ptr<Audit> events,
+        const PipelineExecutorContext & exec_,
+        bool retain,
+        bool trace_grants_ = true)
         : tracker(std::move(account))
         , audit(std::move(events))
         , exec(exec_)
+        , trace_grants(trace_grants_)
     {
         if (retain)
             retained.emplace(tracker);
@@ -105,7 +112,7 @@ int allocate(void * ptr, size_t bytes, size_t align, size_t charge, uint16_t ver
         require(charge <= static_cast<size_t>(std::numeric_limits<Int64>::max()), "invalid native charge");
         TemporarilyDisableMemoryTracker tls;
 #ifdef TIFORTH_COUNT_GTEST_ACCOUNT
-        auto & scoped = origin.audit->product_sites[{version, site}];
+        auto * scoped = origin.trace_grants ? &origin.audit->product_sites[{version, site}] : nullptr;
 #endif
         origin.tracker->alloc(static_cast<Int64>(charge));
         try
@@ -117,11 +124,13 @@ int allocate(void * ptr, size_t bytes, size_t align, size_t charge, uint16_t ver
             origin.tracker->free(charge);
             throw;
         }
+        if (!origin.trace_grants)
+            return 0;
         ++origin.audit->grants;
 #ifdef TIFORTH_COUNT_GTEST_ACCOUNT
         origin.audit->live_grant_bytes += charge;
-        ++scoped.allocations;
-        scoped.admitted += charge;
+        ++scoped->allocations;
+        scoped->admitted += charge;
 #endif
         if (version == 1 && site >= 0x4f10 && site <= 0x4f13)
             ++origin.audit->site_grants[site - 0x4f10];
@@ -156,6 +165,8 @@ void release(void * ptr, void * data, size_t bytes, size_t charge, uint16_t vers
     if (bytes)
         Allocator<false>().free(data, bytes);
     origin.tracker->free(charge);
+    if (!origin.trace_grants)
+        return;
     ++origin.audit->releases;
 #ifdef TIFORTH_COUNT_GTEST_ACCOUNT
     origin.audit->live_grant_bytes -= charge;
@@ -179,7 +190,8 @@ bool cancelled(void * ptr) noexcept
 void dropOrigin(void * ptr) noexcept
 {
     std::unique_ptr<Origin> origin(static_cast<Origin *>(ptr));
-    ++origin->audit->origins;
+    if (origin->trace_grants)
+        ++origin->audit->origins;
 }
 
 void close(Run & run)
@@ -222,25 +234,27 @@ void checkBridge(Run & run, int rc, const char * phase)
     failBridge(run, rc, phase, reason);
 }
 
-// A DOP-one build holds at most its current native input. Rust's
-// custom Arrow allocation keeps that column alive until BP releases it.
+// A task holds at most one native input. On cancellation the shared BP
+// graph can keep an input past the lifetime of its native Transform.
 void dropInput(void * ptr) noexcept
 {
-    auto & run = *static_cast<Run *>(ptr);
-    run.pending_input = false;
-    ++run.audit->inputs;
+    auto & audit = *static_cast<Audit *>(ptr);
+    ++audit.inputs;
+    audit.pending_input.store(false, std::memory_order_release);
 }
 
 void writeInput(Run & run, Block && block, bool transform, TiForthBound::BoundaryLane * lane)
 {
-    require(!run.pending_input, "BP still owns a previous native aggregate input");
+    require(
+        !run.audit->pending_input.load(std::memory_order_acquire),
+        "BP still owns a previous native aggregate input");
     const UInt64 arrived = lane ? lane->arrival() : 0;
     auto owner = std::make_unique<TiForthBound::NativePage>();
     owner->block = std::move(block);
     const auto page = owner->describe(run.input_names, run.prehashed_input, nativeUnaryValueHash, lane);
-    owner->release_context = &run;
+    owner->release_context = run.audit;
     owner->released = dropInput;
-    run.pending_input = true;
+    run.audit->pending_input.store(true, std::memory_order_relaxed);
     owner.release();
     if (lane)
         lane->beforeImport();
@@ -898,6 +912,12 @@ protected:
         const auto status = scheduled_count_read(run.fragment.get(), &page);
         if (status == 4)
             return OperatorStatus::NEED_INPUT;
+        if (status == count_transform_cancelled)
+        {
+            block = {};
+            close(run);
+            return OperatorStatus::CANCELLED;
+        }
         if (status == 3)
         {
             block = {};
@@ -1581,8 +1601,9 @@ struct StartedTransforms
     std::shared_ptr<Audit> audit;
 };
 
-// Construct every lane's local fragment before the transform's route is
-// committed. The zone and the plan's descriptors are borrowed only here.
+// Construct the fragment before the transform's route is committed. The
+// zone and plan descriptors are borrowed only here. Grouped routes share
+// one task group and retain each worker's native allocator.
 StartedTransforms startTransforms(
     const Context & ctx, PipelineExecutorContext & exec, const Prepared & plan, CountExecution execution, bool final,
     size_t lanes)
@@ -1590,9 +1611,56 @@ StartedTransforms startTransforms(
     StartedTransforms started;
     const auto zone = bindZone(ctx, plan);
     started.lanes.resize(lanes);
+    const auto & tracker = exec.getMemoryTracker();
+    if (lanes && !plan.groups.empty())
+    {
+        std::vector<std::unique_ptr<Origin>> owners;
+        std::vector<FlashCountHost> hosts;
+        std::vector<CountFragment *> fragments(lanes);
+        owners.reserve(lanes);
+        hosts.reserve(lanes);
+        for (auto & lane : started.lanes)
+        {
+            // Only the legacy trace uses its unsynchronized grant counts.
+            // Shared BP task state may release a grant on a sibling worker.
+            owners.push_back(std::make_unique<Origin>(tracker, lane.audit, exec, false, false));
+            hosts.push_back({owners.back().get(), allocate, release, dropOrigin});
+        }
+        for (auto & owner : owners)
+            owner.release();
+        started.status = scheduled_count_transform_group_new(
+            hosts.data(),
+            lanes,
+            ctx.getSettingsRef().max_block_size,
+            plan.fields.data(),
+            plan.fields.size(),
+            plan.groups.data(),
+            plan.groups.size(),
+            plan.output_groups.data(),
+            plan.output_groups.size(),
+            plan.calls.data(),
+            plan.calls.size(),
+            zone.get(),
+            execution,
+            final,
+            cancelled,
+            fragments.data());
+        for (size_t lane = 0; lane < lanes; ++lane)
+            started.lanes[lane].fragment.reset(fragments[lane]);
+        if (started.status != 0)
+        {
+            const auto failed = std::find_if(started.lanes.begin(), started.lanes.end(), [](const auto & lane) {
+                return static_cast<bool>(lane.audit->error);
+            });
+            const bool host_error = failed != started.lanes.end();
+            started.audit = host_error ? failed->audit : started.lanes.front().audit;
+            started.reason = takeInitializationFailure(started.status, host_error, "transform initialization");
+        }
+        return started;
+    }
+    // Scalar Local has its own per-lane build/merge/result lifecycle.
     for (auto & lane : started.lanes)
     {
-        const auto & tracker = exec.getMemoryTracker();
         auto origin = std::make_unique<Origin>(tracker, lane.audit, exec, false);
         CountFragment * fragment = nullptr;
         const auto status = scheduled_count_new(

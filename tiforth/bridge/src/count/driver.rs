@@ -216,7 +216,7 @@ pub(super) enum Stage {
     },
     Sealed(PipelineExec<Types>, SharedSinkOp<Types>),
     Reading(DataTasks),
-    Piping(DataTasks),
+    Piping(Arc<DataTasks>),
     Done,
 }
 
@@ -237,6 +237,13 @@ impl Stage {
         pipe: SharedPipeOp<Types>,
         terminals: Arc<Terminals>,
     ) -> Result<Self, Error> {
+        Ok(Self::Piping(Self::compile_pipe(pipe, terminals)?))
+    }
+
+    pub(super) fn compile_pipe(
+        pipe: SharedPipeOp<Types>,
+        terminals: Arc<Terminals>,
+    ) -> Result<Arc<DataTasks>, Error> {
         let lanes = terminals.input.len();
         let input = Pipeline::new(
             "hashagg-transform",
@@ -247,7 +254,7 @@ impl Stage {
         if !completion(&compiled)?.groups().is_empty() {
             return Err(Error::InvalidState("unexpected native transform frontend"));
         }
-        Ok(Self::Piping(DataTasks::new(&compiled, lanes)?))
+        Ok(Arc::new(DataTasks::new(&compiled, lanes)?))
     }
 
     pub(super) fn seal(&mut self) -> Result<(), Error> {

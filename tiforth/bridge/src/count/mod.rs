@@ -56,6 +56,7 @@ type ResultCode = Result<i32, Error>;
 const FAILED: i32 = 2;
 const EOF: i32 = 3;
 const NEED_INPUT: i32 = 4;
+const CANCELLED: i32 = 5;
 
 #[derive(Debug)]
 pub(crate) enum Error {
@@ -308,6 +309,7 @@ impl NativeInput {
 }
 
 pub struct Fragment {
+    lane: usize,
     input: NativeInput,
     terminals: Arc<Terminals>,
     stage: Stage,
@@ -458,15 +460,7 @@ impl BoundCount {
         let host = Arc::new(host);
         let check_host = host.clone();
         let memory = HostMemory::new(host);
-        let check = move || {
-            if unsafe { cancelled(check_host.origin) } {
-                Err(arrow_schema::ArrowError::ComputeError(
-                    "native Pipeline cancelled HashAgg".into(),
-                ))
-            } else {
-                Ok(())
-            }
-        };
+        let check = move || check_cancelled(&check_host, cancelled);
         let (operator, outputs) = match self.plan {
             BoundCountPlan::Scalar(bound) => {
                 let outputs = bound.output_tasks();
@@ -513,6 +507,78 @@ impl BoundCount {
             outputs,
         ))
     }
+
+    /// Attach all native lanes to one BP channel and one task group. Its
+    /// terminals, waits and working state are indexed by the host lane.
+    fn open_transform_group(
+        self,
+        hosts: Vec<FlashCountHost>,
+        cancelled: unsafe extern "C" fn(*mut c_void) -> bool,
+    ) -> Result<Vec<Fragment>, Error> {
+        let (BoundCountPlan::Hash(bound, route), Some(dop)) =
+            (self.plan, NonZeroUsize::new(hosts.len()))
+        else {
+            return Err(Error::InvalidInput(
+                "COUNT requires grouped native transform lanes",
+            ));
+        };
+        let lanes = dop.get();
+        let hosts: Vec<_> = hosts.into_iter().map(Arc::new).collect();
+        let check_host = hosts[0].clone();
+        // Each host allocator is lane-owned. Cancellation belongs to the
+        // common native PipelineExecutorContext, including during setup.
+        let check = move || check_cancelled(&check_host, cancelled);
+        let memories: Vec<_> = hosts
+            .into_iter()
+            .map(|host| HostMemory::new(host))
+            .collect();
+        let pipe = match route {
+            HashAggRoute::Local => {
+                bound.local_partition_with_task_memory::<Types>(0, memories.iter().cloned(), check)
+            }
+            HashAggRoute::ForceStreaming => bound.force_streaming_with_task_memory::<Types>(
+                memories.clone().into_boxed_slice(),
+                check,
+            ),
+            _ => {
+                return Err(Error::InvalidInput(
+                    "COUNT group requires a native pipe route",
+                ));
+            }
+        }
+        .map_err(phase_step)?;
+        let terminals = Arc::new(Terminals::new(lanes, lanes));
+        let tasks = Stage::compile_pipe(pipe, terminals.clone())?;
+        Ok(memories
+            .into_iter()
+            .enumerate()
+            .map(|(lane, memory)| {
+                Fragment::new(
+                    lane,
+                    NativeInput {
+                        schema: self.schema.clone(),
+                        fsp: self.fsp.clone(),
+                        memory,
+                        fit_decimal_results: self.fit_decimal_results,
+                    },
+                    terminals.clone(),
+                    Stage::Piping(tasks.clone()),
+                )
+            })
+            .collect())
+    }
+}
+
+fn check_cancelled(
+    host: &FlashCountHost,
+    cancelled: unsafe extern "C" fn(*mut c_void) -> bool,
+) -> Result<(), arrow_schema::ArrowError> {
+    if unsafe { cancelled(host.origin) } {
+        return Err(arrow_schema::ArrowError::ComputeError(
+            "native Pipeline cancelled HashAgg".into(),
+        ));
+    }
+    Ok(())
 }
 
 struct CountBinding<'a> {
@@ -788,20 +854,81 @@ pub unsafe extern "C" fn scheduled_count_new(
             CountOperator::Breaker(sink) => Stage::new(sink, terminals.clone())?,
             CountOperator::Pipe(pipe) => Stage::new_pipe(pipe, terminals.clone())?,
         };
-        let fragment = Box::new(Fragment {
+        let fragment = Box::new(Fragment::new(0, input, terminals, stage));
+        unsafe { out.as_ptr().write(Box::into_raw(fragment)) };
+        Ok(0)
+    })
+}
+
+/// Transfer all of the native lane allocators and return one independent
+/// handle per lane. The handles share the compiled BP tasks.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn scheduled_count_transform_group_new(
+    hosts: *const FlashCountHost,
+    lanes: usize,
+    result_page_rows: usize,
+    input: *const native_type::FieldType,
+    input_width: usize,
+    groups: *const usize,
+    group_count: usize,
+    output_groups: *const usize,
+    output_group_count: usize,
+    calls: *const CountCall,
+    call_count: usize,
+    zone: *const CountZone,
+    execution: u32,
+    final_agg: bool,
+    cancelled: unsafe extern "C" fn(*mut c_void) -> bool,
+    out: *mut *mut Fragment,
+) -> i32 {
+    construct(|| {
+        let hosts = unsafe { slice(hosts, lanes)? }
+            .iter()
+            // The caller transfers each lease, including if binding fails.
+            .map(|host| unsafe { std::ptr::from_ref(host).read() })
+            .collect();
+        let lanes =
+            NonZeroUsize::new(lanes).ok_or(Error::InvalidInput("missing transform tasks"))?;
+        let out = NonNull::new(out).ok_or(Error::InvalidInput("missing transform destinations"))?;
+        let binding = CountBinding {
+            input: unsafe { slice(input, input_width)? },
+            groups: unsafe { slice(groups, group_count)? },
+            output_groups: unsafe { slice(output_groups, output_group_count)? },
+            calls: unsafe { slice(calls, call_count)? },
+            page_rows: NonZeroUsize::new(result_page_rows)
+                .ok_or(Error::InvalidInput("invalid native result page size"))?,
+            zone: unsafe { zone.as_ref() },
+            final_agg,
+        };
+        let bound = unsafe { bind_count(binding, execution, lanes, NonZeroUsize::MIN)? };
+        for (lane, fragment) in bound
+            .open_transform_group(hosts, cancelled)?
+            .into_iter()
+            .enumerate()
+        {
+            unsafe {
+                out.as_ptr()
+                    .add(lane)
+                    .write(Box::into_raw(Box::new(fragment)))
+            };
+        }
+        Ok(0)
+    })
+}
+
+impl Fragment {
+    fn new(lane: usize, input: NativeInput, terminals: Arc<Terminals>, stage: Stage) -> Self {
+        Self {
+            lane,
             input,
             terminals,
             stage,
             borrowed: 0,
             merges: 0,
             runnable_inputs: 0,
-        });
-        unsafe { out.as_ptr().write(Box::into_raw(fragment)) };
-        Ok(0)
-    })
-}
+        }
+    }
 
-impl Fragment {
     fn import(&mut self, page: NonNull<arrays::Page>) -> Result<Batch, Error> {
         let batch = self.input.import(page)?;
         self.borrowed += 1;
@@ -882,11 +1009,15 @@ pub unsafe extern "C" fn scheduled_count_transform(
             .map(|input| fragment.import(input))
             .transpose()?;
         if !matches!(fragment.stage, Stage::Piping(_))
-            || fragment.terminals.output[0].lock().unwrap().wait.is_some()
+            || fragment.terminals.output[fragment.lane]
+                .lock()
+                .unwrap()
+                .wait
+                .is_some()
         {
             return Err(Error::InvalidState("unexpected native transform input"));
         }
-        Fragment::supply_input(&fragment.terminals.input[0], page)?;
+        Fragment::supply_input(&fragment.terminals.input[fragment.lane], page)?;
         Ok(0)
     })
 }
@@ -909,34 +1040,48 @@ pub extern "C" fn scheduled_count_merge(fragment: &mut Fragment) -> i32 {
 pub unsafe extern "C" fn scheduled_count_read(fragment: &mut Fragment, page: &mut Page) -> i32 {
     ffi(|| {
         let transform = matches!(fragment.stage, Stage::Piping(_));
-        if transform && fragment.terminals.input[0].lock().unwrap().wait.is_some() {
+        let lane = fragment.lane;
+        if transform
+            && fragment.terminals.input[lane]
+                .lock()
+                .unwrap()
+                .wait
+                .is_some()
+        {
             return Ok(NEED_INPUT);
         }
-        let data = match &mut fragment.stage {
-            Stage::Reading(data) | Stage::Piping(data) => data,
+        let data: &driver::DataTasks = match &fragment.stage {
+            Stage::Reading(data) => data,
+            Stage::Piping(data) => data,
             Stage::Done => return Ok(EOF),
             _ => return Err(Error::InvalidState("output unavailable")),
         };
-        let waiter = fragment.terminals.output[0].lock().unwrap().wait.take();
+        let waiter = fragment.terminals.output[lane].lock().unwrap().wait.take();
         if let Some(waiter) = waiter {
             waiter.resume();
         }
         loop {
-            match data.step(0)? {
+            match data.step(lane)? {
                 TaskStatus::Continue | TaskStatus::Yield => continue,
+                TaskStatus::Cancelled if transform => return Ok(CANCELLED),
                 TaskStatus::Cancelled => return Err(Error::Cancelled),
                 TaskStatus::Finished => {
                     fragment.stage = Stage::Done;
                     return Ok(EOF);
                 }
                 TaskStatus::Blocked(_)
-                    if transform && fragment.terminals.input[0].lock().unwrap().wait.is_some() =>
+                    if transform
+                        && fragment.terminals.input[lane]
+                            .lock()
+                            .unwrap()
+                            .wait
+                            .is_some() =>
                 {
                     return Ok(NEED_INPUT);
                 }
                 TaskStatus::Blocked(_) => {
                     let (batch, eof_after) = {
-                        let mut output = fragment.terminals.output[0].lock().unwrap();
+                        let mut output = fragment.terminals.output[lane].lock().unwrap();
                         output.calls += usize::from(transform);
                         let batch = output
                             .page
@@ -993,7 +1138,10 @@ pub extern "C" fn scheduled_count_stats(fragment: &Fragment, out: &mut Stats) {
     *out = Stats {
         borrowed: fragment.borrowed,
         merges: fragment.merges,
-        reads: fragment.terminals.output[0].lock().unwrap().calls,
+        reads: fragment.terminals.output[fragment.lane]
+            .lock()
+            .unwrap()
+            .calls,
         runnable_inputs: fragment.runnable_inputs,
     };
 }
@@ -1238,14 +1386,23 @@ mod tests {
             )
         }
         .unwrap();
-        let (native, operator, _) = bound.open(FlashCountHost::granting(), running).unwrap();
-        let CountOperator::Pipe(pipe) = operator else {
-            panic!("Local should bind as a streaming pipe");
+        let fragments = bound
+            .open_transform_group(
+                vec![FlashCountHost::granting(), FlashCountHost::granting()],
+                running,
+            )
+            .unwrap();
+        let [first, second] = fragments.as_slice() else {
+            panic!("Local should open two native lane handles");
         };
-        let terminals = Arc::new(Terminals::new(2, 2));
-        let Stage::Piping(tasks) = Stage::new_pipe(pipe, terminals.clone()).unwrap() else {
-            panic!("Local should compile to one stage");
+        assert_eq!((first.lane, second.lane), (0, 1));
+        assert!(Arc::ptr_eq(&first.terminals, &second.terminals));
+        let (Stage::Piping(tasks), Stage::Piping(other_tasks)) = (&first.stage, &second.stage)
+        else {
+            panic!("Local should compile to one pipe stage");
         };
+        assert!(Arc::ptr_eq(tasks, other_tasks));
+        let terminals = &first.terminals;
         let step_to_terminal = |lane| loop {
             let status = tasks.step(lane).unwrap();
             if !matches!(status, TaskStatus::Continue | TaskStatus::Yield) {
@@ -1254,7 +1411,7 @@ mod tests {
         };
         for (lane, values) in [(0, vec![7, 7]), (1, vec![9, 9, 9])] {
             let batch = RecordBatch::try_new(
-                native.schema.clone(),
+                first.input.schema.clone(),
                 vec![Arc::new(Int64Array::from(values))],
             )
             .unwrap();

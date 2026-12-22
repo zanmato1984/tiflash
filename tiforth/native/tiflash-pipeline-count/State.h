@@ -8,13 +8,14 @@
 #include <tipb/select.pb.h>
 
 #include <array>
+#include <atomic>
 #include <condition_variable>
-#include <optional>
-#include <mutex>
 #include <map>
+#include <mutex>
+#include <optional>
 
-#include "../tiflash/FlashCountBridge.h"
 #include "../tiflash-bound/BoundBridge.h"
+#include "../tiflash/FlashCountBridge.h"
 #include "../tiflash/RetainedTrackerChain.h"
 #include "Hooks.h"
 
@@ -76,6 +77,25 @@ int scheduled_count_parallel_merge(const ParallelCountFragment *, size_t);
 int scheduled_count_parallel_publish(const ParallelCountFragment *);
 int scheduled_count_parallel_read(const ParallelCountFragment *, size_t, CountPage *);
 void scheduled_count_parallel_drop(ParallelCountFragment *);
+// A shared Local or ForceStreaming task group. Each host lease transfers
+// at entry, and success writes one independent fragment handle per lane.
+int scheduled_count_transform_group_new(
+    const FlashCountHost *,
+    size_t,
+    size_t,
+    const BoundFlashType *,
+    size_t,
+    const size_t *,
+    size_t,
+    const size_t *,
+    size_t,
+    const CountCall *,
+    size_t,
+    const CountZone *,
+    CountExecution,
+    bool,
+    bool (*)(void *),
+    CountFragment **);
 int scheduled_count_transform(CountFragment *, const BoundFlashPage *);
 int scheduled_count_seal(CountFragment *);
 int scheduled_count_merge(CountFragment *);
@@ -88,6 +108,7 @@ void scheduled_count_drop(CountFragment *);
 
 namespace DB::TiForthCount
 {
+inline constexpr int count_transform_cancelled = 5;
 using Json = Poco::JSON::Object;
 using Array = Poco::JSON::Array;
 using U64 = Poco::UInt64;
@@ -115,6 +136,7 @@ enum class Route
 struct Audit
 {
     size_t grants = 0, releases = 0, inputs = 0, origins = 0, denied_site = 0, denied_charge = 0;
+    std::atomic_bool pending_input{false};
     uint16_t denied_version = 0;
     std::array<size_t, 4> site_grants{}, site_releases{};
     Int64 live_at_denial = 0;
@@ -162,8 +184,6 @@ struct Run
     std::map<const AggregateContext *, std::unique_ptr<Run>> branches;
     std::vector<std::unique_ptr<Run>> transforms;
     std::shared_ptr<Audit> audit = std::make_shared<Audit>();
-    // Declared before the fragment so any unfinished BP input drops first.
-    bool pending_input = false;
     Names input_names;
     ColumnNumbers prehashed_input;
     std::unique_ptr<CountFragment, decltype(&scheduled_count_drop)> fragment{nullptr, scheduled_count_drop};

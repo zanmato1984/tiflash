@@ -96,7 +96,7 @@ inline std::optional<Field> decimalField(const BoundFlashOutput & column, const 
 struct NativePage
 {
     Block block;
-    void * release_context = nullptr;
+    std::shared_ptr<void> release_context;
     void (*released)(void *) = nullptr;
     // With the route receipt: this page's host staging, live in its lane's
     // receipt until the bridge releases the page.
@@ -107,7 +107,7 @@ struct NativePage
         if (live)
             tiflash_boundary_add(live.get(), -static_cast<int64_t>(staged));
         if (released)
-            released(release_context);
+            released(release_context.get());
     }
     std::vector<BoundFlashArray> arrays;
     // Arrow Binary and vector offsets. Every integer, float and civil column
