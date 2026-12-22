@@ -374,7 +374,7 @@ impl Plan {
             )
         };
         assert_eq!(status, 0, "{:?}", crate::failure::take());
-        let fragment = unsafe { &*fragment };
+        let fragment = unsafe { &mut *fragment };
         let native = self.native_pages(pages);
         for (index, page) in native.iter().enumerate() {
             let page = page.offer();

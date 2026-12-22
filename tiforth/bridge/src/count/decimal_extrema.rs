@@ -278,7 +278,7 @@ impl Plan {
             )
         };
         assert_eq!(status, 0, "{:?}", crate::failure::take());
-        let fragment = unsafe { &*fragment };
+        let fragment = unsafe { &mut *fragment };
         let native: Vec<_> = pages
             .iter()
             .map(|rows| NativePage::new(rows, self.width()))

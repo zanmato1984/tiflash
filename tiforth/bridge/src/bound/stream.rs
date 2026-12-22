@@ -390,6 +390,24 @@ enum Operator {
     Projection,
 }
 
+fn selection_pipe<T>(
+    selection: Arc<SelectionPlan>,
+    memory: HostMemory,
+    config: ExpressionConfig,
+    lanes: usize,
+) -> Result<SharedPipeOp<T>, Failure>
+where
+    T: PipelineTypes<Batch = Batch>,
+    T::Error: From<ArrowError>,
+{
+    // Keep one native block's survivors together for the next pipe.
+    let pipe = SelectionPipe::from_bound(selection, memory, lanes)
+        .with_compacted_survivors()
+        .with_config(config)
+        .map_err(Failure::transport)?;
+    Ok(Arc::new(pipe))
+}
+
 fn expression_pipe<T>(
     plan: &Plan,
     memory: HostMemory,
@@ -402,14 +420,7 @@ where
     T::Error: From<ArrowError> + From<ProgramError>,
 {
     match &plan.prepared.operator {
-        Operator::Selection(selection) => {
-            // Keep one native block's survivors together for the next pipe.
-            let pipe = SelectionPipe::from_bound(selection.clone(), memory, lanes)
-                .with_compacted_survivors()
-                .with_config(config)
-                .map_err(Failure::transport)?;
-            Ok(Arc::new(pipe))
-        }
+        Operator::Selection(selection) => selection_pipe(selection.clone(), memory, config, lanes),
         Operator::Projection => {
             let input = plan.prepared.input.schema().map_err(Failure::transport)?;
             let projection = if at_host_output {
