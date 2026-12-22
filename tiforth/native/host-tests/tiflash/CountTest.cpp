@@ -183,7 +183,7 @@ TEST_F(TiForthCountTest, GroupsQuotaRecoveryAndRetainedOwner)
                             EXPECT_EQ(audit->denied_charge, charge);
                     }
                 }
-                EXPECT_FALSE(run.pending_input);
+                EXPECT_FALSE(run.audit->pending_input.load());
                 // An error can bypass convergent construction. Release the BP fragment before reading final accounting.
                 run.fragment.reset();
 
@@ -593,7 +593,7 @@ TEST_F(TiForthHashAggTest, PhysicalMultiKeyAndCountCalls)
             ASSERT_EQ(run.bind_attempts, size_t(enabled));
             ASSERT_EQ(run.merges, size_t(enabled));
             ASSERT_EQ(run.native_aggregates, size_t(!enabled));
-            ASSERT_FALSE(run.pending_input);
+            ASSERT_FALSE(run.audit->pending_input.load());
             ASSERT_EQ(run.audit->grants.load(), run.audit->releases.load());
             ASSERT_EQ(tracker->get(), 0);
             out->set("route", enabled ? "tiforth" : "native");
