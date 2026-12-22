@@ -84,7 +84,8 @@ int scheduled_count_parallel_open(
     size_t * output_count);
 int scheduled_count_parallel_offer(const ParallelCountFragment *, size_t, const BoundFlashPage *);
 int scheduled_count_parallel_merge(const ParallelCountFragment *, size_t);
-int scheduled_count_parallel_publish(const ParallelCountFragment *);
+// The native completion event calls this between the build and result workers.
+int scheduled_count_parallel_publish(ParallelCountFragment *);
 int scheduled_count_parallel_read(const ParallelCountFragment *, size_t, CountPage *);
 void scheduled_count_parallel_drop(ParallelCountFragment *);
 // A shared Local or ForceStreaming task group. Each host lease transfers
