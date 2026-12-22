@@ -5,7 +5,9 @@
 #include <Flash/Pipeline/Exec/PipelineExecBuilder.h>
 #include <Operators/Operator.h>
 
+#include <atomic>
 #include <memory>
+#include <mutex>
 #include <utility>
 #include <vector>
 
@@ -18,6 +20,31 @@ class Context;
 
 namespace DB::TiForthBound
 {
+// A unary fragment has one potential import edge and one potential export
+// edge. Each physical group holds one receipt across its tasks and phases.
+class FragmentBoundaryReceipt
+{
+public:
+    FragmentBoundaryReceipt(String stmt_, String plan_id_, LoggerPtr log_);
+    ~FragmentBoundaryReceipt();
+
+    void open() { opened.store(true, std::memory_order_relaxed); }
+    void addLane(UInt64 imported, UInt64 exported, UInt64 in_ns, UInt64 out_ns);
+
+private:
+    const String stmt;
+    const String plan_id;
+    const LoggerPtr log;
+    std::atomic_bool opened{false};
+    std::mutex lanes;
+    UInt64 import_pages = 0, export_pages = 0, import_ns = 0, export_ns = 0;
+};
+
+std::shared_ptr<FragmentBoundaryReceipt> fragmentBoundaryReceipt(
+    const Context &,
+    const String & plan_id,
+    const String & request_id);
+
 // The boundary conversion of one TiForth operator lane (plan #190 section 10),
 // written to the route receipt when the operator is destroyed. A lane exists
 // only with the receipt; without it the operator holds null and reads no clock.
@@ -82,11 +109,17 @@ public:
         tiflash_boundary_add(live.get(), static_cast<int64_t>(bytes));
     }
     const std::shared_ptr<const BoundFlashLive> & liveBytes() const { return live; }
+    void openFragment() const;
+    void attachFragment(const std::shared_ptr<FragmentBoundaryReceipt> & receipt) { fragment = receipt; }
     void beforeImport() { exchange.imported_at = 0; }
     void imported(UInt64 since)
     {
-        if (exchange.imported_at > since)
-            in_span += exchange.imported_at - since;
+        if (exchange.imported_at)
+        {
+            ++imported_pages;
+            if (exchange.imported_at > since)
+                in_span += exchange.imported_at - since;
+        }
     }
     // Native columns written from a bridge batch that is still alive. Ends the
     // output span the bridge started.
@@ -94,6 +127,7 @@ public:
     {
         out_bytes += bytes;
         out_rows += rows;
+        ++exported_pages;
         tiflash_boundary_add(live.get(), static_cast<int64_t>(bytes));
         tiflash_boundary_add(live.get(), -static_cast<int64_t>(bytes));
         if (exchange.output_at)
@@ -110,11 +144,13 @@ private:
     size_t lane;
     LoggerPtr log;
     std::shared_ptr<const BoundFlashLive> live;
+    std::shared_ptr<FragmentBoundaryReceipt> fragment;
     BoundFlashBoundary exchange{};
     size_t depth = 0;
     UInt64 entered = 0, arrived = 0, total = 0;
     UInt64 in_span = 0, in_staged = 0, in_rows = 0, in_blocks = 0;
     UInt64 out_span = 0, out_bytes = 0, out_rows = 0;
+    UInt64 imported_pages = 0, exported_pages = 0;
 };
 using BoundaryLanePtr = std::unique_ptr<BoundaryLane>;
 

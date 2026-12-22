@@ -158,11 +158,17 @@ struct BoundFlashLane
     FlashMemory memory;
     BoundFlashSink sink;
 };
+struct BoundFlashFragmentPipe
+{
+    const BoundFlashPlan * plan;
+    const BoundFlashWarningBudget * warning_budget;
+};
 struct BoundFlashRun;
-// Transfers the lane memory leases. The host keeps each sink live while it drives its lane.
-BoundFlashRun * tiflash_start_plan(
-    const BoundFlashPlan *,
-    const BoundFlashWarningBudget *,
+// The pipe descriptors are borrowed for compilation. Lane memory leases transfer;
+// the host keeps each sink live while it drives its lane.
+BoundFlashRun * tiflash_start_expression_fragment(
+    const BoundFlashFragmentPipe *,
+    size_t pipe_count,
     const BoundFlashLane *,
     size_t lane_count,
     BoundFlashMessage);

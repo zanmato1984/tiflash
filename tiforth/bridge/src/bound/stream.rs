@@ -12,11 +12,11 @@ use std::{
     ffi::c_void,
     sync::{
         Arc, Mutex,
-        atomic::{AtomicBool, AtomicPtr, Ordering},
+        atomic::{AtomicBool, AtomicPtr, AtomicUsize, Ordering},
     },
 };
 use tiforth_collation::charset::CharsetCondition;
-use tiforth_expression::{BoundExpression, ReadOnlyWarningBudget};
+use tiforth_expression::ReadOnlyWarningBudget;
 use tiforth_functions::{
     cast::IntegerCondition,
     scalar::{ConditionLevel, KernelError},
@@ -30,7 +30,9 @@ use tiforth_operator::{
     projection::Projection,
     selection::{SelectionPipe, SelectionPlan},
 };
-use tiforth_types::{LogicalField, LogicalSchema, SqlKind, statement::ReportedCondition};
+use tiforth_types::{
+    LogicalField, LogicalSchema, RecordBatchLayout, SqlKind, statement::ReportedCondition,
+};
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -161,6 +163,7 @@ struct Lane {
     offered: Mutex<Option<Option<Batch>>>,
     boundary: AtomicPtr<Boundary>,
     done: AtomicBool,
+    pending_pipes: AtomicUsize,
 }
 
 impl From<HostLane> for Lane {
@@ -171,6 +174,7 @@ impl From<HostLane> for Lane {
             offered: Mutex::default(),
             boundary: AtomicPtr::default(),
             done: AtomicBool::new(false),
+            pending_pipes: AtomicUsize::new(0),
         }
     }
 }
@@ -323,6 +327,7 @@ impl SinkOperator<TiForthTypes> for End {
 struct Pipe {
     end: Arc<End>,
     inner: SharedPipeOp<TiForthTypes>,
+    has_next_pipe: bool,
 }
 
 impl PipeOperator<TiForthTypes> for Pipe {
@@ -333,67 +338,66 @@ impl PipeOperator<TiForthTypes> for Pipe {
     fn pipe(&self, ctx: &Ctx, tid: usize, input: Option<Batch>) -> Step {
         let lane = self.end.lane(tid)?;
         unsafe { (lane.sink.pipe)(lane.sink.state) };
+        if input.is_none() {
+            let pending = lane.pending_pipes.fetch_sub(1, Ordering::Relaxed);
+            if pending == 0 {
+                return Err(invalid("BP expression resumed without an offer"));
+            }
+        }
         let out = self.inner.pipe(ctx, tid, input)?;
         // Rows handed on ahead of a row's error end this push too: the host
         // emits them as this block's output, and the error is raised when
         // the next push re-enters the operator (#187). Failing this push
         // would discard the rows the sink already wrote.
-        let ahead_of_error =
-            matches!(&out, OpOutput::SourcePipeHasMore(b) if b.deferred_error().is_some());
-        if ahead_of_error || matches!(out, OpOutput::PipeEven(_) | OpOutput::PipeSinkNeedsMore) {
-            lane.done.store(true, Ordering::Relaxed);
+        let deferred = match &out {
+            OpOutput::PipeEven(batch) | OpOutput::SourcePipeHasMore(batch) => {
+                batch.deferred_error()
+            }
+            _ => None,
+        };
+        // TiFlash evaluates a native block through one whole operator
+        // before the next sees any rows. The deferred error in an
+        // intermediate result belongs to that block, ahead of the next pipe.
+        if let Some(error) = deferred.filter(|_| self.has_next_pipe) {
+            return Err(error.take());
         }
+        let ahead_of_error = deferred.is_some() && matches!(out, OpOutput::SourcePipeHasMore(_));
+        if matches!(out, OpOutput::SourcePipeHasMore(_)) {
+            lane.pending_pipes.fetch_add(1, Ordering::Relaxed);
+        }
+        // A downstream pipe can return one result while an upstream pipe
+        // still has rows to deliver from the same native block.
+        lane.done.store(
+            ahead_of_error || lane.pending_pipes.load(Ordering::Relaxed) == 0,
+            Ordering::Relaxed,
+        );
         Ok(out)
     }
 }
-/// The bound operator, built once per plan; each execution takes an
-/// instance with its own memory and configuration.
 enum Operator {
     Selection(Arc<SelectionPlan>),
-    // Boxed: a bound Projection is much larger than the shared Selection plan.
-    Projection(Box<Projection<TiForthTypes>>),
+    Projection,
 }
-impl Operator {
-    fn instance(
-        &self,
-        memory: HostMemory,
-        config: ExpressionConfig,
-        lanes: usize,
-    ) -> Result<SharedPipeOp<TiForthTypes>, Failure> {
-        let pipe: SharedPipeOp<TiForthTypes> = match self {
-            Self::Selection(selection) => {
-                // Native TiFlash filters a whole block per call. Evaluate each
-                // predicate over the block's surviving rows, as TiDB does, and
-                // hand off the block's survivors together, gathered into one
-                // page as native FilterTransformOp copies them.
-                Arc::new(
-                    SelectionPipe::from_bound(selection.clone(), memory, lanes)
-                        .with_compacted_survivors()
-                        .with_config(config)
-                        .map_err(Failure::transport)?,
-                )
-            }
-            Self::Projection(projection) => Arc::new(
-                projection
-                    .instance(memory, 0)
-                    .with_config(config)
-                    .map_err(Failure::transport)?,
-            ),
-        };
-        Ok(pipe)
-    }
+
+fn selection_pipe(
+    plan: Arc<SelectionPlan>,
+    memory: HostMemory,
+    config: ExpressionConfig,
+    lanes: usize,
+) -> Result<SharedPipeOp<TiForthTypes>, Failure> {
+    // Native TiFlash evaluates the surviving rows of the offered block
+    // through all predicates before handing them to the next operator.
+    SelectionPipe::from_bound(plan, memory, lanes)
+        .with_compacted_survivors()
+        .with_config(config)
+        .map(|pipe| Arc::new(pipe) as SharedPipeOp<TiForthTypes>)
+        .map_err(Failure::transport)
 }
-/// Binding retains a schema and a program without allocating runtime pages.
-struct Unprovisioned;
-impl HostAllocator for Unprovisioned {
-    fn allocate(self: Arc<Self>, _: RetainedLayout, _: SiteId) -> Result<HostBlock, MemoryError> {
-        Err(MemoryError::Denied)
-    }
-}
-/// Bound once while the host can still decline the TiForth route.
-/// An execution attaches its memory, task callbacks and warning budget.
+
+/// The SQL declarations and the bound operator before building BP tasks.
 pub struct Prepared {
     schema: SchemaRef,
+    input: RecordBatchLayout,
     fsp: Vec<u8>,
     statement: Arc<StatementContext>,
     operator: Operator,
@@ -401,8 +405,6 @@ pub struct Prepared {
 /// Bind the plan. BP compiles its task graph once when the host opens it.
 pub(super) fn prepare(
     fields: &[LogicalField<'_>],
-    outputs: &[(String, BoundExpression)],
-    output_nullable: &[bool],
     selection: Option<Arc<SelectionPlan>>,
     settings: StatementSettings,
 ) -> Result<Prepared, Failure> {
@@ -427,31 +429,23 @@ pub(super) fn prepare(
         })
         .collect();
     let statement = Arc::new(StatementContext::try_from(settings).map_err(Failure::transport)?);
-    let operator = match selection {
-        Some(selection) => Operator::Selection(selection),
-        None => Operator::Projection(Box::new(
-            Projection::build_bound(
-                outputs,
-                logical,
-                HostMemory::new(Arc::new(Unprovisioned)),
-                0,
-                output_nullable,
-            )
-            .map_err(Failure::transport)?,
-        )),
-    };
+    let operator = selection.map_or(Operator::Projection, Operator::Selection);
     Ok(Prepared {
         schema,
+        input: RecordBatchLayout::new(logical),
         fsp,
         statement,
         operator,
     })
 }
-fn stage(input: &Arc<End>, pipe: &Arc<Pipe>) -> Result<Task<TiForthTypes>, Failure> {
+fn stage(
+    input: &Arc<End>,
+    pipes: Vec<SharedPipeOp<TiForthTypes>>,
+) -> Result<Task<TiForthTypes>, Failure> {
     let compiled = compile(
         &Pipeline::new(
             "TiFlash host expression fragment",
-            vec![PipelineChannel::new(input.clone(), vec![pipe.clone()])],
+            vec![PipelineChannel::new(input.clone(), pipes)],
             input.clone(),
         ),
         input.lanes.len(),
@@ -489,56 +483,83 @@ const _: fn() = || {
 };
 
 impl Run {
-    pub(super) fn start(
-        plan: &Plan,
+    pub(super) fn start_fragment(
+        plans: &[(&Plan, Option<ReadOnlyWarningBudget>)],
         host_lanes: Vec<HostLane>,
-        warning_budget: Option<ReadOnlyWarningBudget>,
     ) -> Result<Self, Failure> {
-        let prepared = &plan.prepared;
+        let first = plans
+            .first()
+            .ok_or_else(|| Failure::protocol("empty TiFlash expression fragment"))?
+            .0;
+        let last = plans.last().expect("nonempty expression fragment").0;
         let lane_memory = Arc::new(LaneMemory::default());
         let memory = HostMemory::new(lane_memory.clone());
-        let mut config = ExpressionConfig::default()
-            .context(prepared.statement.clone())
-            .diagnostics(|_, level, condition| {
-                let sink = ACTIVE_LANE
-                    .with(|slot| slot.borrow().as_ref().map(|lane| lane.sink))
-                    .ok_or(KernelError::DiagnosticSink)?;
-                sink.report(level, condition)
-            });
-        if let Some(budget) = warning_budget {
-            config = config.warning_budget(budget);
+        let mut pipes = Vec::with_capacity(plans.len());
+        for (index, &(plan, warning_budget)) in plans.iter().enumerate() {
+            let mut config = ExpressionConfig::default()
+                .context(plan.prepared.statement.clone())
+                .diagnostics(|_, level, condition| {
+                    let sink = ACTIVE_LANE
+                        .with(|slot| slot.borrow().as_ref().map(|lane| lane.sink))
+                        .ok_or(KernelError::DiagnosticSink)?;
+                    sink.report(level, condition)
+                });
+            // Each budget belongs to the statement's evaluation of this
+            // operator. The budgets and bound programs are shared by lanes.
+            if let Some(budget) = warning_budget {
+                config = config.warning_budget(budget);
+            }
+            let pipe = match &plan.prepared.operator {
+                Operator::Selection(selection) => {
+                    selection_pipe(selection.clone(), memory.clone(), config, host_lanes.len())?
+                }
+                Operator::Projection => {
+                    let input = plan.prepared.input.schema().map_err(Failure::transport)?;
+                    let projection = if index + 1 == plans.len() {
+                        Projection::build_bound(
+                            &plan.outputs,
+                            input,
+                            memory.clone(),
+                            0,
+                            &plan.output_nullable,
+                        )
+                    } else {
+                        Projection::build_bound_for_fragment(
+                            &plan.outputs,
+                            input,
+                            memory.clone(),
+                            0,
+                        )
+                    }
+                    .map_err(Failure::transport)?;
+                    Arc::new(projection.with_config(config).map_err(Failure::transport)?)
+                }
+            };
+            lane_memory.check_protocol()?;
+            pipes.push(pipe);
         }
-        // The warning budget belongs to the statement's evaluation of this
-        // stage and is shared by its lanes. Instantiation only creates
-        // execution state and configures the already-bound expression.
-        let inner = prepared
-            .operator
-            .instance(memory.clone(), config, host_lanes.len());
-        lane_memory.check_protocol()?;
-        let inner = inner?;
-        let (declared, narrow) = match prepared.operator {
-            Operator::Selection(_) => (Declared::Input(prepared.schema.clone()), None),
-            Operator::Projection(_) => (
-                Declared::Outputs(arrays::DeclaredOutput::new(plan.output_nullable.clone())),
+        let (declared, narrow) = match last.prepared.operator {
+            Operator::Selection(_) => (Declared::Input(last.prepared.schema.clone()), None),
+            Operator::Projection => (
+                Declared::Outputs(arrays::DeclaredOutput::new(last.output_nullable.clone())),
                 Some(memory.clone()),
             ),
         };
         let run = Self::assemble(
-            inner,
+            pipes,
             declared,
             narrow,
             memory,
             host_lanes,
-            prepared.schema.clone(),
-            prepared.fsp.clone(),
+            first.prepared.schema.clone(),
+            first.prepared.fsp.clone(),
         );
         lane_memory.check_protocol()?;
         run
     }
-    /// The BP task that runs `inner` between the offered native block and
-    /// the host's output sink.
+    /// The BP task that runs all pipes between a native offer and the output sink.
     fn assemble(
-        inner: SharedPipeOp<TiForthTypes>,
+        pipes: Vec<SharedPipeOp<TiForthTypes>>,
         declared: Declared,
         narrow: Option<HostMemory>,
         memory: HostMemory,
@@ -555,11 +576,19 @@ impl Run {
             narrow,
             memory: memory.clone(),
         });
-        let pipe = Arc::new(Pipe {
-            end: input.clone(),
-            inner,
-        });
-        let task = stage(&input, &pipe)?;
+        let count = pipes.len();
+        let metered = pipes
+            .into_iter()
+            .enumerate()
+            .map(|(index, inner)| {
+                Arc::new(Pipe {
+                    end: input.clone(),
+                    inner,
+                    has_next_pipe: index + 1 < count,
+                }) as SharedPipeOp<TiForthTypes>
+            })
+            .collect();
+        let task = stage(&input, metered)?;
         let context = Ctx::new(
             (),
             Arc::new(|| Err(invalid("unexpected block"))),
@@ -620,8 +649,12 @@ impl Run {
                     return Ok(PushStatus::Complete);
                 }
                 TaskStatus::Cancelled => return Ok(PushStatus::Cancelled),
-                TaskStatus::Continue if !eof => {}
-                _ => return Err(Failure::transport("unexpected BP expression transition")),
+                TaskStatus::Continue => {}
+                status => {
+                    return Err(Failure::transport(format_args!(
+                        "unexpected BP expression transition: {status}; eof={eof}"
+                    )));
+                }
             }
         }
     }
@@ -636,6 +669,15 @@ pub(super) type Written = Vec<(u32, Vec<Option<arrow_buffer::i256>>)>;
 #[cfg(test)]
 pub(super) fn execute(
     plan: &Plan,
+    columns: &[arrays::Column],
+    rows: usize,
+) -> Result<Written, Failure> {
+    execute_fragment(&[plan], columns, rows)
+}
+
+#[cfg(test)]
+pub(super) fn execute_fragment(
+    plans: &[&Plan],
     columns: &[arrays::Column],
     rows: usize,
 ) -> Result<Written, Failure> {
@@ -657,13 +699,13 @@ pub(super) fn execute(
         write,
         ..Sink::DETACHED
     };
-    let run = Run::start(
-        plan,
+    let pipes: Vec<_> = plans.iter().map(|&plan| (plan, None)).collect();
+    let run = Run::start_fragment(
+        &pipes,
         vec![HostLane {
             memory: FlashMemory::system(),
             sink,
         }],
-        None,
     )?;
     run.push(0, Some(arrays::native::page(columns, rows)))?;
     run.push(0, None)?;
@@ -676,6 +718,7 @@ mod tests {
     use super::*;
     use arrow_array::{Int64Array, RecordBatch};
     use arrow_schema::DataType;
+    use tiforth_expression::BoundExpression;
     use tiforth_types::ErrorCode;
 
     fn block(values: Vec<Option<i64>>) -> RecordBatch {
@@ -822,7 +865,7 @@ mod tests {
         let schema = Arc::new(Schema::new(vec![Field::new("0", DataType::Int64, false)]));
         let logical = LogicalSchema::new(&DECLARED_VALUE).unwrap();
         let run = Run::assemble(
-            build(logical, memory.clone()),
+            vec![build(logical, memory.clone())],
             Declared::Input(schema.clone()),
             None,
             memory,
@@ -863,9 +906,7 @@ mod tests {
                 )
                 .unwrap();
                 let plan = SelectionPlan::compile(&[predicate], logical).unwrap();
-                Operator::Selection(plan)
-                    .instance(memory, ExpressionConfig::default(), 1)
-                    .unwrap()
+                selection_pipe(plan, memory, ExpressionConfig::default(), 1).unwrap()
             },
             &mut written,
         )
@@ -905,7 +946,7 @@ mod tests {
             pending: (0..written.len()).map(|_| Mutex::default()).collect(),
         });
         Run::assemble(
-            inner,
+            vec![inner],
             Declared::Input(schema.clone()),
             None,
             memory,
@@ -914,6 +955,55 @@ mod tests {
             vec![0],
         )
         .unwrap_or_else(|failure| panic!("{failure:?}"))
+    }
+
+    #[test]
+    fn upstream_error_wins_before_the_next_pipe_sees_the_block() {
+        struct FailAtThirdRow(Arc<AtomicBool>);
+        impl PipeOperator<TiForthTypes> for FailAtThirdRow {
+            fn name(&self) -> &str {
+                "fails at the third row"
+            }
+
+            fn pipe(&self, _: &Ctx, _: usize, _: Option<Batch>) -> Step {
+                self.0.store(true, Ordering::Relaxed);
+                Err(invalid("downstream row 3"))
+            }
+        }
+
+        for failing_row in [4097, 8193] {
+            let schema = Arc::new(Schema::new(vec![Field::new("0", DataType::Int64, true)]));
+            let memory = HostMemory::new(Arc::new(LaneMemory::default()));
+            let downstream_called = Arc::new(AtomicBool::new(false));
+            let upstream = Arc::new(FailsAfter {
+                ahead: failing_row - 1,
+                pending: [Mutex::default()].into(),
+            });
+            let downstream = Arc::new(FailAtThirdRow(downstream_called.clone()));
+            let mut written = Rows::new();
+            let run = Run::assemble(
+                vec![upstream, downstream],
+                Declared::Input(schema.clone()),
+                None,
+                memory,
+                vec![HostLane {
+                    memory: FlashMemory::system(),
+                    sink: Sink {
+                        state: std::ptr::from_mut(&mut written).cast(),
+                        write: record,
+                        ..Sink::DETACHED
+                    },
+                }],
+                schema,
+                vec![0],
+            )
+            .unwrap();
+            let input = vec![1; failing_row + 1];
+            let failure = push(&run, 0, &input).unwrap_err();
+            assert!(failure.text.contains(ROW_ERROR), "{failure:?}");
+            assert!(!downstream_called.load(Ordering::Relaxed));
+            assert!(written.is_empty());
+        }
     }
 
     fn push(run: &Run, lane: usize, values: &[i64]) -> Result<PushStatus, Failure> {

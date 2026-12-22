@@ -425,6 +425,26 @@ public:
         demand = std::make_shared<ParentLimit>(rows);
         observation.parent_limits[execId()] = {parent, rows};
     }
+    void foldPreviousExpressions(const Context & ctx)
+    {
+        auto predecessor = std::dynamic_pointer_cast<PhysicalBound>(child);
+        if (!predecessor)
+            return;
+        input_names = predecessor->input_names;
+        child = predecessor->child;
+        folded = std::move(predecessor->folded);
+        folded.push_back(std::move(predecessor));
+        // Boundaries between the stages retain the layout and row order of
+        // the offered page. Splitting a whole block could reorder errors.
+        split_oversized_input = false;
+        if (routeReceipt(ctx))
+        {
+            observation.folded_routes.erase(folded.back()->execId());
+            auto & routes = observation.folded_routes[execId()];
+            for (const auto & member : folded)
+                routes.emplace_back(member->execId(), member->tp().toString());
+        }
+    }
     const Block & getSampleBlock() const override { return sample; }
     void finalizeImpl(const Names & required) override
     {
@@ -447,12 +467,31 @@ private:
         Context & ctx,
         size_t) override
     {
+        std::vector<BoundFlashFragmentPipe> pipes;
+        pipes.reserve(folded.size() + 1);
+        const auto append = [&](const PhysicalBound & member) {
+            pipes.push_back({member.plan.get(), member.warning_budget ? &*member.warning_budget : nullptr});
+        };
+        for (const auto & member : folded)
+            append(*member);
+        append(*this);
         install(
-            exec, group, ctx, log->identifier(), execId(), plan, input_names, sample,
-            carries_row_count, split_oversized_input, warning_budget, demand, observation);
+            exec,
+            group,
+            ctx,
+            log->identifier(),
+            execId(),
+            pipes,
+            input_names,
+            sample,
+            carries_row_count,
+            split_oversized_input,
+            demand,
+            observation);
     }
     Block sample;
     PlanPtr plan;
+    std::vector<std::shared_ptr<PhysicalBound>> folded;
     bool is_filter;
     bool carries_row_count;
     bool split_oversized_input = false;
@@ -635,6 +674,9 @@ PhysicalPlanNodePtr plan(
     auto physical = std::make_shared<PhysicalBound>(id, req, child, std::move(result), std::move(bound), filter, *audit);
     if (full_read)
         physical->allowFullReadWarnings(*ctx.getDAGContext(), *full_read);
+#ifdef TIFORTH_SERVER_ADAPTER
+    physical->foldPreviousExpressions(ctx);
+#endif
     return physical;
 }
 } // namespace
@@ -803,6 +845,8 @@ BoundaryLane::BoundaryLane(
 // operator's time less its boundaries and includes both.
 void Metered::recordOpen(const LoggerPtr & log) const
 {
+    if (boundary)
+        boundary->openFragment();
     if (!open_records)
         return;
     for (const auto & line : *open_records)
@@ -810,6 +854,59 @@ void Metered::recordOpen(const LoggerPtr & log) const
         probeRecord(line);
         LOG_INFO(log, "TiForth executor route {}", line);
     }
+}
+
+FragmentBoundaryReceipt::FragmentBoundaryReceipt(String stmt_, String plan_id_, LoggerPtr log_)
+    : stmt(std::move(stmt_))
+    , plan_id(std::move(plan_id_))
+    , log(std::move(log_))
+{}
+
+void FragmentBoundaryReceipt::addLane(UInt64 imported, UInt64 exported, UInt64 in_ns, UInt64 out_ns)
+{
+    std::lock_guard lock(lanes);
+    import_pages += imported;
+    export_pages += exported;
+    import_ns += in_ns;
+    export_ns += out_ns;
+}
+
+FragmentBoundaryReceipt::~FragmentBoundaryReceipt()
+{
+    if (!opened.load(std::memory_order_relaxed))
+        return;
+    try
+    {
+        Poco::JSON::Object record;
+        record.set("host", "tiflash");
+        record.set("stmt", stmt);
+        record.set("plan_id", plan_id);
+        record.set("switch", "on");
+        record.set("record", "close");
+        record.set("imports", static_cast<Poco::UInt64>(import_pages > 0));
+        record.set("exports", static_cast<Poco::UInt64>(export_pages > 0));
+        record.set("import_pages", static_cast<Poco::UInt64>(import_pages));
+        record.set("export_pages", static_cast<Poco::UInt64>(export_pages));
+        record.set("import_ns", static_cast<Poco::UInt64>(import_ns));
+        record.set("export_ns", static_cast<Poco::UInt64>(export_ns));
+        std::ostringstream json;
+        record.stringify(json);
+        const auto line = std::move(json).str();
+        if (auto * probe = receipt_probe.load())
+        {
+            std::lock_guard lock(probe->mutex);
+            probe->closes.push_back(line);
+        }
+        LOG_INFO(log, "TiForth executor route {}", line);
+    }
+    catch (...)
+    {}
+}
+
+void BoundaryLane::openFragment() const
+{
+    if (fragment)
+        fragment->open();
 }
 
 BoundaryLane::~BoundaryLane()
@@ -820,6 +917,9 @@ BoundaryLane::~BoundaryLane()
             return a > b ? a - b : 0;
         };
         const UInt64 in_ns = minus(in_span, exchange.repeat_ns);
+        if (fragment)
+            fragment
+                ->addLane(imported_pages, exported_pages, imported_pages ? in_ns : 0, exported_pages ? out_span : 0);
         const String in = round_trip_in ? "round_trip_in_" : "boundary_in_";
         const String out = round_trip_out ? "round_trip_out_" : "boundary_out_";
         Poco::JSON::Object record;
@@ -881,6 +981,16 @@ bool boundaryReceipt(const Context & ctx)
 #endif
 }
 } // namespace
+std::shared_ptr<FragmentBoundaryReceipt> fragmentBoundaryReceipt(
+    const Context & ctx,
+    const String & plan_id,
+    const String & request_id)
+{
+    if (!boundaryReceipt(ctx))
+        return {};
+    const auto stmt = ctx.getDAGContext() ? routeStatement(ctx) : ctx.getCurrentQueryId();
+    return std::make_shared<FragmentBoundaryReceipt>(stmt, plan_id, Logger::get(request_id));
+}
 BoundaryLanePtr boundaryLane(
     const Context & ctx,
     const String & plan_id,
@@ -897,6 +1007,24 @@ bool enabled(const Context & ctx)
     std::lock_guard lock(registration_mutex);
     const auto it = registrations.find(&ctx);
     return it != registrations.end() && it->second.enabled;
+}
+RouteChildren * routeChildren(const Context & ctx)
+{
+    if (!routeReceipt(ctx))
+        return nullptr;
+    std::lock_guard lock(registration_mutex);
+    const auto found = registrations.find(&ctx);
+    return found == registrations.end() ? nullptr : &found->second.audit->route_children;
+}
+FoldedRoutes foldedRoutes(const Context & ctx, const String & root_id)
+{
+    std::lock_guard lock(registration_mutex);
+    const auto registration = registrations.find(&ctx);
+    if (registration == registrations.end())
+        return {};
+    const auto & routes = registration->second.audit->folded_routes;
+    const auto found = routes.find(root_id);
+    return found == routes.end() ? FoldedRoutes{} : found->second;
 }
 std::optional<RouteDecision> routeDecision(const Context & ctx, const String & id)
 {

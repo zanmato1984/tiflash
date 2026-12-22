@@ -19,6 +19,11 @@
 #include "../tiflash/RetainedTrackerChain.h"
 #include "Hooks.h"
 
+namespace DB::TiForthBound
+{
+class FragmentBoundaryReceipt;
+}
+
 extern "C" {
 struct CountFragment;
 struct ParallelCountFragment;
@@ -189,6 +194,7 @@ struct Run
     std::map<const AggregateContext *, std::unique_ptr<Run>> branches;
     std::vector<std::unique_ptr<Run>> transforms;
     std::shared_ptr<Audit> audit = std::make_shared<Audit>();
+    std::shared_ptr<TiForthBound::FragmentBoundaryReceipt> boundary_receipt;
     Names input_names;
     ColumnNumbers prehashed_input;
     std::unique_ptr<CountFragment, decltype(&scheduled_count_drop)> fragment{nullptr, scheduled_count_drop};

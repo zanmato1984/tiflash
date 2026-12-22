@@ -53,7 +53,8 @@ public:
         std::shared_ptr<ParentLimit> demand_,
         Observation & audit_,
         const String & executor_id,
-        size_t lane)
+        size_t lane,
+        const std::shared_ptr<FragmentBoundaryReceipt> & receipt)
         : TransformOp(exec, req)
         , ctx(ctx_)
         , input_names(names)
@@ -68,6 +69,8 @@ public:
                   TiForthBlocks::Account{exec.getMemoryTracker(), audit.memory, {}}))
     {
         boundary = boundaryLane(ctx, executor_id, getName(), lane, log);
+        if (boundary)
+            boundary->attachFragment(receipt);
         for (size_t slot = 0; slot < result.columns(); ++slot)
             if (const auto & column = result.getByPosition(slot).column; column && column->isColumnConst())
                 constant_outputs.push_back(slot);
@@ -410,12 +413,11 @@ void install(
     Context & ctx,
     const String & req,
     const String & executor_id,
-    const PlanPtr & plan,
+    std::span<const BoundFlashFragmentPipe> pipes,
     const Names & inputs,
     const Block & result,
     bool carries_row_count,
     bool split_oversized_input,
-    const std::optional<BoundFlashWarningBudget> & warning_budget,
     const std::shared_ptr<ParentLimit> & demand,
     Observation & audit)
 {
@@ -423,6 +425,7 @@ void install(
     if (!concurrency)
         return;
 
+    const auto receipt = fragmentBoundaryReceipt(ctx, executor_id, req);
     std::vector<std::unique_ptr<Transform>> transforms;
     transforms.reserve(concurrency);
     for (size_t lane = 0; lane < concurrency; ++lane)
@@ -438,7 +441,8 @@ void install(
                 demand,
                 audit,
                 executor_id,
-                lane));
+                lane,
+                receipt));
 
     std::vector<BoundFlashLane> lanes;
     lanes.reserve(concurrency);
@@ -456,12 +460,7 @@ void install(
 
     Failure failure;
     RunPtr run(
-        tiflash_start_plan(
-            plan.get(),
-            warning_budget ? &*warning_budget : nullptr,
-            lanes.data(),
-            lanes.size(),
-            failure.receiver()),
+        tiflash_start_expression_fragment(pipes.data(), pipes.size(), lanes.data(), lanes.size(), failure.receiver()),
         tiflash_drop_plan_run);
     if (!run)
     {

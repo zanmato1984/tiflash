@@ -7,6 +7,7 @@
 #include <Flash/Planner/Plans/PhysicalTableScan.h>
 #include <Interpreters/Context.h>
 #include <Operators/Operator.h>
+#include <Poco/JSON/Array.h>
 #include <Poco/JSON/Object.h>
 #include <common/logger_useful.h>
 
@@ -81,22 +82,30 @@ void addRecord(
     const String & stmt,
     const String & id,
     const String & name,
+    const Names & children,
     bool enabled,
     const char * engine,
     const char * reason = nullptr,
-    const String & cause = {})
+    const String & cause = {},
+    const String & folded_into = {})
 {
     Poco::JSON::Object record;
     record.set("host", "tiflash");
     record.set("stmt", stmt);
     record.set("plan_id", id);
     record.set("operator", name);
+    Poco::JSON::Array::Ptr child_ids = new Poco::JSON::Array();
+    for (const auto & child : children)
+        child_ids->add(child);
+    record.set("children", child_ids);
     record.set("engine", engine);
     record.set("switch", enabled ? "on" : "off");
     if (reason)
         record.set("reason", reason);
     if (!cause.empty())
         record.set("cause", cause);
+    if (!folded_into.empty())
+        record.set("folded_into", folded_into);
     std::ostringstream json;
     record.stringify(json);
     auto line = std::move(json).str();
@@ -113,14 +122,17 @@ void addRecord(
 bool isTiForthExecutor(const Operator & executor)
 { return dynamic_cast<const Metered *>(&executor) != nullptr; }
 
+String routePlanId(const PhysicalPlanNode & plan)
+{
+    // Host-generated final projections reuse their child's executor ID.
+    return plan.tp() == PlanType::Projection && !plan.isTiDBOperator() ? plan.execId() + ":final_projection"
+                                                                       : plan.execId();
+}
+
 void recordRoute(const Context & ctx, const PhysicalPlanNode & plan, Operator & executor)
 {
     const auto type = plan.tp();
-    // Host-generated final projections reuse their child's executor ID.
-    // Give this separate opening a stable ID in the route receipt.
-    const auto id = type == PlanType::Projection && !plan.isTiDBOperator()
-        ? plan.execId() + ":final_projection"
-        : plan.execId();
+    const auto id = routePlanId(plan);
     const auto route = routeDecision(ctx, id);
     if (!route)
         return;
@@ -129,10 +141,17 @@ void recordRoute(const Context & ctx, const PhysicalPlanNode & plan, Operator & 
     const auto stmt = routeStatement(ctx);
     const bool on = route->enabled;
     const String name = aggregation(type) ? "Aggregation" : join(type) ? "Join" : type.toString();
-    if (hostOperator(type))
-        addRecord(metered, log, stmt, id, name, on, "host");
+    const auto & graph = *routeChildren(ctx);
+    if (type == PlanType::GetResult)
+        addRecord(metered, log, stmt, id, name, {routePlanId(*plan.children(0))}, on, "host");
+    else if (hostOperator(type))
+        addRecord(metered, log, stmt, id, name, graph.at(id), on, "host");
     else if (metered)
-        addRecord(metered, log, stmt, id, name, on, "tiforth");
+    {
+        addRecord(metered, log, stmt, id, name, graph.at(id), on, "tiforth");
+        for (const auto & [child, op] : foldedRoutes(ctx, id))
+            addRecord(metered, log, stmt, child, op, graph.at(child), on, "tiforth", nullptr, {}, id);
+    }
     else
         addRecord(
             metered,
@@ -140,6 +159,7 @@ void recordRoute(const Context & ctx, const PhysicalPlanNode & plan, Operator & 
             stmt,
             id,
             name,
+            graph.at(id),
             on,
             "native",
             !on ? "switch_off"
@@ -156,6 +176,7 @@ void recordRoute(const Context & ctx, const PhysicalPlanNode & plan, Operator & 
             stmt,
             scan->getFilterConditionsId(),
             "Filter",
+            graph.at(scan->getFilterConditionsId()),
             on,
             "native",
             on ? "F03" : "switch_off");
@@ -166,6 +187,7 @@ void recordRoute(const Context & ctx, const PhysicalPlanNode & plan, Operator & 
             stmt,
             scan->getFilterConditionsId(),
             "Filter",
+            graph.at(scan->getFilterConditionsId()),
             on,
             "native",
             on ? "F03" : "switch_off");

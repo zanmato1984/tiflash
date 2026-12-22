@@ -20,6 +20,7 @@
 // clang-format on
 
 #include <Interpreters/Context.h>
+#include <Poco/JSON/Array.h>
 #include <Poco/JSON/Object.h>
 #include <Poco/JSON/Parser.h>
 #include <TestUtils/ExecutorTestUtils.h>
@@ -71,7 +72,7 @@ public:
         size_t registrations = 0;
         size_t expression_binds = 0;
         size_t expression_compiles = 0;
-        std::vector<String> records, boundaries;
+        std::vector<String> records, boundaries, closes;
     };
 
     Arm runArm(const std::shared_ptr<tipb::DAGRequest> & request, bool enabled, bool receipt, size_t concurrency = 1)
@@ -90,6 +91,7 @@ public:
         arm.expression_compiles = probe.expression_compiles.load();
         arm.records = probe.records;
         arm.boundaries = probe.boundaries;
+        arm.closes = probe.closes;
         return arm;
     }
 
@@ -196,6 +198,51 @@ try
 }
 CATCH
 
+TEST_F(TiForthRouteReceiptTest, RecordsOriginalChildrenForTreeAndFlatRequests)
+{
+    enablePipeline(true);
+    const auto tree = likeTiDB(
+        context.scan("test_db", "receipt").project({plusInt(col("a"), lit(Field(Int64{1})))}).build(context));
+    const auto & project = tree->root_executor();
+    const auto & scan = project.projection().child();
+    auto flat = std::make_shared<tipb::DAGRequest>(*tree);
+    flat->clear_root_executor();
+    *flat->add_executors() = scan;
+    *flat->add_executors() = project;
+    flat->mutable_executors(1)->mutable_projection()->clear_child();
+
+    const auto projection_id = project.executor_id();
+    const auto scan_id = scan.executor_id();
+    const auto final_id = projection_id + ":final_projection";
+    const std::map<String, std::vector<String>> expected{
+        {scan_id, {}},
+        {projection_id, {scan_id}},
+        {final_id, {projection_id}},
+        {"get_result_sink", {final_id}},
+    };
+    for (const bool enabled : {false, true})
+    {
+        SCOPED_TRACE(enabled);
+        const auto tree_arm = runArm(tree, enabled, true);
+        const auto flat_arm = runArm(flat, enabled, true);
+        ASSERT_COLUMNS_EQ_UR(tree_arm.result, flat_arm.result);
+        for (const auto * arm : {&tree_arm, &flat_arm})
+        {
+            const auto routes = byPlan(arm->records);
+            ASSERT_EQ(routes.size(), expected.size());
+            for (const auto & [id, child_ids] : expected)
+            {
+                ASSERT_TRUE(routes.contains(id)) << id;
+                const auto children = routes.at(id)->getArray("children");
+                ASSERT_TRUE(children) << id;
+                ASSERT_EQ(children->size(), child_ids.size()) << id;
+                for (size_t i = 0; i < child_ids.size(); ++i)
+                    EXPECT_EQ(children->getElement<String>(i), child_ids[i]) << id;
+            }
+        }
+    }
+}
+
 TEST_F(TiForthRouteReceiptTest, ExpressionStageCompilesOnceForTwoTasks)
 try
 {
@@ -238,6 +285,16 @@ try
     ASSERT_EQ(task_rows.count(0), 1U);
     ASSERT_EQ(task_rows.count(1), 1U);
     EXPECT_EQ(task_rows.at(0) + task_rows.at(1), 3U);
+
+    EXPECT_TRUE(off.closes.empty());
+    ASSERT_EQ(on.closes.size(), 1U);
+    const auto close = Poco::JSON::Parser().parse(on.closes.front()).extract<Poco::JSON::Object::Ptr>();
+    EXPECT_EQ(close->getValue<String>("record"), "close");
+    EXPECT_EQ(close->getValue<String>("plan_id"), filter_id);
+    EXPECT_EQ(close->getValue<Poco::UInt64>("imports"), 1U);
+    EXPECT_EQ(close->getValue<Poco::UInt64>("exports"), 1U);
+    EXPECT_GE(close->getValue<Poco::UInt64>("import_pages"), 2U);
+    EXPECT_GE(close->getValue<Poco::UInt64>("export_pages"), 2U);
 }
 CATCH
 
@@ -381,8 +438,7 @@ CATCH
 // receipt, and none without it. On known data the byte and row counts are
 // exact: the BIGINT values are borrowed, the strings are staged once with
 // their offsets, and the filter writes its two surviving rows back. A Filter
-// feeding a TiForth Projection hands a Block back to the host between them:
-// both sides of that crossing are round trips, not boundary.
+// feeding a TiForth Projection shares its input page with the next pipe.
 TEST_F(TiForthRouteReceiptTest, BoundaryConversionIsMeasuredApart)
 try
 {
@@ -452,20 +508,28 @@ try
                                              .build(context));
     const auto & projection = chain->root_executor();
     const auto & selection = projection.projection().child();
-    const auto chained = byPlan(runArm(chain, true, true).boundaries);
-    ASSERT_EQ(chained.count(selection.executor_id()), 1U);
+    const auto native_chain = runArm(chain, false, true);
+    const auto bound_chain = runArm(chain, true, true);
+    ASSERT_COLUMNS_EQ_UR(native_chain.result, bound_chain.result);
+    EXPECT_EQ(bound_chain.expression_binds, 2U);
+    EXPECT_EQ(bound_chain.expression_compiles, 1U);
+    const auto chained = byPlan(bound_chain.boundaries);
+    ASSERT_EQ(chained.size(), 1U);
     ASSERT_EQ(chained.count(projection.executor_id()), 1U);
-    const auto & below = chained.at(selection.executor_id());
-    const auto & above = chained.at(projection.executor_id());
-    EXPECT_TRUE(below->has("boundary_in_ns") && below->has("round_trip_out_ns") && !below->has("boundary_out_ns"));
-    EXPECT_TRUE(above->has("round_trip_in_ns") && above->has("boundary_out_ns") && !above->has("boundary_in_ns"));
-    EXPECT_EQ(below->getValue<Poco::UInt64>("round_trip_out_rows"), 2U);
-    EXPECT_EQ(above->getValue<Poco::UInt64>("round_trip_in_rows"), 2U);
-    EXPECT_EQ(above->getValue<Poco::UInt64>("boundary_out_rows"), 2U);
-    // The round trips stay in TiForth's execution time.
-    EXPECT_EQ(
-        below->getValue<Poco::UInt64>("tiforth_exec_ns"),
-        below->getValue<Poco::UInt64>("total_ns") - below->getValue<Poco::UInt64>("boundary_in_ns"));
+    const auto & fragment = chained.at(projection.executor_id());
+    EXPECT_EQ(fragment->getValue<Poco::UInt64>("boundary_in_rows"), 4U);
+    EXPECT_EQ(fragment->getValue<Poco::UInt64>("boundary_out_rows"), 2U);
+    EXPECT_FALSE(fragment->has("round_trip_in_rows") || fragment->has("round_trip_out_rows"));
+
+    const auto routes = byPlan(bound_chain.records);
+    ASSERT_TRUE(routes.contains(selection.executor_id()));
+    const auto & folded = routes.at(selection.executor_id());
+    EXPECT_EQ(folded->getValue<String>("folded_into"), projection.executor_id());
+    ASSERT_EQ(bound_chain.closes.size(), 1U);
+    const auto close = Poco::JSON::Parser().parse(bound_chain.closes.front()).extract<Poco::JSON::Object::Ptr>();
+    EXPECT_EQ(close->getValue<String>("plan_id"), projection.executor_id());
+    EXPECT_EQ(close->getValue<Poco::UInt64>("imports"), 1U);
+    EXPECT_EQ(close->getValue<Poco::UInt64>("exports"), 1U);
 }
 CATCH
 
