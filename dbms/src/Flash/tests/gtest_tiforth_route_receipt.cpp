@@ -12,6 +12,12 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+// BoundDiagnostic.h pulls in simdjson, which must precede the `eq` macro
+// that TestUtils/mockExecutor.h defines.
+#include "../../../../tiforth/native/tiflash-bound/BoundDiagnostic.h"
+#include "../../../../tiforth/native/tiflash-bound/BoundPlan.h"
+
+#include <Interpreters/Context.h>
 #include <Poco/JSON/Object.h>
 #include <Poco/JSON/Parser.h>
 #include <TestUtils/ExecutorTestUtils.h>
@@ -20,9 +26,6 @@
 #include <atomic>
 #include <ext/scope_guard.h>
 #include <map>
-
-#include "../../../../tiforth/native/tiflash-bound/BoundPlan.h"
-#include "../../../../tiforth/native/tiflash-bound/BoundDiagnostic.h"
 
 namespace DB::tests
 {
