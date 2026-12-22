@@ -271,7 +271,8 @@ impl PipeOperator<Types> for AggregateInput {
 
 #[cfg(test)]
 mod tests {
-    use arrow_array::Int8Array;
+    use arrow_array::{Int8Array, UInt8Array};
+    use arrow_buffer::NullBuffer;
     use tiforth_memory::SystemAllocator;
 
     use super::*;
@@ -295,5 +296,44 @@ mod tests {
             .unwrap();
         let result = result.as_any().downcast_ref::<Int8Array>().unwrap();
         assert_eq!(result.iter().collect::<Vec<_>>(), [Some(1), None, Some(0)]);
+    }
+
+    #[test]
+    fn civil_prefix_borrows_the_packed_child_of_the_visible_slice() {
+        let date = SqlType::new(SqlKind::Date).unwrap();
+        let input = date.arrow_field("date", true).unwrap();
+        let DataType::Struct(fields) = input.data_type() else {
+            panic!("civil Arrow layout must be a struct");
+        };
+        let source: ArrayRef = Arc::new(
+            StructArray::try_new(
+                fields.clone(),
+                vec![
+                    Arc::new(UInt64Array::from(vec![10, 20, 30, 40])),
+                    Arc::new(UInt8Array::from(vec![0; 4])),
+                ],
+                Some(NullBuffer::from(vec![true, true, false, true])),
+            )
+            .unwrap(),
+        );
+        let source = source.slice(1, 3);
+        let civil = source.as_any().downcast_ref::<StructArray>().unwrap();
+        let values = civil
+            .column(0)
+            .as_any()
+            .downcast_ref::<UInt64Array>()
+            .unwrap();
+        let output = Field::new("packed_key", DataType::UInt64, true);
+        let memory = HostMemory::new(Arc::new(SystemAllocator));
+        let packed = Carrier::plan(&input, &output)
+            .unwrap()
+            .column(&source, &memory)
+            .unwrap();
+        let packed = packed.as_any().downcast_ref::<UInt64Array>().unwrap();
+        assert_eq!(packed.values().as_ptr(), values.values().as_ptr());
+        assert_eq!(
+            packed.iter().collect::<Vec<_>>(),
+            [Some(20), None, Some(40)]
+        );
     }
 }
