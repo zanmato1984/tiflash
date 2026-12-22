@@ -22,9 +22,11 @@
 #include <common/logger_useful.h>
 
 #include <bit>
+#include <cstdlib>
 #include <deque>
 #include <limits>
 #include <sstream>
+#include <string_view>
 
 namespace DB::TiForthBound
 {
@@ -794,6 +796,26 @@ BoundaryLane::~BoundaryLane()
     catch (...)
     {}
 }
+// Boundary records (plan #190 section 10) cost clock reads and allocation
+// accounting, so a timing run must not carry them. The server follows the
+// route receipt; fixture builds, whose route receipt is always on, meter only
+// with TIFORTH_BOUNDARY_RECEIPT=on so timing and receipt runs stay separate.
+namespace
+{
+bool boundaryReceipt(const Context & ctx)
+{
+#ifdef TIFORTH_SERVER_ADAPTER
+    return routeReceipt(ctx);
+#else
+    static_cast<void>(ctx);
+    static const bool on = [] {
+        const char * value = std::getenv("TIFORTH_BOUNDARY_RECEIPT");
+        return value && std::string_view(value) == "on";
+    }();
+    return on;
+#endif
+}
+} // namespace
 BoundaryLanePtr boundaryLane(
     const Context & ctx,
     const String & plan_id,
@@ -801,7 +823,7 @@ BoundaryLanePtr boundaryLane(
     size_t lane,
     const LoggerPtr & log)
 {
-    return routeReceipt(ctx) ? std::make_unique<BoundaryLane>(ctx, plan_id, op, lane, log) : nullptr;
+    return boundaryReceipt(ctx) ? std::make_unique<BoundaryLane>(ctx, plan_id, op, lane, log) : nullptr;
 }
 bool enabled(const Context & ctx)
 {
