@@ -834,7 +834,7 @@ mod tests {
 
     fn failing_run(ahead: usize, written: &mut [&mut Rows]) -> Run {
         let schema = Arc::new(Schema::new(vec![Field::new("0", DataType::Int64, true)]));
-        let memory = HostMemory::new(Arc::new(LaneMemory));
+        let memory = HostMemory::new(Arc::new(LaneMemory::default()));
         let lanes = written
             .iter_mut()
             .map(|written| HostLane {
