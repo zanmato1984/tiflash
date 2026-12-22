@@ -805,7 +805,7 @@ mod tests {
         0
     }
 
-    const DECLARED_VALUE: [LogicalField<'static>; 1] = [LogicalField {
+    static DECLARED_VALUE: [LogicalField<'static>; 1] = [LogicalField {
         id: 0,
         name: "0",
         sql_type: tiforth_functions::scalar::BIGINT,
@@ -814,7 +814,7 @@ mod tests {
 
     fn receive_physical_null(
         memory: HostMemory,
-        build: impl FnOnce(LogicalSchema<'_>, HostMemory) -> SharedPipeOp<TiForthTypes>,
+        build: impl FnOnce(LogicalSchema<'static>, HostMemory) -> SharedPipeOp<TiForthTypes>,
         output_nullable: Option<bool>,
         written: &mut Rows,
     ) -> Result<(), Failure> {
@@ -842,8 +842,8 @@ mod tests {
         )?;
         let values = [7, 99];
         let nulls = [0, 1];
-        let column = arrays::testing::bigints(&values, Some(&nulls));
-        run.push(0, Some(arrays::testing::page(&[column], values.len())))?;
+        let columns = [arrays::testing::bigints(&values, Some(&nulls))];
+        run.push(0, Some(arrays::testing::page(&columns, values.len())))?;
         run.push(0, None)?;
         Ok(())
     }

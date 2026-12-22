@@ -1534,6 +1534,7 @@ mod tests {
                 .any(|column| column.is_null(0))
         );
         if filter_null {
+            use broken_pipeline::PipeOperator;
             use tiforth_expression::BoundExpression;
             use tiforth_functions::scalar::{BIGINT, Scalar, ScalarFunction};
             use tiforth_operator::{TiForthTypes, selection::SelectionPipe};
