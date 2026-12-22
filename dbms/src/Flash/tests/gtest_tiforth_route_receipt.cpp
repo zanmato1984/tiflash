@@ -31,6 +31,7 @@
 #include <ext/scope_guard.h>
 #include <limits>
 #include <map>
+#include <tuple>
 
 namespace DB::tests
 {
@@ -549,6 +550,67 @@ TEST_F(TiForthRouteReceiptTest, ProjectionFeedsBlockingCountWithoutAnIntermediat
             }
         }
     }
+}
+
+TEST_F(TiForthRouteReceiptTest, ProjectionFeedsDecimalSumWithoutAnIntermediateBlock)
+{
+    enablePipeline(true);
+    const UInt64 was_enabled = context.context->getSettingsRef().tiforth_enabled;
+    const UInt64 was_receipt = context.context->getSettingsRef().tiforth_route_receipt;
+    SCOPE_EXIT({
+        context.context->setSetting("tiforth_enabled", Field(was_enabled));
+        context.context->setSetting("tiforth_route_receipt", Field(was_receipt));
+    });
+    context.addMockTable(
+        {"test_db", "decimal_prefix"},
+        {{"d128", TiDB::TP::TypeNewDecimal}, {"d256", TiDB::TP::TypeNewDecimal}},
+        {createColumn<Nullable<Decimal128>>(std::make_tuple(30, 2), {"1.50", "-2.25", {}, {}}, "d128"),
+         createColumn<Nullable<Decimal256>>(
+             std::make_tuple(50, 2),
+             {"1234567890123456789012345678901234567890.25", "-1234567890123456789012345678901234567888.75", {}, {}},
+             "d256")});
+    const auto request = context.scan("test_db", "decimal_prefix")
+                             .project({col("d128"), col("d256")})
+                             .aggregation({Sum(col("d128")), Sum(col("d256"))}, {})
+                             .build(context);
+    auto & aggregate = *request->mutable_root_executor();
+    auto & agg = *aggregate.mutable_aggregation();
+    auto & projection = *agg.mutable_child();
+    ASSERT_TRUE(projection.has_projection());
+    auto & project = *projection.mutable_projection();
+    auto & scan = *project.mutable_child()->mutable_tbl_scan();
+    const auto declare = [](tipb::FieldType * target, int precision) {
+        target->set_tp(TiDB::TypeNewDecimal);
+        target->set_flag(0);
+        target->set_flen(precision);
+        target->set_decimal(2);
+    };
+    for (int slot = 0; slot < 2; ++slot)
+    {
+        const int precision = slot == 0 ? 30 : 50;
+        scan.mutable_columns(slot)->set_columnlen(precision);
+        scan.mutable_columns(slot)->set_decimal(2);
+        declare(project.mutable_exprs(slot)->mutable_field_type(), precision);
+        auto & sum = *agg.mutable_agg_func(slot);
+        sum.set_aggfuncmode(tipb::AggFunctionMode::CompleteMode);
+        declare(sum.mutable_children(0)->mutable_field_type(), precision);
+        declare(sum.mutable_field_type(), 65);
+    }
+    const auto native = runArm(request, false, true);
+    const auto selected = runArm(request, true, true);
+    ASSERT_COLUMNS_EQ_UR(native.result, selected.result);
+    const auto routes = byPlan(selected.records);
+    ASSERT_TRUE(routes.contains(aggregate.executor_id()));
+    EXPECT_EQ(routes.at(aggregate.executor_id())->getValue<String>("engine"), "tiforth");
+    ASSERT_TRUE(routes.contains(projection.executor_id()));
+    EXPECT_EQ(routes.at(projection.executor_id())->getValue<String>("engine"), "tiforth");
+    ASSERT_TRUE(routes.at(projection.executor_id())->has("folded_into"));
+    EXPECT_EQ(routes.at(projection.executor_id())->getValue<String>("folded_into"), aggregate.executor_id());
+    ASSERT_EQ(selected.closes.size(), 1);
+    const auto close = Poco::JSON::Parser().parse(selected.closes.front()).extract<Poco::JSON::Object::Ptr>();
+    EXPECT_EQ(close->getValue<String>("plan_id"), aggregate.executor_id());
+    EXPECT_EQ(close->getValue<Poco::UInt64>("imports"), 1);
+    EXPECT_EQ(close->getValue<Poco::UInt64>("exports"), 1);
 }
 
 TEST_F(TiForthRouteReceiptTest, AutoAggregationFeedsFinalCount)
