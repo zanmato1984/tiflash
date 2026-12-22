@@ -4,6 +4,7 @@
 #include <tipb/select.pb.h>
 
 #include <optional>
+#include <span>
 
 #include "../projection/tiflash/NativeBlocks.h"
 #include "BoundBridge.h"
@@ -32,6 +33,8 @@ struct ParentLimit
     UInt64 remaining;
     std::mutex mutex;
 };
+using RouteChildren = std::map<String, Names>;
+using FoldedRoutes = std::vector<std::pair<String, String>>;
 struct Observation
 {
     struct Stage
@@ -46,6 +49,10 @@ struct Observation
         String decline_reason;
     };
     std::map<String, Stage> stages;
+    // The pre-fragment edges, filled during physical planning and read
+    // once the plan is built. Per-lane operators share these edges.
+    RouteChildren route_children;
+    std::map<String, FoldedRoutes> folded_routes;
     std::map<String, std::pair<String, UInt64>> parent_limits;
     std::map<String, BoundFlashWarningBudget> warning_budgets;
     std::mutex stages_mutex;
@@ -129,7 +136,7 @@ struct ReceiptProbe
 {
     std::atomic_size_t registrations{0}, expression_binds{0}, expression_compiles{0};
     std::mutex mutex;
-    std::vector<String> records, boundaries;
+    std::vector<String> records, boundaries, closes;
     uint64_t (*clock)() = nullptr;
 };
 void installReceiptProbe(ReceiptProbe *);
@@ -147,6 +154,8 @@ struct RouteDecision
 // One printable line for a route record's cause.
 String declineCause(const String & source, const String & text);
 std::optional<RouteDecision> routeDecision(const Context &, const String & id);
+RouteChildren * routeChildren(const Context &);
+FoldedRoutes foldedRoutes(const Context &, const String & root_id);
 // A stage that declined its one bind attempt before the route was committed
 // runs natively. Record the attempt, the inventory code as its native reason
 // and the decline as its cause.
@@ -187,12 +196,11 @@ void install(
     Context &,
     const String &,
     const String & executor_id,
-    const PlanPtr &,
+    std::span<const BoundFlashFragmentPipe>,
     const Names & input_names,
     const Block & result,
     bool carries_row_count,
     bool split_oversized_input,
-    const std::optional<BoundFlashWarningBudget> &,
     const std::shared_ptr<ParentLimit> &,
     Observation &);
 } // namespace DB::TiForthBound

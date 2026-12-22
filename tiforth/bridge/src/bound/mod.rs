@@ -218,10 +218,15 @@ pub struct WarningBudget {
     slots: usize,
     max_rows: usize,
 }
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn tiflash_start_plan(
-    p: *const plan::Plan,
+#[repr(C)]
+pub struct FragmentPipe {
+    plan: *const plan::Plan,
     warning_budget: *const WarningBudget,
+}
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tiflash_start_expression_fragment(
+    pipes: *const FragmentPipe,
+    pipe_count: usize,
     lanes: *const stream::HostLane,
     lane_count: usize,
     msg: Message,
@@ -232,20 +237,25 @@ pub unsafe extern "C" fn tiflash_start_plan(
                 "missing TiFlash expression lanes".into(),
             ));
         }
-        // The host transfers every memory lease even if starting the run fails.
+        // The host transfers every memory lease even if opening fails.
         let lanes = (0..lane_count)
             .map(|index| unsafe { ptr::read(lanes.add(index)) })
             .collect();
-        stream::Run::start(
-            unsafe { p.as_ref() }.ok_or_else(|| Failure::transport("missing plan"))?,
-            lanes,
-            unsafe { warning_budget.as_ref() }.map(|budget| {
-                tiforth_expression::ReadOnlyWarningBudget::Remaining {
-                    slots: budget.slots,
-                    max_rows: budget.max_rows,
-                }
-            }),
-        )
+        let pipes = unsafe { slice(pipes, pipe_count) }?
+            .iter()
+            .map(|pipe| {
+                let plan = unsafe { pipe.plan.as_ref() }
+                    .ok_or_else(|| Failure::protocol("missing TiFlash expression pipe plan"))?;
+                let budget = unsafe { pipe.warning_budget.as_ref() }.map(|budget| {
+                    tiforth_expression::ReadOnlyWarningBudget::Remaining {
+                        slots: budget.slots,
+                        max_rows: budget.max_rows,
+                    }
+                });
+                Ok((plan, budget))
+            })
+            .collect::<Result<Vec<_>, Failure>>()?;
+        stream::Run::start_fragment(&pipes, lanes)
     })
     .map_or(ptr::null_mut(), |r| Box::into_raw(Box::new(r)))
 }

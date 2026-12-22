@@ -403,7 +403,7 @@ pub unsafe fn bind(
         None
     };
     let flags = settings.flags;
-    let prepared = stream::prepare(&declared, &outputs, &output_nullable, selection, settings)?;
+    let prepared = stream::prepare(&declared, selection, settings)?;
     Ok(Plan {
         outputs,
         flags,
@@ -552,6 +552,41 @@ mod tests {
             children: children.as_ptr(),
             arity: children.len(),
         }
+    }
+
+    #[test]
+    fn expression_fragment_passes_projection_values_to_the_next_pipe() {
+        let field = bigint(0);
+        let nodes = [
+            node(field, COLUMN, 0, S::UNSPECIFIED, &[]),
+            node(field, INT64, 1, S::UNSPECIFIED, &[]),
+            node(field, CALL, 0, S::PLUS_INT, &[0, 1]),
+        ];
+        let first = unsafe { bind(&[field], &nodes, &[2], false, &dag()) }.unwrap();
+        let next = unsafe { bind(&[field], &nodes, &[2], false, &dag()) }.unwrap();
+        let values = [1_i64, -6, 5];
+        let columns = [crate::arrays::native::column(
+            values.as_ptr().cast(),
+            0,
+            None,
+            4,
+        )];
+        let output = stream::execute_fragment(&[&first, &next], &columns, values.len()).unwrap();
+        assert_eq!(output, [(0, written(&[Some(3), Some(-4), Some(7)]))]);
+    }
+
+    #[test]
+    fn selection_can_remove_a_physical_null_after_an_internal_projection() {
+        const NOT_NULL: i32 = 1;
+        let field = bigint(NOT_NULL);
+        let nodes = [node(field, COLUMN, 0, S::UNSPECIFIED, &[])];
+        let first = unsafe { bind(&[field], &nodes, &[0], false, &dag()) }.unwrap();
+        let next = unsafe { bind(&[field], &nodes, &[0], true, &dag()) }.unwrap();
+        let values = [7_i64, 99];
+        let nulls = [0, 1];
+        let columns = [crate::arrays::testing::bigints(&values, Some(&nulls))];
+        let output = stream::execute_fragment(&[&first, &next], &columns, 2).unwrap();
+        assert_eq!(output, [(0, written(&[Some(7)]))]);
     }
 
     #[test]

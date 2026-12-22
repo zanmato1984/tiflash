@@ -315,6 +315,8 @@ public:
         , run(run_)
     {
         boundary = TiForthBound::boundaryLane(run.ctx, run.bound_executor_id, getName(), 0, log);
+        if (boundary)
+            boundary->attachFragment(run.boundary_receipt);
     }
     String getName() const override { return "TiForthCountBuildSinkOp"; }
     void operatePrefixImpl() override { recordOpen(log); }
@@ -552,6 +554,8 @@ public:
         , lane(lane_)
     {
         boundary = TiForthBound::boundaryLane(run.ctx, run.bound_executor_id, getName(), lane, log);
+        if (boundary)
+            boundary->attachFragment(run.boundary_receipt);
     }
 
     String getName() const override { return "TiForthCountBuildSinkOp"; }
@@ -731,6 +735,8 @@ public:
     {
         header = run.aggregate_header;
         boundary = TiForthBound::boundaryLane(run.ctx, run.bound_executor_id, getName(), lane, log);
+        if (boundary)
+            boundary->attachFragment(run.boundary_receipt);
     }
 
     String getName() const override { return "TiForthCountConvergentSourceOp"; }
@@ -777,6 +783,8 @@ public:
         // This native source is the sole owner of the bound result header.
         header = std::move(run.aggregate_header);
         boundary = TiForthBound::boundaryLane(run.ctx, run.bound_executor_id, getName(), 0, log);
+        if (boundary)
+            boundary->attachFragment(run.boundary_receipt);
     }
     // Pure column actions preserve ownership. Apply them once to the header,
     // then emit native key and count columns in the resulting physical slots.
@@ -877,15 +885,26 @@ class AggregateTransform final
 
 public:
     AggregateTransform(
-        PipelineExecutorContext & exec, const String & req, const Context & ctx, const Block & result,
-        const Names & input, const ColumnNumbers & prehashed_input, TransformLane && lane,
-        CountExecution execution_, bool scalar_, const String & executor_id, size_t index)
+        PipelineExecutorContext & exec,
+        const String & req,
+        const Context & ctx,
+        const Block & result,
+        const Names & input,
+        const ColumnNumbers & prehashed_input,
+        TransformLane && lane,
+        CountExecution execution_,
+        bool scalar_,
+        const String & executor_id,
+        size_t index,
+        const std::shared_ptr<TiForthBound::FragmentBoundaryReceipt> & receipt)
         : TransformOp(exec, req)
         , run(ctx, true, false, 0)
         , execution(execution_)
         , scalar(scalar_)
     {
         boundary = TiForthBound::boundaryLane(ctx, executor_id, getName(), index, log);
+        if (boundary)
+            boundary->attachFragment(receipt);
         run.input_names = input;
         run.prehashed_input = prehashed_input;
         run.aggregate_header = result;
@@ -1873,6 +1892,7 @@ bool installBuild(
     ++run->bind_attempts;
     run->bound_executor_id = executor_id;
     run->submitted_aggregations.push_back(agg.SerializeAsString());
+    run->boundary_receipt = TiForthBound::fragmentBoundaryReceipt(ctx, executor_id, log->identifier());
     run->aggregate_header = std::move(plan->output);
     run->input_names = std::move(plan->input);
     run->prehashed_input = std::move(plan->prehashed_input);
@@ -2078,12 +2098,23 @@ bool bindTransform(
         started.audit->failure_phase = "transform initialization";
         failBridge(*started.audit, started.status, "transform initialization", started.reason);
     }
+    const auto receipt = TiForthBound::fragmentBoundaryReceipt(ctx, executor_id, log->identifier());
     size_t lane = 0;
     group.transform([&](auto & builder) {
         const size_t index = lane++;
-        auto transform = std::make_unique<AggregateTransform>(exec, log->identifier(), ctx,
-            plan->output, plan->input, plan->prehashed_input, std::move(started.lanes.at(index)), execution,
-            plan->groups.empty(), executor_id, index);
+        auto transform = std::make_unique<AggregateTransform>(
+            exec,
+            log->identifier(),
+            ctx,
+            plan->output,
+            plan->input,
+            plan->prehashed_input,
+            std::move(started.lanes.at(index)),
+            execution,
+            plan->groups.empty(),
+            executor_id,
+            index,
+            receipt);
         TiForthBound::linkLane(builder, *transform);
         builder.appendTransformOp(std::move(transform));
         ++run->pipe_transforms;

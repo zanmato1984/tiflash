@@ -11,6 +11,7 @@ class PhysicalPlanNode;
 namespace TiForthBound
 {
 String routeStatement(const Context &);
+String routePlanId(const PhysicalPlanNode &);
 // Whether the query writes route records: its `tiforth_route_receipt`
 // setting, read from DAGContext without a lock. Fixtures keep their records.
 // Defined beside registered (BoundPlan.cpp), which fixtures also compile.
