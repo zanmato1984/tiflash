@@ -607,9 +607,16 @@ unsafe fn bind_count(
         .map_err(call_step(call))?;
     }
     let host = Arc::new(host);
-    if execution > 2 {
-        return Err(Error::InvalidInput("unknown scheduled aggregation route"));
-    }
+    let route = match execution {
+        0 => HashAggRoute::Resident,
+        1 => HashAggRoute::Local,
+        2 => HashAggRoute::ForceStreaming,
+        _ => {
+            return Err(Error::Protocol(format!(
+                "unknown scheduled aggregation execution {execution}"
+            )));
+        }
+    };
     let check_host = host.clone();
     let memory = HostMemory::new(host);
     let check = move || {
@@ -622,7 +629,7 @@ unsafe fn bind_count(
         }
     };
     let (operator, outputs) = if groups.is_empty() {
-        if execution == 2 {
+        if route == HashAggRoute::ForceStreaming {
             return Err(Error::InvalidInput(
                 "TiFlash ForceStreaming requires a grouping key",
             ));
@@ -648,12 +655,6 @@ unsafe fn bind_count(
             .map_err(phase_step)?;
         (CountOperator::Breaker(sink), outputs)
     } else {
-        let route = match execution {
-            0 => HashAggRoute::Resident,
-            1 => HashAggRoute::Local,
-            2 => HashAggRoute::ForceStreaming,
-            _ => unreachable!("execution was checked before binding"),
-        };
         let shape = HashAggShape {
             route,
             merge_tasks: if route == HashAggRoute::Resident {
@@ -678,27 +679,31 @@ unsafe fn bind_count(
         )
         .map_err(plan_step)?;
         // The native execution mode: blocking, local or streaming.
-        match execution {
-            0 => {
+        match route {
+            HashAggRoute::Resident => {
                 let outputs = bound.output_tasks();
                 let sink = bound
                     .sink_with_cancel::<Types>(memory.clone(), check)
                     .map_err(phase_step)?;
                 (CountOperator::Breaker(sink), outputs)
             }
-            1 => {
+            HashAggRoute::Local => {
                 let pipe = bound
                     .local_partition::<Types>(0, memory.clone(), check)
                     .map_err(phase_step)?;
                 (CountOperator::Pipe(pipe), NonZeroUsize::MIN)
             }
-            2 => {
+            HashAggRoute::ForceStreaming => {
                 let pipe = bound
                     .force_streaming::<Types>(memory.clone(), check)
                     .map_err(phase_step)?;
                 (CountOperator::Pipe(pipe), NonZeroUsize::MIN)
             }
-            _ => unreachable!("execution was checked before binding"),
+            _ => {
+                return Err(Error::Protocol(format!(
+                    "unhandled scheduled aggregation execution {execution}: {route:?}"
+                )));
+            }
         }
     };
     Ok((
@@ -1068,6 +1073,11 @@ mod tests {
                 "raw approximate DISTINCT requires a byte column",
             );
         }
+        assert_eq!(start(&[call(6)], 77), FAILED);
+        assert_failed_as(
+            FailureKind::Mismatch,
+            "unknown scheduled aggregation execution 77",
+        );
         // No host binding sends an unknown call kind.
         assert_eq!(start(&[call(99)], 0), FAILED);
         assert_failed_as(FailureKind::Mismatch, "invalid native aggregate arguments");
@@ -1165,6 +1175,88 @@ mod tests {
             ))),
             FailureKind::Error
         );
+    }
+
+    #[test]
+    fn local_count_binds_two_lanes_and_each_lane_drains_its_own_rows() {
+        use arrow_array::Int64Array;
+
+        let field = native_type::FieldType {
+            tp: 8,
+            flags: 1,
+            width: 20,
+            decimal: 0,
+            collate: 63,
+            array: 0,
+        };
+        let groups = [0];
+        let zone = CountZone(CivilTimeZone::UTC);
+        let (native, operator, _) = unsafe {
+            bind_count(
+                FlashCountHost::granting(),
+                running,
+                CountBinding {
+                    input: &[field],
+                    groups: &groups,
+                    output_groups: &groups,
+                    calls: &[CountCall {
+                        kind: 0,
+                        arguments: std::ptr::null(),
+                        width: 0,
+                        output_type: field,
+                    }],
+                    zone: Some(&zone),
+                    page_rows: NonZeroUsize::MIN,
+                    final_agg: false,
+                },
+                1,
+                NonZeroUsize::new(2).unwrap(),
+                NonZeroUsize::MIN,
+            )
+        }
+        .unwrap();
+        let CountOperator::Pipe(pipe) = operator else {
+            panic!("Local should bind as a streaming pipe");
+        };
+        let terminals = Arc::new(Terminals::new(2, 2));
+        let Stage::Piping(tasks) = Stage::new_pipe(pipe, terminals.clone()).unwrap() else {
+            panic!("Local should compile to one stage");
+        };
+        let step_to_terminal = |lane| loop {
+            let status = tasks.step(lane).unwrap();
+            if !matches!(status, TaskStatus::Continue | TaskStatus::Yield) {
+                break status;
+            }
+        };
+        for (lane, values) in [(0, vec![7, 7]), (1, vec![9, 9, 9])] {
+            let batch = RecordBatch::try_new(
+                native.schema.clone(),
+                vec![Arc::new(Int64Array::from(values))],
+            )
+            .unwrap();
+            Fragment::supply_input(&terminals.input[lane], Some(Batch::all(Arc::new(batch))))
+                .unwrap();
+            assert!(matches!(step_to_terminal(lane), TaskStatus::Blocked(_)));
+            assert!(terminals.output[lane].lock().unwrap().page.is_none());
+        }
+        // End one lane while the other remains parked waiting for input.
+        for (lane, key, count) in [(1, 9, 3), (0, 7, 2)] {
+            Fragment::supply_input(&terminals.input[lane], None).unwrap();
+            assert!(matches!(step_to_terminal(lane), TaskStatus::Blocked(_)));
+            let mut output = terminals.output[lane].lock().unwrap();
+            let batch = output.page.take().unwrap();
+            assert_eq!(batch.len(), 1);
+            assert_eq!(batch.page().num_columns(), 2);
+            for (column, expected) in batch.page().columns().iter().zip([key, count]) {
+                let result = arrays::output(column).unwrap();
+                let (_, values) = unsafe { arrays::native::values(&result, 1) };
+                assert_eq!(values, [Some(arrow_buffer::i256::from_i128(expected))]);
+            }
+            output.wait.take().unwrap().resume();
+            drop(output);
+            assert!(matches!(step_to_terminal(lane), TaskStatus::Finished));
+            assert!(terminals.output[1 - lane].lock().unwrap().page.is_none());
+        }
     }
 
     #[test]
