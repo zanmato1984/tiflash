@@ -862,7 +862,8 @@ TEST_F(TiForthHashAggTest, PhysicalForceStreamingAndIndependentLocal)
             const auto releases = run.audit->releases.load();
             ASSERT_EQ(grants, releases);
             ASSERT_EQ(run.audit->live_grant_bytes.load(), 0);
-            if (enabled && !stream)
+            // ForceStreaming writes COUNT partial columns with host memory.
+            if (enabled)
                 ASSERT_GT(grants, 0);
             size_t site_grants = 0;
             {
