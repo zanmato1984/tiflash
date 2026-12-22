@@ -202,15 +202,23 @@ pub struct WarningBudget {
 pub unsafe extern "C" fn tiflash_start_plan(
     p: *const plan::Plan,
     warning_budget: *const WarningBudget,
-    mem: memory::FlashMemory,
-    sink: stream::Sink,
+    lanes: *const stream::HostLane,
+    lane_count: usize,
     msg: Message,
 ) -> *mut stream::Run {
     msg.run(|| {
+        if lanes.is_null() || lane_count == 0 {
+            return Err(Failure::transport_text(
+                "missing TiFlash expression lanes".into(),
+            ));
+        }
+        // The host transfers every memory lease even if starting the run fails.
+        let lanes = (0..lane_count)
+            .map(|index| unsafe { ptr::read(lanes.add(index)) })
+            .collect();
         stream::Run::start(
             unsafe { p.as_ref() }.ok_or_else(|| Failure::transport("missing plan"))?,
-            mem,
-            sink,
+            lanes,
             unsafe { warning_budget.as_ref() }.map(|budget| {
                 tiforth_expression::ReadOnlyWarningBudget::Remaining {
                     slots: budget.slots,
@@ -223,22 +231,23 @@ pub unsafe extern "C" fn tiflash_start_plan(
 }
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn tiflash_push_plan(
-    p: *mut stream::Run,
+    p: *const stream::Run,
+    task: usize,
     page: *const arrays::Page,
     msg: Message,
 ) -> i32 {
     let page = (!page.is_null()).then(|| unsafe { ptr::read(page) });
     i32::from(
         msg.run(|| {
-            unsafe { p.as_mut() }
-                .ok_or_else(|| Failure::transport("missing task"))?
-                .push(page)
+            unsafe { p.as_ref() }
+                .ok_or_else(|| Failure::transport_text("missing TiFlash expression run".into()))?
+                .push(task, page)
         })
         .is_none(),
     )
 }
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn tiflash_drop_task(p: *mut stream::Run) {
+pub unsafe extern "C" fn tiflash_drop_plan_run(p: *mut stream::Run) {
     if !p.is_null() {
         drop(unsafe { Box::from_raw(p) })
     }

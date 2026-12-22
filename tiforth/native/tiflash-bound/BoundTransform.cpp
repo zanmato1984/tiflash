@@ -20,6 +20,8 @@ namespace
 {
 bool bit(const uint8_t * p, size_t n)
 { return p[n / 8] & (1 << (n % 8)); }
+using RunPtr = std::shared_ptr<BoundFlashRun>;
+
 class Transform final
     : public TransformOp
     , public Metered
@@ -29,12 +31,10 @@ public:
         PipelineExecutorContext & exec,
         const String & req,
         Context & ctx_,
-        const PlanPtr & plan,
         const Names & names,
         const Block & result_,
         bool carries_row_count_,
         bool split_oversized_input_,
-        const std::optional<BoundFlashWarningBudget> & warning_budget,
         std::shared_ptr<ParentLimit> demand_,
         Observation & audit_,
         const String & executor_id,
@@ -47,25 +47,25 @@ public:
         , split_oversized_input(split_oversized_input_)
         , demand(std::move(demand_))
         , audit(audit_)
+        , task_id(lane)
         , account(
               std::make_shared<TiForthBlocks::Account>(
                   TiForthBlocks::Account{exec.getMemoryTracker(), audit.memory, {}}))
     {
         boundary = boundaryLane(ctx, executor_id, getName(), lane, log);
-        task.reset(tiflash_start_plan(
-            plan.get(),
-            warning_budget ? &*warning_budget : nullptr,
-            TiForthBlocks::exportMemory(account),
-            {this, write, [](void * p) { ++static_cast<Transform *>(p)->audit.pipe_calls; }, condition},
-            failure.receiver()));
-        if (!task)
-        {
-            audit.recordFailure(failure);
-            failure.check(false);
-        }
         for (size_t slot = 0; slot < result.columns(); ++slot)
             if (const auto & column = result.getByPosition(slot).column; column && column->isColumnConst())
                 constant_outputs.push_back(slot);
+    }
+    BoundFlashLane exportLane()
+    {
+        return {
+            TiForthBlocks::exportMemory(account),
+            {this, write, [](void * p) { ++static_cast<Transform *>(p)->audit.pipe_calls; }, condition}};
+    }
+    void attach(RunPtr shared_run)
+    {
+        run = std::move(shared_run);
         ++audit.started;
     }
     String getName() const override { return "TiForthBoundExpressionTransformOp"; }
@@ -110,7 +110,7 @@ public:
         }
         if (!block)
         {
-            checkPush(tiflash_push_plan(task.get(), nullptr, failure.receiver()));
+            checkPush(tiflash_push_plan(run.get(), task_id, nullptr, failure.receiver()));
             ++audit.eof;
             return OperatorStatus::HAS_OUTPUT;
         }
@@ -231,7 +231,7 @@ private:
         audit.source_rows += page.rows;
         if (lane)
             lane->beforeImport();
-        const int rc = tiflash_push_plan(task.get(), &page, failure.receiver());
+        const int rc = tiflash_push_plan(run.get(), task_id, &page, failure.receiver());
         if (lane)
             lane->imported(arrived);
         checkPush(rc);
@@ -373,8 +373,9 @@ private:
     size_t next_row = 0;
     std::shared_ptr<ParentLimit> demand;
     Observation & audit;
+    size_t task_id;
     std::shared_ptr<TiForthBlocks::Account> account;
-    std::unique_ptr<BoundFlashTask, decltype(&tiflash_drop_task)> task{nullptr, tiflash_drop_task};
+    RunPtr run;
     ColumnNumbers constant_outputs;
     MutableColumns output;
     size_t emitted = 0;
@@ -397,14 +398,63 @@ void install(
     const std::shared_ptr<ParentLimit> & demand,
     Observation & audit)
 {
-    size_t lane = 0;
-    group.transform([&](auto & builder) {
-        auto op = std::make_unique<Transform>(
-            exec, req, ctx, plan, inputs, result, carries_row_count, split_oversized_input,
-            warning_budget, demand, audit, executor_id, lane++);
-        linkLane(builder, *op);
-        builder.appendTransformOp(std::move(op));
+    const auto concurrency = group.concurrency();
+    if (!concurrency)
+        return;
+
+    std::vector<std::unique_ptr<Transform>> transforms;
+    transforms.reserve(concurrency);
+    for (size_t lane = 0; lane < concurrency; ++lane)
+        transforms.push_back(
+            std::make_unique<Transform>(
+                exec,
+                req,
+                ctx,
+                inputs,
+                result,
+                carries_row_count,
+                split_oversized_input,
+                demand,
+                audit,
+                executor_id,
+                lane));
+
+    std::vector<BoundFlashLane> lanes;
+    lanes.reserve(concurrency);
+    try
+    {
+        for (const auto & transform : transforms)
+            lanes.push_back(transform->exportLane());
+    }
+    catch (...)
+    {
+        for (auto & lane : lanes)
+            lane.memory.drop(lane.memory.account);
+        throw;
+    }
+
+    Failure failure;
+    RunPtr run(
+        tiflash_start_plan(
+            plan.get(),
+            warning_budget ? &*warning_budget : nullptr,
+            lanes.data(),
+            lanes.size(),
+            failure.receiver()),
+        tiflash_drop_plan_run);
+    if (!run)
+    {
+        audit.recordFailure(failure);
+        failure.check(false);
+    }
+    for (size_t lane = 0; lane < concurrency; ++lane)
+    {
+        auto & builder = group.getCurBuilder(lane);
+        auto & transform = transforms[lane];
+        transform->attach(run);
+        linkLane(builder, *transform);
+        builder.appendTransformOp(std::move(transform));
         audit.recordStage(executor_id, {.opens = 1});
-    });
+    }
 }
 } // namespace DB::TiForthBound
