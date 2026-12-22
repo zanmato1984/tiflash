@@ -1825,6 +1825,7 @@ mod tests {
 
     #[test]
     fn a_failed_count_call_leaves_its_reason() {
+        let calls = [count_test_call(0, &[])];
         let status = unsafe {
             NativeCountPlan {
                 result_page_rows: 1,
@@ -1834,11 +1835,11 @@ mod tests {
                 group_count: 0,
                 output_groups: std::ptr::null(),
                 output_group_count: 0,
-                calls: std::ptr::null(),
-                call_count: 0,
+                calls: calls.as_ptr(),
+                call_count: calls.len(),
                 zone: std::ptr::null(),
                 execution: 0,
-                final_agg: false,
+                final_agg: true,
             }
             .test_open(FlashCountHost::refusing(), running, std::ptr::null_mut())
         };
