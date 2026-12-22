@@ -394,9 +394,14 @@ pub unsafe fn bind(
                 .check_output(&field, binding.column_layout(&field))
                 .map_err(declined)?;
         }
+        // Go chooses one evaluator for the whole storage filter. Binding
+        // has already checked vectorization throughout each predicate tree.
+        let mode = tiforth_host_binding::storage_filter_mode(
+            outputs.iter().map(|(_, predicate)| predicate),
+        );
         let predicates: Vec<_> = outputs
             .iter()
-            .map(|(_, predicate)| predicate.clone())
+            .map(|(_, predicate)| predicate.clone().with_evaluation_mode(mode))
             .collect();
         Some(SelectionPlan::compile_local(&predicates, schema).map_err(Failure::transport)?)
     } else {

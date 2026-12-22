@@ -19,7 +19,10 @@
 #include "../../../../tiforth/native/tiflash-bound/BoundPlan.h"
 // clang-format on
 
+#include <DataTypes/DataTypesNumber.h>
+#include <Flash/Coprocessor/DAGContext.h>
 #include <Interpreters/Context.h>
+#include <Poco/JSON/Array.h>
 #include <Poco/JSON/Object.h>
 #include <Poco/JSON/Parser.h>
 #include <TestUtils/ExecutorTestUtils.h>
@@ -30,6 +33,9 @@
 #include <ext/scope_guard.h>
 #include <limits>
 #include <map>
+#include <optional>
+#include <sstream>
+#include <tuple>
 
 namespace DB::tests
 {
@@ -146,6 +152,157 @@ public:
         return records;
     }
 };
+
+TEST_F(TiForthRouteReceiptTest, SelectionProjectionCastWarningsGoComparison)
+{
+    enablePipeline(true);
+    const UInt64 was_enabled = context.context->getSettingsRef().tiforth_enabled;
+    const UInt64 was_receipt = context.context->getSettingsRef().tiforth_route_receipt;
+    SCOPE_EXIT({
+        context.context->setSetting("tiforth_enabled", Field(was_enabled));
+        context.context->setSetting("tiforth_route_receipt", Field(was_receipt));
+    });
+    context.context->setSetting("tiforth_route_receipt", Field(UInt64{1}));
+    struct Case
+    {
+        String name;
+        std::optional<Int64> left;
+        std::vector<std::optional<String>> right;
+        std::vector<String> selection_warnings;
+        std::vector<String> projection_warnings;
+        bool mixed = false;
+    };
+    // Go 455ad14a unistore inputs and expected warning operands, in row order.
+    const std::vector<Case> cases{
+        {"null_prefix", {}, {"1x"}, {"1x"}, {}},
+        {"null_invalid", {}, {"x"}, {"x"}, {}},
+        {"null_pair", {}, {"1x", "x"}, {"1x", "x"}, {}},
+        {"zero_pair", 0, {"1x", "x"}, {"1x", "x"}, {"1x", "x"}},
+        {"null_clean", {}, {"1"}, {}, {}},
+        {"mixed", {}, {"1x", "x"}, {}, {}, true},
+    };
+    for (const auto & input : cases)
+    {
+        std::vector<Int64> ids;
+        for (size_t row = 0; row < input.right.size(); ++row)
+            ids.push_back(static_cast<Int64>(row + 1));
+        const auto table = "cast_warning_" + input.name;
+        MockColumnInfoVec schema{
+            {"id", TiDB::TP::TypeLongLong, false},
+            {"a", TiDB::TP::TypeLongLong},
+            {"s", TiDB::TP::TypeString}};
+        ColumnsWithTypeAndName columns{
+            toVec<Int64>("id", ids),
+            toNullableVec<Int64>("a", std::vector<std::optional<Int64>>(ids.size(), input.left)),
+            toNullableVec<String>("s", input.right)};
+        if (input.mixed)
+        {
+            schema.push_back({"v", TiDB::TP::TypeTiDBVectorFloat32});
+            columns.push_back(
+                createColumn<Nullable<Array>>(
+                    std::make_tuple(std::make_shared<DataTypeFloat32>()),
+                    std::vector<std::optional<Array>>(ids.size()),
+                    "v"));
+        }
+        context.addMockTable({"test_db", table}, schema, std::move(columns));
+
+        for (const bool project : {false, true})
+        {
+            if (input.mixed && project)
+                continue;
+            const auto predicate
+                = makeASTFunction("isnull", plusInt(col("a"), makeASTFunction("cast_string_int", col("s"))));
+            auto builder = context.scan("test_db", table);
+            if (project)
+                builder.project({col("id"), predicate});
+            else
+                builder.filter(predicate);
+            const auto request = likeTiDB(builder.build(context));
+            if (!project)
+            {
+                request->clear_output_offsets();
+                request->add_output_offsets(0);
+            }
+            if (input.mixed)
+            {
+                auto * selection = request->mutable_root_executor()->mutable_selection();
+                // Hide the row-only vector comparison under an integer IS
+                // NULL, which is vectorizable by itself.
+                const auto projection = context.scan("test_db", table).project({col("v")}).build(context);
+                const auto vector = projection->root_executor().projection().exprs(0);
+                auto condition = selection->conditions(0);
+                auto * comparison = condition.mutable_children(0);
+                comparison->set_sig(tipb::ScalarFuncSig::EQVectorFloat32);
+                comparison->clear_children();
+                *comparison->add_children() = vector;
+                *comparison->add_children() = vector;
+                *selection->add_conditions() = std::move(condition);
+            }
+            request->set_flags(request->flags() | TiDBSQLFlags::IN_SELECT_STMT);
+            for (const bool enabled : {false, true})
+            {
+                const auto name = fmt::format("{}_{}_{}", input.name, project ? "proj" : "sel", enabled ? "on" : "off");
+                SCOPED_TRACE(name);
+                context.context->setSetting("tiforth_enabled", Field(UInt64(enabled)));
+                DAGContext dag(*request, name, 1);
+                TiForthBound::ReceiptProbe probe;
+                TiForthBound::installReceiptProbe(&probe);
+                SCOPE_EXIT({ TiForthBound::installReceiptProbe(nullptr); });
+                const auto result = executeStreams(&dag);
+                const auto routes = byPlan(probe.records);
+                const auto & id = request->root_executor().executor_id();
+                ASSERT_TRUE(routes.contains(id));
+                EXPECT_EQ(routes.at(id)->getValue<String>("engine"), enabled ? "tiforth" : "native");
+                const auto rows = result.empty() ? 0 : result[0].column->size();
+                ASSERT_EQ(rows, project || !input.left ? ids.size() : 0);
+                Poco::JSON::Array observed_rows;
+                for (size_t row = 0; row < rows; ++row)
+                {
+                    Poco::JSON::Array::Ptr item = new Poco::JSON::Array;
+                    const auto row_id = (*result[0].column)[row].safeGet<Int64>();
+                    EXPECT_EQ(row_id, ids[row]);
+                    item->add(row_id);
+                    if (project)
+                    {
+                        ASSERT_EQ(result.size(), 2);
+                        const auto predicate_value = result[1].column->get64(row);
+                        EXPECT_EQ(predicate_value, input.left ? 0 : 1);
+                        item->add(predicate_value);
+                    }
+                    observed_rows.add(item);
+                }
+                std::ostringstream row_record;
+                observed_rows.stringify(row_record);
+                RecordProperty(name + "_rows", row_record.str());
+                std::vector<tipb::Error> warnings;
+                dag.consumeWarnings(warnings);
+                if (enabled)
+                {
+                    const auto & expected = project ? input.projection_warnings : input.selection_warnings;
+                    ASSERT_EQ(warnings.size(), expected.size());
+                    for (size_t row = 0; row < warnings.size(); ++row)
+                    {
+                        EXPECT_EQ(warnings[row].code(), 1292);
+                        EXPECT_EQ(
+                            TiForthBound::mysqlMessage(warnings[row]),
+                            fmt::format("Truncated incorrect INTEGER value: '{}'", expected[row]));
+                    }
+                }
+                Poco::JSON::Array observed;
+                for (const auto & warning : warnings)
+                {
+                    Poco::JSON::Array::Ptr item = new Poco::JSON::Array;
+                    item->add(warning.code());
+                    item->add(TiForthBound::mysqlMessage(warning));
+                    observed.add(item);
+                }
+                std::ostringstream record;
+                observed.stringify(record);
+                RecordProperty(name + "_warnings", record.str());
+            }
+        }
+    }
+}
 
 TEST_F(TiForthRouteReceiptTest, SwitchOffWithoutReceiptCostsNothing)
 try
