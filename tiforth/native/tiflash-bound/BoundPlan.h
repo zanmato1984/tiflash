@@ -113,18 +113,19 @@ private:
 // DAGContext took from the settings before planning, without a lock (C-1).
 // Fixtures register directly and always consult the registry.
 bool registered(const Context &);
-// Test seam: while installed, counts the Registrations constructed and keeps
-// a copy of each route record and boundary record written to the receipt.
+// Test seam: while installed, counts registrations and expression stage
+// construction and keeps a copy of each route and boundary receipt.
 // Lanes constructed meanwhile read `clock` when one is given.
 struct ReceiptProbe
 {
-    std::atomic_size_t registrations{0};
+    std::atomic_size_t registrations{0}, expression_binds{0}, expression_compiles{0};
     std::mutex mutex;
     std::vector<String> records, boundaries;
     uint64_t (*clock)() = nullptr;
 };
 void installReceiptProbe(ReceiptProbe *);
 void probeRecord(const String &);
+void probeExpressionCompilation();
 bool enabled(const Context &);
 struct RouteDecision
 {

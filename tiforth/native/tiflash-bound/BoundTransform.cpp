@@ -455,6 +455,7 @@ void install(
         audit.recordFailure(failure);
         failure.check(false);
     }
+    probeExpressionCompilation();
     for (size_t lane = 0; lane < concurrency; ++lane)
     {
         auto & builder = group.getCurBuilder(lane);

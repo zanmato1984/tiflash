@@ -65,10 +65,12 @@ public:
     {
         ColumnsWithTypeAndName result;
         size_t registrations = 0;
+        size_t expression_binds = 0;
+        size_t expression_compiles = 0;
         std::vector<String> records, boundaries;
     };
 
-    Arm runArm(const std::shared_ptr<tipb::DAGRequest> & request, bool enabled, bool receipt)
+    Arm runArm(const std::shared_ptr<tipb::DAGRequest> & request, bool enabled, bool receipt, size_t concurrency = 1)
     {
         context.context->setSetting("tiforth_enabled", Field(UInt64(enabled)));
         context.context->setSetting("tiforth_route_receipt", Field(UInt64(receipt)));
@@ -77,9 +79,11 @@ public:
         TiForthBound::installReceiptProbe(&probe);
         SCOPE_EXIT({ TiForthBound::installReceiptProbe(nullptr); });
         Arm arm;
-        arm.result = executeStreams(request, 1);
+        arm.result = executeStreams(request, concurrency);
         std::lock_guard lock(probe.mutex);
         arm.registrations = probe.registrations.load();
+        arm.expression_binds = probe.expression_binds.load();
+        arm.expression_compiles = probe.expression_compiles.load();
         arm.records = probe.records;
         arm.boundaries = probe.boundaries;
         return arm;
@@ -185,6 +189,47 @@ try
     ASSERT_COLUMNS_EQ_UR(off.result, enabled.result);
     EXPECT_EQ(enabled.registrations, 1U);
     EXPECT_TRUE(enabled.records.empty());
+}
+CATCH
+
+TEST_F(TiForthRouteReceiptTest, ExpressionStageCompilesOnceForTwoTasks)
+try
+{
+    enablePipeline(true);
+    context.addMockTableConcurrencyHint("test_db", "boundary", 2);
+    const UInt64 was_enabled = context.context->getSettingsRef().tiforth_enabled;
+    const UInt64 was_receipt = context.context->getSettingsRef().tiforth_route_receipt;
+    SCOPE_EXIT({
+        context.context->setSetting("tiforth_enabled", Field(was_enabled));
+        context.context->setSetting("tiforth_route_receipt", Field(was_receipt));
+    });
+    const auto request
+        = likeTiDB(context.scan("test_db", "boundary").filter(gt(col("a"), lit(Field(Int64(1))))).build(context));
+    const auto & filter_id = request->root_executor().executor_id();
+
+    const auto off = runArm(request, false, true, 2);
+    EXPECT_EQ(off.expression_binds, 0U);
+    EXPECT_EQ(off.expression_compiles, 0U);
+    const auto on = runArm(request, true, true, 2);
+    ASSERT_COLUMNS_EQ_UR(off.result, on.result);
+    EXPECT_EQ(on.expression_binds, 1U);
+    EXPECT_EQ(on.expression_compiles, 1U);
+
+    std::map<UInt64, UInt64> task_rows;
+    for (const auto & line : on.boundaries)
+    {
+        const auto record = Poco::JSON::Parser().parse(line).extract<Poco::JSON::Object::Ptr>();
+        if (record->getValue<String>("plan_id") != filter_id)
+            continue;
+        SCOPED_TRACE(line);
+        const auto rows = record->getValue<Poco::UInt64>("boundary_out_rows");
+        EXPECT_GT(rows, 0U);
+        EXPECT_TRUE(task_rows.emplace(record->getValue<Poco::UInt64>("lane"), rows).second);
+    }
+    ASSERT_EQ(task_rows.size(), 2U);
+    ASSERT_EQ(task_rows.count(0), 1U);
+    ASSERT_EQ(task_rows.count(1), 1U);
+    EXPECT_EQ(task_rows.at(0) + task_rows.at(1), 3U);
 }
 CATCH
 

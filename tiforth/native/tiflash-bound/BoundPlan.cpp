@@ -556,6 +556,8 @@ PhysicalPlanNodePtr plan(
         failure.check(false);
     }
     PlanPtr bound(handle, tiflash_drop_plan);
+    if (auto * probe = receipt_probe.load())
+        ++probe->expression_binds;
     Block result;
     if (filter)
         result = child_schema.empty() ? Block{} : child->getSampleBlock().cloneEmpty();
@@ -716,6 +718,11 @@ void probeRecord(const String & record)
         std::lock_guard lock(probe->mutex);
         probe->records.push_back(record);
     }
+}
+void probeExpressionCompilation()
+{
+    if (auto * probe = receipt_probe.load())
+        ++probe->expression_compiles;
 }
 namespace
 {
