@@ -253,7 +253,7 @@ TEST_F(TiForthCountTest, GroupsQuotaRecoveryAndRetainedOwner)
                     scan_pages->add(U64(page_rows));
                 result->set("source_pages", scan_pages);
                 evidence->set("failure_phase", audit->failure_phase ? audit->failure_phase : "");
-                evidence->set("input_releases", U64(audit->inputs));
+                evidence->set("input_releases", U64(audit->inputs.load()));
                 result->set("route", delegated ? "tiforth" : "native");
                 result->set("route_evidence", evidence);
                 result->set("source_keys", run.source_keys);
@@ -358,8 +358,8 @@ TEST_F(TiForthCountTest, GroupsQuotaRecoveryAndRetainedOwner)
                 EXPECT_EQ(unrelated->get(), 733);
                 EXPECT_NE(audit->producer, std::thread::id{});
                 EXPECT_NE(audit->producer, audit->last_consumer);
-                EXPECT_EQ(audit->off_thread_keys, enabled ? 1 : 0);
-                EXPECT_EQ(audit->off_thread_counts, enabled ? 1 : 0);
+                EXPECT_EQ(audit->off_thread_keys.load(), enabled ? 1 : 0);
+                EXPECT_EQ(audit->off_thread_counts.load(), enabled ? 1 : 0);
                 EXPECT_EQ(parent_before - parent->get(), after_close - tracker->get());
                 result->set("unrelated_after_release", I64(unrelated->get()));
                 result->set("parent_after_release", I64(parent->get()));
@@ -368,43 +368,46 @@ TEST_F(TiForthCountTest, GroupsQuotaRecoveryAndRetainedOwner)
                 EXPECT_EQ(global->get(), 0);
                 result->set("retained_bytes", I64(after_close - tracker->get()));
                 result->set("released_off_producer", audit->producer != audit->last_consumer);
-                result->set("off_thread_key_releases", U64(audit->off_thread_keys));
-                result->set("off_thread_count_releases", U64(audit->off_thread_counts));
+                result->set("off_thread_key_releases", U64(audit->off_thread_keys.load()));
+                result->set("off_thread_count_releases", U64(audit->off_thread_counts.load()));
                 result->set("retained_row", retained_row);
                 unrelated->free(733);
             }
             EXPECT_EQ(tracker->get(), 0);
-            EXPECT_EQ(audit->grants, audit->releases);
-            EXPECT_EQ(audit->live_grant_bytes, 0);
+            EXPECT_EQ(audit->grants.load(), audit->releases.load());
+            EXPECT_EQ(audit->live_grant_bytes.load(), 0);
             result->set("tracker_after_release", I64(tracker->get()));
-            result->set("grants", U64(audit->grants));
-            result->set("releases", U64(audit->releases));
+            result->set("grants", U64(audit->grants.load()));
+            result->set("releases", U64(audit->releases.load()));
             HostRows::Ptr product_sites = new HostRows;
             size_t product_grants = 0;
-            for (const auto & [site, grants] : audit->product_sites)
             {
-                EXPECT_EQ(grants.allocations, grants.refunds);
-                EXPECT_EQ(grants.admitted, grants.refunded);
-                HostResult::Ptr details = new HostResult;
-                details->set("version", U64(site.first));
-                details->set("site", U64(site.second));
-                details->set("allocations", U64(grants.allocations));
-                details->set("refunds", U64(grants.refunds));
-                details->set("admitted", U64(grants.admitted));
-                details->set("refunded", U64(grants.refunded));
-                product_sites->add(details);
-                product_grants += grants.allocations;
+                std::lock_guard product_lock(audit->product_sites_mutex);
+                for (const auto & [site, grants] : audit->product_sites)
+                {
+                    EXPECT_EQ(grants.allocations, grants.refunds);
+                    EXPECT_EQ(grants.admitted, grants.refunded);
+                    HostResult::Ptr details = new HostResult;
+                    details->set("version", U64(site.first));
+                    details->set("site", U64(site.second));
+                    details->set("allocations", U64(grants.allocations));
+                    details->set("refunds", U64(grants.refunds));
+                    details->set("admitted", U64(grants.admitted));
+                    details->set("refunded", U64(grants.refunded));
+                    product_sites->add(details);
+                    product_grants += grants.allocations;
+                }
             }
-            EXPECT_EQ(product_grants, audit->grants);
+            EXPECT_EQ(product_grants, audit->grants.load());
             result->set("product_allocations", product_sites);
             if (name.starts_with("quota_"))
             {
                 HostRows::Ptr grants_by_site = new HostRows;
                 HostRows::Ptr releases_by_site = new HostRows;
-                for (const auto grants : audit->site_grants)
-                    grants_by_site->add(U64(grants));
-                for (const auto releases : audit->site_releases)
-                    releases_by_site->add(U64(releases));
+                for (const auto & grants : audit->site_grants)
+                    grants_by_site->add(U64(grants.load()));
+                for (const auto & releases : audit->site_releases)
+                    releases_by_site->add(U64(releases.load()));
                 result->set("site_grants", grants_by_site);
                 result->set("site_releases", releases_by_site);
                 auto parent = TiForthGroupedCount::RetainedTrackerChain::parentOf(tracker);
@@ -591,12 +594,12 @@ TEST_F(TiForthHashAggTest, PhysicalMultiKeyAndCountCalls)
             ASSERT_EQ(run.merges, size_t(enabled));
             ASSERT_EQ(run.native_aggregates, size_t(!enabled));
             ASSERT_FALSE(run.pending_input);
-            ASSERT_EQ(run.audit->grants, run.audit->releases);
+            ASSERT_EQ(run.audit->grants.load(), run.audit->releases.load());
             ASSERT_EQ(tracker->get(), 0);
             out->set("route", enabled ? "tiforth" : "native");
             out->set("pages", pages);
-            out->set("allocator_grants", U64(run.audit->grants));
-            out->set("allocator_releases", U64(run.audit->releases));
+            out->set("allocator_grants", U64(run.audit->grants.load()));
+            out->set("allocator_releases", U64(run.audit->releases.load()));
             modes.set(enabled ? "on" : "off", out);
         }
         report("hash_agg/" + names[test], modes);
@@ -643,7 +646,7 @@ TEST_F(TiForthHashAggTest, ScalarStreamAggNativeDag)
             ASSERT_EQ(run.bind_attempts, size_t(enabled));
             ASSERT_EQ(run.merges, size_t(enabled));
             ASSERT_EQ(run.native_aggregates, size_t(!enabled));
-            ASSERT_EQ(run.audit->grants, run.audit->releases);
+            ASSERT_EQ(run.audit->grants.load(), run.audit->releases.load());
             out->set("root_executor", "TypeStreamAgg");
             out->set("route", enabled ? "tiforth" : "native");
             modes.set(enabled ? "on" : "off", out);
@@ -732,7 +735,7 @@ TEST_F(TiForthHashAggTest, ScalarPhysicalPartialAndLocal)
                 ASSERT_EQ(run.merges, size_t(enabled && !local));
                 ASSERT_EQ(run.pipe_transforms, size_t(enabled && local));
                 ASSERT_EQ(run.native_aggregates, size_t(!enabled));
-                ASSERT_EQ(run.audit->grants, run.audit->releases);
+                ASSERT_EQ(run.audit->grants.load(), run.audit->releases.load());
                 ASSERT_EQ(tracker->get(), 0);
                 out->set("route", enabled ? "tiforth" : "native");
                 out->set("aggregate_phase", final ? "Final" : "Partial1");
@@ -785,7 +788,7 @@ TEST_F(TiForthHashAggTest, PhysicalNonNullOperandOutsideGroup)
         ASSERT_EQ(run.bind_attempts, size_t(enabled));
         ASSERT_EQ(run.merges, size_t(enabled));
         ASSERT_EQ(run.native_aggregates, size_t(!enabled));
-        ASSERT_EQ(run.audit->grants, run.audit->releases);
+        ASSERT_EQ(run.audit->grants.load(), run.audit->releases.load());
         out->set("route", enabled ? "tiforth" : "native");
         modes.set(enabled ? "on" : "off", out);
     }
@@ -855,6 +858,26 @@ TEST_F(TiForthHashAggTest, PhysicalForceStreamingAndIndependentLocal)
             ASSERT_EQ(run.native_aggregates, size_t(!enabled));
             ASSERT_EQ(run.pipe_transforms, enabled ? dop : 0);
             ASSERT_EQ(tracker->get(), 0);
+            const auto grants = run.audit->grants.load();
+            const auto releases = run.audit->releases.load();
+            ASSERT_EQ(grants, releases);
+            ASSERT_EQ(run.audit->live_grant_bytes.load(), 0);
+            if (enabled && !stream)
+                ASSERT_GT(grants, 0);
+            size_t site_grants = 0;
+            {
+                std::lock_guard lock(run.audit->product_sites_mutex);
+                for (const auto & [site, events] : run.audit->product_sites)
+                {
+                    SCOPED_TRACE(site.second);
+                    EXPECT_EQ(events.allocations, events.refunds);
+                    EXPECT_EQ(events.admitted, events.refunded);
+                    site_grants += events.allocations;
+                }
+            }
+            EXPECT_EQ(site_grants, grants);
+            out->set("grants", U64(grants));
+            out->set("releases", U64(releases));
             HostRows::Ptr page_sizes = new HostRows;
             for (size_t size : pages)
                 page_sizes->add(U64(size));

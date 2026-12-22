@@ -35,7 +35,7 @@ void AggregateRegistration::observe(Observation & audit)
         audit.submissions += run.bind_attempts;
         audit.native_calls += run.native_aggregates;
         audit.started += run.route == count::Route::Selected;
-        audit.pipe_calls += run.audit->inputs + run.merges;
+        audit.pipe_calls += run.audit->inputs.load() + run.merges;
         audit.eof += run.seals;
         for (const auto & submitted : run.submitted_aggregations)
             audit.plans.push_back(submitted);

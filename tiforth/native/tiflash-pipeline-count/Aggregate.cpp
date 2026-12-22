@@ -88,31 +88,36 @@ struct Origin
     std::shared_ptr<Audit> audit;
     const PipelineExecutorContext & exec;
     std::optional<RetainedTrackerChain> retained;
-    bool trace_grants;
+    std::shared_ptr<Audit> fixture_grants;
     Origin(
         MemoryTrackerPtr account,
         std::shared_ptr<Audit> events,
         const PipelineExecutorContext & exec_,
         bool retain,
-        bool trace_grants_ = true)
+        std::shared_ptr<Audit> fixture_grants_ = {})
         : tracker(std::move(account))
         , audit(std::move(events))
         , exec(exec_)
-        , trace_grants(trace_grants_)
+        , fixture_grants(std::move(fixture_grants_))
     {
         if (retain)
             retained.emplace(tracker);
     }
+    Audit & grantAudit() const { return fixture_grants ? *fixture_grants : *audit; }
 };
 int allocate(void * ptr, size_t bytes, size_t align, size_t charge, uint16_t version, uint16_t site, void ** out) noexcept
 {
     auto & origin = *static_cast<Origin *>(ptr);
+    auto & grants = origin.grantAudit();
     try
     {
         require(charge <= static_cast<size_t>(std::numeric_limits<Int64>::max()), "invalid native charge");
         TemporarilyDisableMemoryTracker tls;
 #ifdef TIFORTH_COUNT_GTEST_ACCOUNT
-        auto * scoped = origin.trace_grants ? &origin.audit->product_sites[{version, site}] : nullptr;
+        {
+            std::lock_guard lock(grants.product_sites_mutex);
+            grants.product_sites.try_emplace({version, site});
+        }
 #endif
         origin.tracker->alloc(static_cast<Int64>(charge));
         try
@@ -124,16 +129,18 @@ int allocate(void * ptr, size_t bytes, size_t align, size_t charge, uint16_t ver
             origin.tracker->free(charge);
             throw;
         }
-        if (!origin.trace_grants)
-            return 0;
-        ++origin.audit->grants;
+        grants.grants.fetch_add(1, std::memory_order_relaxed);
 #ifdef TIFORTH_COUNT_GTEST_ACCOUNT
-        origin.audit->live_grant_bytes += charge;
-        ++scoped->allocations;
-        scoped->admitted += charge;
+        grants.live_grant_bytes.fetch_add(charge, std::memory_order_relaxed);
+        {
+            std::lock_guard lock(grants.product_sites_mutex);
+            auto & scoped = grants.product_sites.at({version, site});
+            ++scoped.allocations;
+            scoped.admitted += charge;
+        }
 #endif
         if (version == 1 && site >= 0x4f10 && site <= 0x4f13)
-            ++origin.audit->site_grants[site - 0x4f10];
+            grants.site_grants[site - 0x4f10].fetch_add(1, std::memory_order_relaxed);
         return 0;
     }
     catch (const TiFlashException & e)
@@ -146,7 +153,7 @@ int allocate(void * ptr, size_t bytes, size_t align, size_t charge, uint16_t ver
             origin.audit->denied_charge = charge;
             origin.audit->live_at_denial = origin.tracker->get();
 #ifdef TIFORTH_COUNT_GTEST_ACCOUNT
-            origin.audit->bp_bytes_at_denial = origin.audit->live_grant_bytes;
+            origin.audit->bp_bytes_at_denial = grants.live_grant_bytes.load(std::memory_order_relaxed);
 #endif
             return 1;
         }
@@ -165,22 +172,24 @@ void release(void * ptr, void * data, size_t bytes, size_t charge, uint16_t vers
     if (bytes)
         Allocator<false>().free(data, bytes);
     origin.tracker->free(charge);
-    if (!origin.trace_grants)
-        return;
-    ++origin.audit->releases;
+    auto & grants = origin.grantAudit();
+    grants.releases.fetch_add(1, std::memory_order_relaxed);
 #ifdef TIFORTH_COUNT_GTEST_ACCOUNT
-    origin.audit->live_grant_bytes -= charge;
-    auto & scoped = origin.audit->product_sites.at({version, site});
-    ++scoped.refunds;
-    scoped.refunded += charge;
+    grants.live_grant_bytes.fetch_sub(charge, std::memory_order_relaxed);
+    {
+        std::lock_guard lock(grants.product_sites_mutex);
+        auto & scoped = grants.product_sites.at({version, site});
+        ++scoped.refunds;
+        scoped.refunded += charge;
+    }
 #endif
     if (version == 1 && site >= 0x4f10 && site <= 0x4f13)
-        ++origin.audit->site_releases[site - 0x4f10];
+        grants.site_releases[site - 0x4f10].fetch_add(1, std::memory_order_relaxed);
     if (std::this_thread::get_id() == origin.audit->last_consumer
         && origin.audit->last_consumer != origin.audit->producer)
     {
-        origin.audit->off_thread_keys += version == 1 && site == 0xa628;
-        origin.audit->off_thread_counts += version == 1 && site == 0xa627;
+        grants.off_thread_keys.fetch_add(version == 1 && site == 0xa628, std::memory_order_relaxed);
+        grants.off_thread_counts.fetch_add(version == 1 && site == 0xa627, std::memory_order_relaxed);
     }
 }
 bool cancelled(void * ptr) noexcept
@@ -190,8 +199,7 @@ bool cancelled(void * ptr) noexcept
 void dropOrigin(void * ptr) noexcept
 {
     std::unique_ptr<Origin> origin(static_cast<Origin *>(ptr));
-    if (origin->trace_grants)
-        ++origin->audit->origins;
+    origin->grantAudit().origins.fetch_add(1, std::memory_order_relaxed);
 }
 
 void close(Run & run)
@@ -239,7 +247,7 @@ void checkBridge(Run & run, int rc, const char * phase)
 void dropInput(void * ptr) noexcept
 {
     auto & audit = *static_cast<Audit *>(ptr);
-    ++audit.inputs;
+    audit.inputs.fetch_add(1, std::memory_order_relaxed);
     audit.pending_input.store(false, std::memory_order_release);
 }
 
@@ -1605,8 +1613,13 @@ struct StartedTransforms
 // zone and plan descriptors are borrowed only here. Grouped routes share
 // one task group and retain each worker's native allocator.
 StartedTransforms startTransforms(
-    const Context & ctx, PipelineExecutorContext & exec, const Prepared & plan, CountExecution execution, bool final,
-    size_t lanes)
+    const Context & ctx,
+    PipelineExecutorContext & exec,
+    const Prepared & plan,
+    CountExecution execution,
+    bool final,
+    size_t lanes,
+    const std::shared_ptr<Audit> & fixture_grants)
 {
     StartedTransforms started;
     const auto zone = bindZone(ctx, plan);
@@ -1621,9 +1634,7 @@ StartedTransforms startTransforms(
         hosts.reserve(lanes);
         for (auto & lane : started.lanes)
         {
-            // Only the legacy trace uses its unsynchronized grant counts.
-            // Shared BP task state may release a grant on a sibling worker.
-            owners.push_back(std::make_unique<Origin>(tracker, lane.audit, exec, false, false));
+            owners.push_back(std::make_unique<Origin>(tracker, lane.audit, exec, false, fixture_grants));
             hosts.push_back({owners.back().get(), allocate, release, dropOrigin});
         }
         for (auto & owner : owners)
@@ -1981,7 +1992,10 @@ bool bindTransform(
             "F21", "local native automatic spill without a bound spill service");
         plan.emplace(bindPrepared(ctx, original, execution, final, original_input, input,
             keys, aggregates, collators, key_ref_agg_func, agg_func_ref_key, aggregate_call_names));
-        started = startTransforms(ctx, exec, *plan, execution, final, group.concurrency());
+        // The legacy fixture reports the whole transform group. Each task
+        // keeps its own input and allocator error state.
+        started
+            = startTransforms(ctx, exec, *plan, execution, final, group.concurrency(), query ? nullptr : run->audit);
     }
     catch (const BindingDecline & decline)
     {

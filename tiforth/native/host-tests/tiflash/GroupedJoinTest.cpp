@@ -145,7 +145,7 @@ TEST_F(TiForthGroupedJoinTest, BothGroupsReadTheOriginalTable)
         for (const auto & [_, branch] : run.branches)
         {
             EXPECT_EQ(branch->merges, 1);
-            EXPECT_EQ(branch->audit->grants, branch->audit->releases);
+            EXPECT_EQ(branch->audit->grants.load(), branch->audit->releases.load());
             merges += branch->merges;
             submissions += branch->bind_attempts;
             for (const auto & pb : branch->submitted_aggregations)
@@ -153,7 +153,7 @@ TEST_F(TiForthGroupedJoinTest, BothGroupsReadTheOriginalTable)
         }
         EXPECT_FALSE(run.fragment);
         EXPECT_EQ(run.merges, 0);
-        EXPECT_EQ(run.audit->grants, 0);
+        EXPECT_EQ(run.audit->grants.load(), 0);
         HostResult::Ptr evidence = new HostResult;
         evidence->set("enabled", run.enabled);
         evidence->set("native_calls", U64(run.native_nested_aggregates));
@@ -227,7 +227,7 @@ TEST_F(TiForthGroupedJoinTest, ClusteredTableColumns)
         evidence->set("bind_attempts", U64(run.bind_attempts));
         evidence->set("bound_plans", plans);
         evidence->set("merge_calls", U64(run.merges));
-        evidence->set("input_releases", U64(run.audit->inputs));
+        evidence->set("input_releases", U64(run.audit->inputs.load()));
         result->set("route", bp_calls ? "tiforth" : "native");
         result->set("route_evidence", evidence);
         result->set("source_keys", run.source_keys);
