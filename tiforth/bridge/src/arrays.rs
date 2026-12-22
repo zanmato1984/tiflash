@@ -1,5 +1,6 @@
 //! Import the host's compatible immutable buffers. The C++ lease retains the
 //! Block and its converted string offsets until the last Arrow owner drops.
+use crate::boundary::{self, Boundary};
 use crate::native_error::{NativeError, slice};
 use arrow_array::{
     Array, ArrayRef, ArrowPrimitiveType, BinaryArray, BooleanArray, DurationNanosecondArray,
@@ -68,12 +69,19 @@ pub struct Page {
     rows: usize,
     owner: *mut c_void,
     release: unsafe extern "C" fn(*mut c_void),
+    /// The host lane's receipt boundary; null without the route receipt.
+    boundary: *mut Boundary,
 }
 unsafe impl Send for Page {}
 unsafe impl Sync for Page {}
 impl Drop for Page {
     fn drop(&mut self) {
         unsafe { (self.release)(self.owner) }
+    }
+}
+impl Page {
+    pub(crate) fn boundary(&self) -> *mut Boundary {
+        self.boundary
     }
 }
 fn buffer<T>(ptr: *const T, count: usize, owner: &Arc<Page>) -> Result<Buffer, NativeError> {
@@ -228,11 +236,49 @@ fn import_decimal_intermediate(
         .map_err(NativeError::transport)
 }
 
+/// The native bytes `import` takes in place for one column: the receipt's
+/// borrowed bytes. Strings, DECIMAL words and vector offsets arrive in the
+/// host's conversion buffers, which the host counts as converted.
+fn borrowed_bytes(dtype: &DataType, col: &Column, n: usize) -> u64 {
+    let bytes = match dtype {
+        DataType::Float32 => n * 4,
+        DataType::Float64 | DataType::Duration(_) | DataType::Struct(_) => n * 8,
+        DataType::List(_) => col.bytes,
+        DataType::Boolean => n.div_ceil(8),
+        _ => {
+            let declared = IntegerStorage::from_data_type(dtype);
+            if declared.is_some() && declared == native_storage(col.integer) {
+                n * dtype.primitive_width().unwrap_or(0)
+            } else {
+                0
+            }
+        }
+    };
+    bytes as u64
+}
+
 pub fn import(
     page: Arc<Page>,
     schema: &SchemaRef,
     memory: &HostMemory,
     fsp: &[u8],
+) -> Result<RecordBatch, NativeError> {
+    // Metered only with the host's route receipt (plan #190 §10).
+    let metered = page.boundary;
+    let Some(metered) = (unsafe { metered.as_mut() }) else {
+        return convert_page(page, schema, memory, fsp, None);
+    };
+    boundary::import(metered, memory, DECIMAL_IMPORT_SITE, |memory, metered| {
+        convert_page(page, schema, memory, fsp, Some(metered))
+    })
+}
+
+fn convert_page(
+    page: Arc<Page>,
+    schema: &SchemaRef,
+    memory: &HostMemory,
+    fsp: &[u8],
+    mut metered: Option<&mut Boundary>,
 ) -> Result<RecordBatch, NativeError> {
     let n = page.rows;
     if page.width != schema.fields().len() {
@@ -244,6 +290,9 @@ pub fn import(
         .enumerate()
     {
         let dtype = schema.field(i).data_type();
+        if let Some(metered) = metered.as_deref_mut() {
+            metered.borrowed_bytes += borrowed_bytes(dtype, col, n);
+        }
         if dtype == &DataType::Null {
             result.push(Arc::new(NullArray::new(n)) as ArrayRef);
             continue;
@@ -270,6 +319,13 @@ pub fn import(
             result.push(integer(col, declared, n, nulls, &page, memory)?);
             continue;
         }
+        // The host already packed DECIMAL words: converting them again here
+        // is a repeat, timed apart from the boundary.
+        let decimal = matches!(
+            dtype,
+            DataType::Decimal128(..) | DataType::Decimal256(..) | DataType::FixedSizeBinary(_)
+        );
+        let repeat_from = metered.as_deref().filter(|_| decimal).map(Boundary::now);
         let array: ArrayRef = match dtype {
             DataType::Decimal128(precision, scale) => {
                 let words = decimal_coefficients(col, n)?;
@@ -404,6 +460,9 @@ pub fn import(
             }
             _ => return Err(NativeError::transport("unsupported native column encoding")),
         };
+        if let (Some(metered), Some(from)) = (metered.as_deref_mut(), repeat_from) {
+            metered.repeat_ns += metered.now().saturating_sub(from);
+        }
         result.push(array);
     }
     let options = RecordBatchOptions::new().with_row_count(Some(n));
@@ -737,6 +796,7 @@ pub(crate) mod testing {
             rows,
             owner: ptr::null_mut(),
             release: keep,
+            boundary: std::ptr::null_mut(),
         }
     }
 }
@@ -776,6 +836,7 @@ pub(crate) mod native {
             rows,
             owner: std::ptr::null_mut(),
             release: keep,
+            boundary: std::ptr::null_mut(),
         }
     }
 
@@ -835,6 +896,16 @@ mod tests {
         rows: usize,
         memory: &HostMemory,
     ) -> Result<RecordBatch, NativeError> {
+        import_page(columns, types, rows, memory, ptr::null_mut())
+    }
+
+    fn import_page(
+        columns: &[Column],
+        types: &[DataType],
+        rows: usize,
+        memory: &HostMemory,
+        boundary: *mut Boundary,
+    ) -> Result<RecordBatch, NativeError> {
         let schema = Arc::new(Schema::new(
             types
                 .iter()
@@ -848,8 +919,77 @@ mod tests {
             rows,
             owner: ptr::null_mut(),
             release: keep,
+            boundary,
         });
         import(page, &schema, memory, &vec![0; types.len()])
+    }
+
+    /// With the receipt (plan #190 §10), an import counts the native bytes it
+    /// borrows, the bytes it converts and the DECIMAL words it converts a
+    /// second time, and times its own part on the host's clock. Its
+    /// conversions are live until their arrays drop; the repeat is not.
+    #[test]
+    fn a_metered_import_counts_borrowed_converted_and_repeated_bytes() {
+        let host = TestHost::new(1 << 20);
+        let live = Arc::new(boundary::Live::default());
+        let mut metered = Boundary::new(boundary::testing::tick, &live);
+        let bigint = [1i64, 2, 3, 4];
+        let int = [1i32, 2, 3, 4];
+        let null_map = [0u8, 1, 0, 0];
+        let words: Vec<[u8; 32]> = (1..=4).map(|v| i256::from_i128(v).to_le_bytes()).collect();
+        let columns = [
+            column(&bigint, 4, None),
+            column(&bigint, 4, Some(&null_map)),
+            column(&int, 3, None),
+            testing::decimals(&words, None),
+        ];
+        let types = [
+            DataType::Int64,
+            DataType::Int64,
+            DataType::Int64,
+            DataType::Decimal128(10, 0),
+        ];
+        let batch = import_page(&columns, &types, 4, &host.memory(), &raw mut metered).unwrap();
+        let size = |layout: RetainedLayout| layout.layout().size() as u64;
+        let bitmap = size(BitmapLayout::try_new(4, 0).unwrap().retained_layout());
+        let widened = size(
+            ScalarLayout::<i64>::try_new(4, 0)
+                .unwrap()
+                .retained_layout(),
+        );
+        let repeated = size(
+            ScalarLayout::<i128>::try_new(4, 0)
+                .unwrap()
+                .retained_layout(),
+        );
+        // Both BIGINT value buffers are borrowed; the INT carrier is widened.
+        assert_eq!(metered.borrowed_bytes, 64);
+        assert_eq!(metered.converted_bytes, bitmap + widened);
+        assert_eq!(metered.repeat_bytes, repeated);
+        assert_eq!(host.stats().live_bytes as u64, bitmap + widened + repeated);
+        assert!(metered.repeat_ns > 0 && metered.import_ns > metered.repeat_ns);
+        assert!(metered.imported_at > 0 && metered.output_ns == 0);
+        assert_eq!(live.current(), (bitmap + widened) as i64);
+        drop(batch);
+        assert_eq!(live.current(), 0);
+        assert_eq!(live.peak(), (bitmap + widened) as i64);
+        assert_eq!(host.stats().live_bytes, 0);
+
+        // A second page accumulates on the same lane; the peak holds.
+        let before = metered.import_ns;
+        let batch = import_page(
+            &columns[..1],
+            &types[..1],
+            4,
+            &host.memory(),
+            &raw mut metered,
+        )
+        .unwrap();
+        assert_eq!(metered.borrowed_bytes, 96);
+        assert_eq!(metered.converted_bytes, bitmap + widened);
+        assert!(metered.import_ns > before);
+        drop(batch);
+        assert_eq!(live.peak(), (bitmap + widened) as i64);
     }
 
     fn borrowed<T: ArrowPrimitiveType>(batch: &RecordBatch, slot: usize, source: &[T::Native]) {
@@ -1031,6 +1171,7 @@ mod tests {
             rows: 2,
             owner: ptr::null_mut(),
             release: keep,
+            boundary: std::ptr::null_mut(),
         });
         let batch = import(page, &schema, &host.memory(), &[0]).unwrap();
         let values = batch

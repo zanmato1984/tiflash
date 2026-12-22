@@ -13,6 +13,7 @@ use super::{
     native_error::{NativeError, slice},
     native_host, native_type,
 };
+use crate::boundary::Boundary;
 
 use std::ffi::c_void;
 use std::num::NonZeroUsize;
@@ -331,6 +332,9 @@ pub struct Page {
     rows: usize,
     handle: *mut c_void,
     eof_after: bool,
+    /// In: the host lane's receipt boundary, kept in the page; null without
+    /// the route receipt.
+    boundary: *mut Boundary,
 }
 
 struct OutputPage {
@@ -910,7 +914,12 @@ fn export_page(
     eof_after: bool,
     input: &NativeInput,
 ) -> Result<(), Error> {
-    let batch = materialize(&batch, &input.memory).map_err(AggregateError::from)?;
+    // Gathering the rows the batch carries is TiForth's execution, timed
+    // apart; the output boundary starts after it.
+    let boundary = page.boundary;
+    let batch = unsafe { Boundary::materializing(boundary, || materialize(&batch, &input.memory)) }
+        .map_err(AggregateError::from)?;
+    unsafe { Boundary::enter_output(boundary) };
     let batch = if input.fit_decimal_results {
         Arc::new(arrays::fit_aggregate_decimals(&batch, &input.memory)?)
     } else {
@@ -923,12 +932,14 @@ fn export_page(
         .collect::<Result<Vec<_>, _>>()?;
     let rows = batch.num_rows();
     let owner = Box::new(OutputPage { batch, columns });
+    unsafe { Boundary::leave_output(boundary) };
     *page = Page {
         columns: owner.columns.as_ptr(),
         width: owner.columns.len(),
         rows,
         handle: Box::into_raw(owner).cast(),
         eof_after,
+        boundary,
     };
     Ok(())
 }
@@ -1348,5 +1359,63 @@ mod tests {
                 Decline::Statement("div_precision_increment")
             ))
         );
+    }
+
+    /// With the receipt (plan #190 §10), exporting a result page stamps the
+    /// output boundary's start on the host's clock, adds the bridge's own
+    /// part and returns the boundary in the page; without it nothing is read.
+    #[test]
+    fn a_result_page_stamps_its_output_boundary() {
+        use arrow_array::{Int64Array, RecordBatch};
+        use arrow_schema::{DataType, Field};
+        use tiforth_memory::SystemAllocator;
+
+        let schema = Arc::new(Schema::new(vec![Field::new(
+            "count",
+            DataType::Int64,
+            false,
+        )]));
+        let input = NativeInput {
+            schema: schema.clone(),
+            fsp: Box::new([0]),
+            memory: HostMemory::new(Arc::new(SystemAllocator)),
+            fit_decimal_results: false,
+        };
+        let batch = || -> Batch {
+            Batch::all(Arc::new(
+                RecordBatch::try_new(schema.clone(), vec![Arc::new(Int64Array::from(vec![3, 4]))])
+                    .unwrap(),
+            ))
+        };
+        let page = |boundary: *mut Boundary| Page {
+            columns: std::ptr::null(),
+            width: 0,
+            rows: 0,
+            handle: std::ptr::null_mut(),
+            eof_after: false,
+            boundary,
+        };
+        let live = Arc::new(crate::boundary::Live::default());
+        let mut metered = Boundary::new(crate::boundary::testing::tick, &live);
+        let mut out = page(&raw mut metered);
+        export_page(&mut out, batch(), true, &input).unwrap();
+        assert_eq!(out.boundary, &raw mut metered);
+        assert_eq!((out.width, out.rows), (1, 2));
+        drop(unsafe { Box::from_raw(out.handle.cast::<OutputPage>()) });
+        assert!(metered.output_at > 0 && metered.output_ns > 0);
+        assert_eq!((metered.import_ns, metered.borrowed_bytes), (0, 0));
+        // Gathering the rows is timed apart and ends before the output
+        // boundary starts.
+        assert!(metered.materialize_ns > 0);
+        let first = (metered.output_at, metered.output_ns);
+        let mut out = page(&raw mut metered);
+        export_page(&mut out, batch(), true, &input).unwrap();
+        drop(unsafe { Box::from_raw(out.handle.cast::<OutputPage>()) });
+        assert!(metered.output_at > first.0 && metered.output_ns > first.1);
+
+        let mut out = page(std::ptr::null_mut());
+        export_page(&mut out, batch(), true, &input).unwrap();
+        assert!(out.boundary.is_null());
+        drop(unsafe { Box::from_raw(out.handle.cast::<OutputPage>()) });
     }
 }

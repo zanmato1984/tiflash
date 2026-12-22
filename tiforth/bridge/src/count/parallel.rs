@@ -395,6 +395,7 @@ mod tests {
                     rows: 0,
                     handle: std::ptr::null_mut(),
                     eof_after: false,
+                    boundary: std::ptr::null_mut(),
                 };
                 let status = fragment.read(lane, &mut page).unwrap();
                 if status == EOF {

@@ -1,6 +1,7 @@
 //! One BP task per TiFlash Pipeline worker. The source owns one offered Arrow
 //! block. Filter continuations emit new slices of the same input without a read.
 use super::{Failure, arrays, memory::FlashMemory, plan::Plan};
+use crate::boundary::Boundary;
 use arrow_schema::{ArrowError, Field, Schema, SchemaRef};
 use broken_pipeline::{
     OpOutput, PipeOperator, Pipeline, PipelineChannel, SharedPipeOp, SinkOperator, SourceOperator,
@@ -10,7 +11,7 @@ use std::{
     ffi::c_void,
     sync::{
         Arc, Mutex, OnceLock,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicPtr, Ordering},
     },
 };
 use tiforth_collation::charset::CharsetCondition;
@@ -153,6 +154,9 @@ struct End {
     narrow: Option<HostMemory>,
     /// Charged for gathering the rows a batch carries into the host's block.
     memory: HostMemory,
+    /// The host lane's receipt boundary from its latest page; null without
+    /// the route receipt.
+    boundary: AtomicPtr<Boundary>,
 }
 /// The schema the host declared for the blocks it receives. Every emitted
 /// block passes `tiforth_types::slice_as_declared` before the host copies it,
@@ -211,12 +215,16 @@ impl SinkOperator<TiForthTypes> for End {
     }
     fn sink(&self, _: &Ctx, _: usize, b: Option<Batch>) -> Step {
         let b = b.ok_or_else(|| invalid("unexpected sink resumption"))?;
-        let b = materialize(&b, &self.memory)?;
+        // Gathering the rows the batch carries is TiForth's execution, timed
+        // apart; the output boundary starts after it.
+        let boundary = self.boundary.load(Ordering::Relaxed);
+        let b = unsafe { Boundary::materializing(boundary, || materialize(&b, &self.memory)) }?;
         // An empty page delivers nothing to the host: a Selection that
         // reports an error after its last survivor hands one on (#187).
         if b.num_rows() == 0 {
             return Ok(OpOutput::PipeSinkNeedsMore);
         }
+        unsafe { Boundary::enter_output(boundary) };
         let b = match &self.narrow {
             Some(memory) => arrays::narrow_output_decimals(&b, memory)
                 .map_err(|error| invalid(Failure::from(error)))?
@@ -232,6 +240,7 @@ impl SinkOperator<TiForthTypes> for End {
             .map(arrays::output)
             .collect::<Result<Vec<_>, _>>()
             .map_err(|error| invalid(Failure::from(error)))?;
+        unsafe { Boundary::leave_output(boundary) };
         if unsafe {
             (self.output.write)(self.output.state, cols.as_ptr(), cols.len(), b.num_rows())
         } != 0
@@ -368,6 +377,7 @@ pub(super) fn prepare(
         declared: Declared::Input(schema.clone()),
         narrow: None,
         memory: trial.clone(),
+        boundary: AtomicPtr::default(),
     });
     let pipe = Arc::new(Pipe {
         sink: Sink::DETACHED,
@@ -459,6 +469,7 @@ impl Run {
             declared,
             narrow,
             memory: memory.clone(),
+            boundary: AtomicPtr::default(),
         });
         let pipe = Arc::new(Pipe {
             sink,
@@ -483,6 +494,11 @@ impl Run {
     }
     pub(super) fn push(&mut self, input: Option<arrays::Page>) -> Result<(), Failure> {
         let eof = input.is_none();
+        if let Some(page) = &input {
+            self.input
+                .boundary
+                .store(page.boundary(), Ordering::Relaxed);
+        }
         let batch = input
             .map(|p| {
                 arrays::import(Arc::new(p), &self.schema, &self.memory, &self.fsp)

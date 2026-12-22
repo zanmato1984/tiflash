@@ -114,12 +114,14 @@ private:
 // Fixtures register directly and always consult the registry.
 bool registered(const Context &);
 // Test seam: while installed, counts the Registrations constructed and keeps
-// a copy of each route record written to the receipt.
+// a copy of each route record and boundary record written to the receipt.
+// Lanes constructed meanwhile read `clock` when one is given.
 struct ReceiptProbe
 {
     std::atomic_size_t registrations{0};
     std::mutex mutex;
-    std::vector<String> records;
+    std::vector<String> records, boundaries;
+    uint64_t (*clock)() = nullptr;
 };
 void installReceiptProbe(ReceiptProbe *);
 void probeRecord(const String &);

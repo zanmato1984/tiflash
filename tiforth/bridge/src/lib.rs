@@ -3,6 +3,7 @@
 
 mod arrays;
 mod bound;
+mod boundary;
 mod count;
 mod dag;
 mod failure;

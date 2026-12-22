@@ -20,7 +20,9 @@ namespace
 {
 bool bit(const uint8_t * p, size_t n)
 { return p[n / 8] & (1 << (n % 8)); }
-class Transform final : public TransformOp
+class Transform final
+    : public TransformOp
+    , public Metered
 {
 public:
     Transform(
@@ -34,7 +36,9 @@ public:
         bool split_oversized_input_,
         const std::optional<BoundFlashWarningBudget> & warning_budget,
         std::shared_ptr<ParentLimit> demand_,
-        Observation & audit_)
+        Observation & audit_,
+        const String & executor_id,
+        size_t lane)
         : TransformOp(exec, req)
         , ctx(ctx_)
         , input_names(names)
@@ -47,6 +51,7 @@ public:
               std::make_shared<TiForthBlocks::Account>(
                   TiForthBlocks::Account{exec.getMemoryTracker(), audit.memory, {}}))
     {
+        boundary = boundaryLane(ctx, executor_id, getName(), lane, log);
         task.reset(tiflash_start_plan(
             plan.get(),
             warning_budget ? &*warning_budget : nullptr,
@@ -70,6 +75,7 @@ public:
     void transformHeaderImpl(Block & b) override { b = result; }
     OperatorStatus tryOutputImpl(Block & block) override
     {
+        const BoundaryLane::Call call(boundary.get());
         if (pending)
             return nextSurvivor(block);
         if (demand)
@@ -85,6 +91,7 @@ public:
     }
     OperatorStatus transformImpl(Block & block) override
     {
+        const BoundaryLane::Call call(boundary.get());
         if (block && block.rows() && split_oversized_input && exceedsArrowOffsets(block))
         {
             pending = std::move(block);
@@ -134,6 +141,7 @@ private:
 
     Block finishOutput()
     {
+        const UInt64 since = boundary ? boundary->now() : 0;
         if (carries_row_count)
             output.front()->insertManyDefaults(emitted);
         // The bridge writes Arrow values. Restore TiFlash's constant column
@@ -145,7 +153,10 @@ private:
             else
                 output[slot] = result.getByPosition(slot).column->cloneEmpty();
         }
-        return result.cloneWithColumns(std::move(output));
+        auto placed = result.cloneWithColumns(std::move(output));
+        if (boundary)
+            boundary->placed(since);
+        return placed;
     }
 
     bool exceedsArrowOffsets(const Block & block) const
@@ -209,14 +220,21 @@ private:
     }
     void push(Block block)
     {
+        auto * lane = boundary.get();
+        const UInt64 arrived = lane ? lane->arrival() : 0;
         if (audit.on_input)
             audit.on_input(log->identifier(), block, input_names);
         auto owner = std::make_unique<NativePage>();
         owner->block = std::move(block);
-        const auto page = owner->describe(input_names);
+        const auto page = owner->describe(input_names, {}, nullptr, lane);
         owner.release();
         audit.source_rows += page.rows;
-        checkPush(tiflash_push_plan(task.get(), &page, failure.receiver()));
+        if (lane)
+            lane->beforeImport();
+        const int rc = tiflash_push_plan(task.get(), &page, failure.receiver());
+        if (lane)
+            lane->imported(arrived);
+        checkPush(rc);
     }
     void checkPush(int rc)
     {
@@ -236,6 +254,13 @@ private:
         auto & self = *static_cast<Transform *>(raw);
         try
         {
+            const auto native_bytes = [&self] {
+                size_t bytes = 0;
+                for (const auto & column : self.output)
+                    bytes += column->byteSize();
+                return bytes;
+            };
+            const size_t before = self.boundary ? native_bytes() : 0;
             const size_t expected_width = self.carries_row_count ? 0 : self.output.size();
             TiForthBlocks::require(width == expected_width, "bound output width changed");
             for (size_t j = 0; j < width; ++j)
@@ -292,6 +317,8 @@ private:
             }
             self.emitted += rows;
             self.audit.result_rows += rows;
+            if (self.boundary)
+                self.boundary->written(native_bytes() - before, rows);
             return 0;
         }
         catch (...)
@@ -370,11 +397,13 @@ void install(
     const std::shared_ptr<ParentLimit> & demand,
     Observation & audit)
 {
+    size_t lane = 0;
     group.transform([&](auto & builder) {
-        builder.appendTransformOp(
-            std::make_unique<Transform>(
-                exec, req, ctx, plan, inputs, result, carries_row_count, split_oversized_input,
-                warning_budget, demand, audit));
+        auto op = std::make_unique<Transform>(
+            exec, req, ctx, plan, inputs, result, carries_row_count, split_oversized_input,
+            warning_budget, demand, audit, executor_id, lane++);
+        linkLane(builder, *op);
+        builder.appendTransformOp(std::move(op));
         audit.recordStage(executor_id, {.opens = 1});
     });
 }

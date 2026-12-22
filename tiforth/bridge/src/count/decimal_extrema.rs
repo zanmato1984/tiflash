@@ -321,6 +321,7 @@ fn empty_page() -> Page {
         rows: 0,
         handle: std::ptr::null_mut(),
         eof_after: false,
+        boundary: std::ptr::null_mut(),
     }
 }
 

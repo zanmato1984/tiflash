@@ -93,12 +93,32 @@ struct BoundFlashArray
     size_t bytes;
     uint32_t integer; // BoundFlashInteger carrier of an integer column
 };
+// The boundary conversion receipt of one TiForth operator lane (plan #190
+// section 10, bridge/src/boundary.rs). The host passes it only with the route
+// receipt. The bridge reads `clock`, stamps when arrays::import returns and
+// when an output terminal takes its batch, and adds its own parts. Grants
+// the bridge converts in count toward `live` until released.
+struct BoundFlashLive;
+struct BoundFlashBoundary
+{
+    uint64_t (*clock)();
+    const BoundFlashLive * live;
+    uint64_t imported_at, output_at;
+    uint64_t import_ns, output_ns, borrowed_bytes, converted_bytes, repeat_ns, repeat_bytes;
+    // The bridge's gathering of carried rows before output: TiForth's execution.
+    uint64_t materialize_ns;
+};
+const BoundFlashLive * tiflash_boundary_live();
+void tiflash_boundary_release_live(const BoundFlashLive *);
+void tiflash_boundary_add(const BoundFlashLive *, int64_t);
+uint64_t tiflash_boundary_peak(const BoundFlashLive *);
 struct BoundFlashPage
 {
     const BoundFlashArray * columns;
     size_t width, rows;
     void * owner;
     void (*release)(void *);
+    BoundFlashBoundary * boundary; // null without the route receipt
 };
 struct BoundFlashOutput
 {

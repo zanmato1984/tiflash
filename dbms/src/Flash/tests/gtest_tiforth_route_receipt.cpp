@@ -17,6 +17,7 @@
 #include <TestUtils/ExecutorTestUtils.h>
 #include <TestUtils/mockExecutor.h>
 
+#include <atomic>
 #include <ext/scope_guard.h>
 #include <map>
 
@@ -24,6 +25,17 @@
 
 namespace DB::tests
 {
+namespace
+{
+// A receipt clock that advances one microsecond per read: every span a lane
+// measures is positive, and spans that do not overlap add up.
+UInt64 tick()
+{
+    static std::atomic<UInt64> now{0};
+    return now += 1000;
+}
+} // namespace
+
 // The TiForth switch costs nothing while it is off (plan.md C-1). Without a
 // route receipt the query constructs no TiForth registration and writes no
 // route record. The receipt alone records the off arm exactly as before: the
@@ -39,13 +51,17 @@ public:
             {"test_db", "receipt"},
             {{"a", TiDB::TP::TypeLongLong}, {"b", TiDB::TP::TypeLongLong}},
             {toNullableVec<Int64>("a", {1, 2, 3, {}}), toNullableVec<Int64>("b", {4, 5, 6, 7})});
+        context.addMockTable(
+            {"test_db", "boundary"},
+            {{"a", TiDB::TP::TypeLongLong}, {"s", TiDB::TP::TypeString}},
+            {toNullableVec<Int64>("a", {1, 2, 3, 4}), toNullableVec<String>("s", {"x", "yy", "zzz", "wwww"})});
     }
 
     struct Arm
     {
         ColumnsWithTypeAndName result;
         size_t registrations = 0;
-        std::vector<String> records;
+        std::vector<String> records, boundaries;
     };
 
     Arm runArm(const std::shared_ptr<tipb::DAGRequest> & request, bool enabled, bool receipt)
@@ -53,6 +69,7 @@ public:
         context.context->setSetting("tiforth_enabled", Field(UInt64(enabled)));
         context.context->setSetting("tiforth_route_receipt", Field(UInt64(receipt)));
         TiForthBound::ReceiptProbe probe;
+        probe.clock = tick;
         TiForthBound::installReceiptProbe(&probe);
         SCOPE_EXIT({ TiForthBound::installReceiptProbe(nullptr); });
         Arm arm;
@@ -60,7 +77,20 @@ public:
         std::lock_guard lock(probe.mutex);
         arm.registrations = probe.registrations.load();
         arm.records = probe.records;
+        arm.boundaries = probe.boundaries;
         return arm;
+    }
+
+    static std::map<String, Poco::JSON::Object::Ptr> byPlan(const std::vector<String> & lines)
+    {
+        std::map<String, Poco::JSON::Object::Ptr> records;
+        for (const auto & line : lines)
+        {
+            auto record = Poco::JSON::Parser().parse(line).extract<Poco::JSON::Object::Ptr>();
+            EXPECT_EQ(record->getValue<String>("host"), "tiflash") << line;
+            EXPECT_TRUE(records.emplace(record->getValue<String>("plan_id"), record).second) << line;
+        }
+        return records;
     }
 };
 
@@ -110,6 +140,97 @@ try
     ASSERT_COLUMNS_EQ_UR(off.result, enabled.result);
     EXPECT_EQ(enabled.registrations, 1U);
     EXPECT_TRUE(enabled.records.empty());
+}
+CATCH
+
+// Boundary conversion is measured apart from TiForth's execution (plan #190
+// section 10). Each TiForth operator lane writes one boundary record with the
+// receipt, and none without it. On known data the byte and row counts are
+// exact: the BIGINT values are borrowed, the strings are staged once with
+// their offsets, and the filter writes its two surviving rows back. A Filter
+// feeding a TiForth Projection hands a Block back to the host between them:
+// both sides of that crossing are round trips, not boundary.
+TEST_F(TiForthRouteReceiptTest, BoundaryConversionIsMeasuredApart)
+try
+{
+    enablePipeline(true);
+    const UInt64 was_enabled = context.context->getSettingsRef().tiforth_enabled;
+    const UInt64 was_receipt = context.context->getSettingsRef().tiforth_route_receipt;
+    SCOPE_EXIT({
+        context.context->setSetting("tiforth_enabled", Field(was_enabled));
+        context.context->setSetting("tiforth_route_receipt", Field(was_receipt));
+    });
+    const auto where
+        = context.scan("test_db", "boundary").filter(gt(col("a"), lit(Field(static_cast<Int64>(2))))).build(context);
+    const auto & filter_id = where->root_executor().executor_id();
+
+    // The switch alone: TiForth runs, and no lane exists to read a clock.
+    const auto quiet = runArm(where, true, false);
+    EXPECT_TRUE(quiet.boundaries.empty());
+    EXPECT_TRUE(runArm(where, false, true).boundaries.empty());
+
+    const auto on = runArm(where, true, true);
+    ASSERT_COLUMNS_EQ_UR(quiet.result, on.result);
+    const auto records = byPlan(on.boundaries);
+    ASSERT_EQ(records.size(), 1U);
+    ASSERT_EQ(records.count(filter_id), 1U);
+    const auto & filter = records.at(filter_id);
+    SCOPED_TRACE(on.boundaries.front());
+    const auto value = [&filter](const String & key) {
+        return filter->getValue<Poco::UInt64>(key);
+    };
+    EXPECT_EQ(filter->getValue<String>("operator"), "TiForthBoundExpressionTransformOp");
+    EXPECT_EQ(value("lane"), 0U);
+    // Input: 4 rows. a is a borrowed Int64 buffer; its null map has no NULL,
+    // so the bridge converts nothing. s is staged as 1 + 2 + 3 + 4 payload
+    // bytes and one Int32 offset per row plus one per block.
+    const auto blocks = value("boundary_in_blocks");
+    ASSERT_GE(blocks, 1U);
+    EXPECT_EQ(value("boundary_in_rows"), 4U);
+    EXPECT_EQ(value("boundary_in_borrowed_bytes"), 4U * 8);
+    EXPECT_EQ(value("boundary_in_converted_bytes"), 10U + 4 * (4 + blocks));
+    EXPECT_EQ(value("repeat_decimal_bytes"), 0U);
+    EXPECT_EQ(value("repeat_decimal_ns"), 0U);
+    // Output: rows 3 and 4 written to Nullable(Int64): 2 * 8 + 2 null bytes,
+    // and Nullable(String): "zzz\0wwww\0", 2 * 8 offset bytes, 2 null bytes.
+    EXPECT_EQ(value("boundary_out_rows"), 2U);
+    EXPECT_EQ(value("boundary_out_bytes"), 18U + 27U);
+    for (const auto * key : {"boundary_in_ns", "boundary_in_bridge_ns", "boundary_out_ns", "boundary_out_bridge_ns"})
+        EXPECT_GT(value(key), 0U) << key;
+    const auto in = value("boundary_in_ns"), out = value("boundary_out_ns");
+    EXPECT_GE(in, value("boundary_in_bridge_ns"));
+    EXPECT_GE(out, value("boundary_out_bridge_ns"));
+    EXPECT_GT(value("tiforth_exec_ns"), 0U);
+    EXPECT_EQ(value("tiforth_exec_ns"), value("total_ns") - in - out);
+    // Gathering the two surviving rows before output is TiForth's execution,
+    // as the native Filter's own gathering is: reported apart, inside
+    // tiforth_exec_ns and outside the output boundary.
+    EXPECT_GT(value("materialize_ns"), 0U);
+    EXPECT_LE(value("materialize_ns"), value("tiforth_exec_ns"));
+    EXPECT_GT(value("boundary_peak_overlap_bytes"), 0U);
+    EXPECT_LE(value("boundary_peak_overlap_bytes"), value("boundary_in_converted_bytes") + value("boundary_out_bytes"));
+    EXPECT_FALSE(filter->has("round_trip_in_ns") || filter->has("round_trip_out_ns"));
+
+    const auto chain = context.scan("test_db", "boundary")
+                           .filter(gt(col("a"), lit(Field(static_cast<Int64>(2)))))
+                           .project({plusInt(col("a"), lit(Field(static_cast<Int64>(1))))})
+                           .build(context);
+    const auto & projection = chain->root_executor();
+    const auto & selection = projection.projection().child();
+    const auto chained = byPlan(runArm(chain, true, true).boundaries);
+    ASSERT_EQ(chained.count(selection.executor_id()), 1U);
+    ASSERT_EQ(chained.count(projection.executor_id()), 1U);
+    const auto & below = chained.at(selection.executor_id());
+    const auto & above = chained.at(projection.executor_id());
+    EXPECT_TRUE(below->has("boundary_in_ns") && below->has("round_trip_out_ns") && !below->has("boundary_out_ns"));
+    EXPECT_TRUE(above->has("round_trip_in_ns") && above->has("boundary_out_ns") && !above->has("boundary_in_ns"));
+    EXPECT_EQ(below->getValue<Poco::UInt64>("round_trip_out_rows"), 2U);
+    EXPECT_EQ(above->getValue<Poco::UInt64>("round_trip_in_rows"), 2U);
+    EXPECT_EQ(above->getValue<Poco::UInt64>("boundary_out_rows"), 2U);
+    // The round trips stay in TiForth's execution time.
+    EXPECT_EQ(
+        below->getValue<Poco::UInt64>("tiforth_exec_ns"),
+        below->getValue<Poco::UInt64>("total_ns") - below->getValue<Poco::UInt64>("boundary_in_ns"));
 }
 CATCH
 } // namespace DB::tests

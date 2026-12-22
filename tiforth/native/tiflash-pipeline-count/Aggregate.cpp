@@ -231,22 +231,36 @@ void dropInput(void * ptr) noexcept
     ++run.audit->inputs;
 }
 
-void writeInput(Run & run, Block && block, bool transform)
+void writeInput(Run & run, Block && block, bool transform, TiForthBound::BoundaryLane * lane)
 {
     require(!run.pending_input, "BP still owns a previous native aggregate input");
+    const UInt64 arrived = lane ? lane->arrival() : 0;
     auto owner = std::make_unique<TiForthBound::NativePage>();
     owner->block = std::move(block);
-    const auto page = owner->describe(run.input_names, run.prehashed_input, nativeUnaryValueHash);
+    const auto page = owner->describe(run.input_names, run.prehashed_input, nativeUnaryValueHash, lane);
     owner->release_context = &run;
     owner->released = dropInput;
     run.pending_input = true;
     owner.release();
+    if (lane)
+        lane->beforeImport();
     const auto status = transform ? scheduled_count_transform(run.fragment.get(), &page)
                                   : scheduled_count_offer(run.fragment.get(), &page);
+    if (lane)
+        lane->imported(arrived);
     checkBridge(run, status, transform ? "transform input" : "build input");
 }
 
-class Build final : public SinkOp
+// A result page's native columns, placed while its bridge batch is alive.
+void placeResult(TiForthBound::BoundaryLane * lane, const Block & block, size_t rows)
+{
+    if (lane)
+        lane->written(block.bytes(), rows);
+}
+
+class Build final
+    : public SinkOp
+    , public TiForthBound::Metered
 {
     Run & run;
 
@@ -254,20 +268,23 @@ public:
     Build(PipelineExecutorContext & exec, const String & req, Run & run_)
         : SinkOp(exec, req)
         , run(run_)
-    {}
+    {
+        boundary = TiForthBound::boundaryLane(run.ctx, run.bound_executor_id, getName(), 0, log);
+    }
     String getName() const override { return "TiForthCountBuildSinkOp"; }
 #ifdef TIFORTH_SERVER_ADAPTER
     bool isTiForthExecutor() const override { return true; }
 #endif
     OperatorStatus writeImpl(Block && block) override
     {
+        const TiForthBound::BoundaryLane::Call call(boundary.get());
         if (!block)
         {
             checkBridge(run, scheduled_count_seal(run.fragment.get()), "build EOF");
             ++run.seals;
             return OperatorStatus::FINISHED;
         }
-        writeInput(run, std::move(block), false);
+        writeInput(run, std::move(block), false, boundary.get());
         return OperatorStatus::NEED_INPUT;
     }
 };
@@ -481,14 +498,18 @@ void checkParallel(const Run & run, int status, const char * phase)
     failParallel(run, status, phase, reason);
 }
 
-class ParallelBuild final : public SinkOp
+class ParallelBuild final
+    : public SinkOp
+    , public TiForthBound::Metered
 {
 public:
     ParallelBuild(PipelineExecutorContext & exec, const String & req, Run & run_, size_t lane_)
         : SinkOp(exec, req)
         , run(run_)
         , lane(lane_)
-    {}
+    {
+        boundary = TiForthBound::boundaryLane(run.ctx, run.bound_executor_id, getName(), lane, log);
+    }
 
     String getName() const override { return "TiForthCountBuildSinkOp"; }
     bool isTiForthExecutor() const override { return true; }
@@ -496,16 +517,24 @@ public:
     OperatorStatus writeImpl(Block && block) override
     {
         const CountWorkerScope worker(run.parallel_inputs, CountWorker::Build, lane);
+        const TiForthBound::BoundaryLane::Call call(boundary.get());
         if (!block)
         {
             checkParallel(run, scheduled_count_parallel_offer(run.parallel_fragment.get(), lane, nullptr), "build EOF");
             return OperatorStatus::FINISHED;
         }
+        auto * metered = boundary.get();
+        const UInt64 arrived = metered ? metered->arrival() : 0;
         auto owner = std::make_unique<TiForthBound::NativePage>();
         owner->block = std::move(block);
-        const auto page = owner->describe(run.input_names, run.prehashed_input, nativeUnaryValueHash);
+        const auto page = owner->describe(run.input_names, run.prehashed_input, nativeUnaryValueHash, metered);
         owner.release();
-        checkParallel(run, scheduled_count_parallel_offer(run.parallel_fragment.get(), lane, &page), "build input");
+        if (metered)
+            metered->beforeImport();
+        const int status = scheduled_count_parallel_offer(run.parallel_fragment.get(), lane, &page);
+        if (metered)
+            metered->imported(arrived);
+        checkParallel(run, status, "build input");
         return OperatorStatus::NEED_INPUT;
     }
 
@@ -647,7 +676,9 @@ ColumnPtr materialize(const BoundFlashOutput & input, const DataTypePtr & type, 
 }
 
 #ifdef TIFORTH_SERVER_ADAPTER
-class ParallelResult final : public SourceOp
+class ParallelResult final
+    : public SourceOp
+    , public TiForthBound::Metered
 {
 public:
     ParallelResult(PipelineExecutorContext & exec, const String & req, Run & run_, size_t lane_)
@@ -656,6 +687,7 @@ public:
         , lane(lane_)
     {
         header = run.aggregate_header;
+        boundary = TiForthBound::boundaryLane(run.ctx, run.bound_executor_id, getName(), lane, log);
     }
 
     String getName() const override { return "TiForthCountConvergentSourceOp"; }
@@ -663,7 +695,9 @@ public:
 
     OperatorStatus readImpl(Block & block) override
     {
+        const TiForthBound::BoundaryLane::Call call(boundary.get());
         CountPage page{};
+        page.boundary = boundary ? boundary->bridge() : nullptr;
         const CountWorkerScope worker(run.parallel_inputs, CountWorker::Result, lane);
         const int status = scheduled_count_parallel_read(run.parallel_fragment.get(), lane, &page);
         if (status == 3)
@@ -675,6 +709,7 @@ public:
         for (size_t slot = 0; slot < page.width; ++slot)
             columns[slot] = materialize(page.columns[slot], header.getByPosition(slot).type, page.rows);
         block = header.cloneWithColumns(std::move(columns));
+        placeResult(boundary.get(), block, page.rows);
         return OperatorStatus::HAS_OUTPUT;
     }
 
@@ -684,7 +719,9 @@ private:
 };
 #endif
 
-class Result final : public SourceOp
+class Result final
+    : public SourceOp
+    , public TiForthBound::Metered
 {
     Run & run;
     size_t key_output = 0;
@@ -696,6 +733,7 @@ public:
     {
         // This native source is the sole owner of the bound result header.
         header = std::move(run.aggregate_header);
+        boundary = TiForthBound::boundaryLane(run.ctx, run.bound_executor_id, getName(), 0, log);
     }
     // Pure column actions preserve ownership. Apply them once to the header,
     // then emit native key and count columns in the resulting physical slots.
@@ -738,7 +776,9 @@ public:
             tracker->setLimit(run.output_pressure_limit);
         }
 #endif
+        const TiForthBound::BoundaryLane::Call call(boundary.get());
         CountPage page{};
+        page.boundary = boundary ? boundary->bridge() : nullptr;
         const int rc = scheduled_count_read(run.fragment.get(), &page);
         if (rc == 3)
         {
@@ -757,6 +797,7 @@ public:
             columns[native_slot] = materialize(page.columns[slot], header.getByPosition(native_slot).type, page.rows);
         }
         block = header.cloneWithColumns(std::move(columns));
+        placeResult(boundary.get(), block, page.rows);
         require(!run.final_source_page, "BP produced a second terminal result page");
         ++run.produced_pages;
         if (page.eof_after)
@@ -783,7 +824,9 @@ struct TransformLane
     std::shared_ptr<Audit> audit = std::make_shared<Audit>();
 };
 
-class AggregateTransform final : public TransformOp
+class AggregateTransform final
+    : public TransformOp
+    , public TiForthBound::Metered
 {
     Run run;
     CountExecution execution;
@@ -793,12 +836,13 @@ public:
     AggregateTransform(
         PipelineExecutorContext & exec, const String & req, const Context & ctx, const Block & result,
         const Names & input, const ColumnNumbers & prehashed_input, TransformLane && lane,
-        CountExecution execution_, bool scalar_)
+        CountExecution execution_, bool scalar_, const String & executor_id, size_t index)
         : TransformOp(exec, req)
         , run(ctx, true, false, 0)
         , execution(execution_)
         , scalar(scalar_)
     {
+        boundary = TiForthBound::boundaryLane(ctx, executor_id, getName(), index, log);
         run.input_names = input;
         run.prehashed_input = prehashed_input;
         run.aggregate_header = result;
@@ -821,9 +865,10 @@ protected:
 
     OperatorStatus transformImpl(Block & block) override
     {
+        const TiForthBound::BoundaryLane::Call call(boundary.get());
         if (block)
         {
-            writeInput(run, std::move(block), !scalar);
+            writeInput(run, std::move(block), !scalar, boundary.get());
             if (scalar)
                 return OperatorStatus::NEED_INPUT;
         }
@@ -847,7 +892,9 @@ protected:
         }
         if (scalar && !scalar_reading)
             return OperatorStatus::NEED_INPUT;
+        const TiForthBound::BoundaryLane::Call call(boundary.get());
         CountPage page{};
+        page.boundary = boundary ? boundary->bridge() : nullptr;
         const auto status = scheduled_count_read(run.fragment.get(), &page);
         if (status == 4)
             return OperatorStatus::NEED_INPUT;
@@ -865,6 +912,7 @@ protected:
         for (size_t slot = 0; slot < page.width; ++slot)
             columns[slot] = materialize(page.columns[slot], header_.getByPosition(slot).type, page.rows);
         block = header_.cloneWithColumns(std::move(columns));
+        placeResult(boundary.get(), block, page.rows);
         if (exec_context.isCancelled())
         {
             block = {};
@@ -1720,7 +1768,9 @@ bool installBuild(
         run->folded_input_projection = projected_key.has_value();
         size_t lane = 0;
         group.transform([&](auto & builder) {
-            builder.setSinkOp(std::make_unique<ParallelBuild>(exec, log->identifier(), *run, lane++));
+            auto sink = std::make_unique<ParallelBuild>(exec, log->identifier(), *run, lane++);
+            TiForthBound::linkLane(builder, *sink);
+            builder.setSinkOp(std::move(sink));
         });
         return true;
     }
@@ -1732,7 +1782,10 @@ bool installBuild(
     require(static_cast<bool>(run->fragment), "missing bound HashAgg");
     run->aggregate = aggregate;
     run->folded_input_projection = projected_key.has_value();
-    group.getCurBuilder(0).setSinkOp(std::make_unique<Build>(exec, log->identifier(), *run));
+    auto & builder = group.getCurBuilder(0);
+    auto sink = std::make_unique<Build>(exec, log->identifier(), *run);
+    TiForthBound::linkLane(builder, *sink);
+    builder.setSinkOp(std::move(sink));
     return true;
 }
 } // namespace
@@ -1886,9 +1939,12 @@ bool bindTransform(
     }
     size_t lane = 0;
     group.transform([&](auto & builder) {
-        builder.appendTransformOp(std::make_unique<AggregateTransform>(exec, log->identifier(), ctx,
-            plan->output, plan->input, plan->prehashed_input, std::move(started.lanes.at(lane++)), execution,
-            plan->groups.empty()));
+        const size_t index = lane++;
+        auto transform = std::make_unique<AggregateTransform>(exec, log->identifier(), ctx,
+            plan->output, plan->input, plan->prehashed_input, std::move(started.lanes.at(index)), execution,
+            plan->groups.empty(), executor_id, index);
+        TiForthBound::linkLane(builder, *transform);
+        builder.appendTransformOp(std::move(transform));
         ++run->pipe_transforms;
     });
     return true;

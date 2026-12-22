@@ -4,6 +4,7 @@
 #include "RouteLog.h"
 
 #include <Common/Exception.h>
+#include <Common/Stopwatch.h>
 #include <DataTypes/DataTypeArray.h>
 #include <DataTypes/DataTypeNullable.h>
 #include <DataTypes/DataTypesNumber.h>
@@ -15,12 +16,15 @@
 #include <Flash/Planner/PhysicalPlanHelper.h>
 #include <Flash/Planner/Plans/PhysicalUnary.h>
 #include <Interpreters/Context.h>
+#include <Poco/JSON/Object.h>
 #include <TiDB/Decode/TypeMapping.h>
 #include <TiDB/Schema/TiDB.h>
+#include <common/logger_useful.h>
 
 #include <bit>
 #include <deque>
 #include <limits>
+#include <sstream>
 
 namespace DB::TiForthBound
 {
@@ -710,6 +714,94 @@ void probeRecord(const String & record)
         std::lock_guard lock(probe->mutex);
         probe->records.push_back(record);
     }
+}
+namespace
+{
+UInt64 coarseClock()
+{
+    return clock_gettime_ns(CLOCK_MONOTONIC_COARSE);
+}
+} // namespace
+BoundaryLane::BoundaryLane(
+    const Context & ctx,
+    const String & plan_id_,
+    const String & op_,
+    size_t lane_,
+    const LoggerPtr & log_)
+    : stmt(ctx.getDAGContext() ? routeStatement(ctx) : ctx.getCurrentQueryId())
+    , plan_id(plan_id_)
+    , op(op_)
+    , lane(lane_)
+    , log(log_)
+    , live(tiflash_boundary_live(), tiflash_boundary_release_live)
+{
+    const auto * probe = receipt_probe.load();
+    exchange.clock = probe && probe->clock ? probe->clock : coarseClock;
+    exchange.live = live.get();
+}
+// The lane's receipt record (plan #190 section 10). Times are ns and sizes
+// bytes. A crossing between adjacent TiForth operators is named round_trip_
+// instead of boundary_; repeat_decimal_ is the bridge's second DECIMAL
+// conversion; materialize_ns is the bridge gathering carried rows before
+// output, TiForth's execution like the native Filter's. tiforth_exec_ns is the
+// operator's time less its boundaries and includes both.
+BoundaryLane::~BoundaryLane()
+{
+    try
+    {
+        const auto minus = [](UInt64 a, UInt64 b) {
+            return a > b ? a - b : 0;
+        };
+        const UInt64 in_ns = minus(in_span, exchange.repeat_ns);
+        const String in = round_trip_in ? "round_trip_in_" : "boundary_in_";
+        const String out = round_trip_out ? "round_trip_out_" : "boundary_out_";
+        Poco::JSON::Object record;
+        const auto set = [&record](const String & key, UInt64 value) {
+            record.set(key, static_cast<Poco::UInt64>(value));
+        };
+        record.set("host", "tiflash");
+        record.set("stmt", stmt);
+        record.set("plan_id", plan_id);
+        record.set("operator", op);
+        set("lane", lane);
+        set("total_ns", total);
+        set(in + "ns", in_ns);
+        set(in + "bridge_ns", minus(exchange.import_ns, exchange.repeat_ns));
+        set(in + "rows", in_rows);
+        set(in + "blocks", in_blocks);
+        set(in + "borrowed_bytes", exchange.borrowed_bytes);
+        set(in + "converted_bytes", in_staged + exchange.converted_bytes);
+        set(out + "ns", out_span);
+        set(out + "bridge_ns", exchange.output_ns);
+        set(out + "rows", out_rows);
+        set(out + "bytes", out_bytes);
+        set("repeat_decimal_ns", exchange.repeat_ns);
+        set("repeat_decimal_bytes", exchange.repeat_bytes);
+        set("materialize_ns", exchange.materialize_ns);
+        set(round_trip_in && round_trip_out ? "round_trip_peak_overlap_bytes" : "boundary_peak_overlap_bytes",
+            tiflash_boundary_peak(live.get()));
+        set("tiforth_exec_ns", minus(total, (round_trip_in ? 0 : in_ns) + (round_trip_out ? 0 : out_span)));
+        std::ostringstream json;
+        record.stringify(json);
+        const auto line = std::move(json).str();
+        if (auto * probe = receipt_probe.load())
+        {
+            std::lock_guard lock(probe->mutex);
+            probe->boundaries.push_back(line);
+        }
+        LOG_INFO(log, "TiForth boundary receipt {}", line);
+    }
+    catch (...)
+    {}
+}
+BoundaryLanePtr boundaryLane(
+    const Context & ctx,
+    const String & plan_id,
+    const String & op,
+    size_t lane,
+    const LoggerPtr & log)
+{
+    return routeReceipt(ctx) ? std::make_unique<BoundaryLane>(ctx, plan_id, op, lane, log) : nullptr;
 }
 bool enabled(const Context & ctx)
 {

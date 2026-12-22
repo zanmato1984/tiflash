@@ -43,6 +43,7 @@ struct CountPage
     size_t rows;
     void * handle;
     bool eof_after;
+    BoundFlashBoundary * boundary; // in: the lane's receipt boundary, or null
 };
 struct CountStats
 {

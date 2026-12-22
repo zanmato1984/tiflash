@@ -18,6 +18,7 @@
 #include <type_traits>
 
 #include "BoundBridge.h"
+#include "Boundary.h"
 
 namespace DB::TiForthBound
 {
@@ -97,8 +98,14 @@ struct NativePage
     Block block;
     void * release_context = nullptr;
     void (*released)(void *) = nullptr;
+    // With the route receipt: this page's host staging, live in its lane's
+    // receipt until the bridge releases the page.
+    std::shared_ptr<const BoundFlashLive> live;
+    size_t staged = 0;
     ~NativePage()
     {
+        if (live)
+            tiflash_boundary_add(live.get(), -static_cast<int64_t>(staged));
         if (released)
             released(release_context);
     }
@@ -115,13 +122,17 @@ struct NativePage
     BoundFlashPage describe(
         const Names & wanted,
         const std::vector<size_t> & prehashed = {},
-        UInt32 (*hash)(StringRef) = nullptr)
+        UInt32 (*hash)(StringRef) = nullptr,
+        BoundaryLane * lane = nullptr)
     {
         const auto n = block.rows();
         for (const auto & name : wanted)
         {
             const auto & f = block.getByName(name);
             auto converted = f.column->convertToFullColumnIfConst();
+            // A constant expanded for the bridge is host staging.
+            if (lane && converted)
+                staged += converted->byteSize();
             const auto & original = dense.emplace_back(converted ? std::move(converted) : f.column);
             const auto * nullable = typeid_cast<const ColumnNullable *>(original.get());
             const auto & col = nullable ? nullable->getNestedColumn() : *original;
@@ -224,8 +235,21 @@ struct NativePage
             else
                 throw std::logic_error("unsupported native bound input carrier " + f.type->getName());
             arrays.push_back(a);
+            if (lane)
+                staged += copy.bytes.size() + copy.offsets.size() * sizeof(int32_t);
         }
-        return {arrays.data(), arrays.size(), n, this, [](void * p) { delete static_cast<NativePage *>(p); }};
+        if (lane)
+        {
+            live = lane->liveBytes();
+            lane->staged(staged, n);
+        }
+        return {
+            arrays.data(),
+            arrays.size(),
+            n,
+            this,
+            [](void * p) { delete static_cast<NativePage *>(p); },
+            lane ? lane->bridge() : nullptr};
     }
     static BoundFlashInteger integerCarrier(TypeIndex type)
     {
