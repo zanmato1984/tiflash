@@ -12,16 +12,31 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+#include <Common/TiFlashException.h>
+#include <Common/TiFlashMetrics.h>
 #include <Core/BlockUtils.h>
 #include <DataTypes/DataTypeString.h>
 #include <Flash/Coprocessor/AggregationInterpreterHelper.h>
+#include <Flash/executeQuery.h>
 #include <Interpreters/Context.h>
 #include <TestUtils/ColumnGenerator.h>
 #include <TestUtils/ExecutorTestUtils.h>
 #include <TestUtils/mockExecutor.h>
 #include <TiDB/Decode/TypeMapping.h>
+#include <ext/scope_guard.h>
 
+#include "../../../../tiforth/native/tiflash-bound/BoundPlan.h"
+
+#include <algorithm>
 #include <array>
+#include <chrono>
+#include <cmath>
+#include <cstdlib>
+#include <future>
+#include <limits>
+#include <numeric>
+#include <set>
+#include <thread>
 
 namespace DB
 {
@@ -49,6 +64,219 @@ class AggExecutorTestRunner : public ExecutorTest
 {
 public:
     ~AggExecutorTestRunner() override = default;
+
+    std::vector<bool> tiforthTestModes() const
+    {
+        if (std::getenv("TIFLASH_TEST_TIFORTH"))
+            return {static_cast<bool>(context.context->getSettingsRef().tiforth_enabled)};
+        return {false, true};
+    }
+
+    // A nullable DECIMAL(10,2) column d with an INT key g, for TiForth's DECIMAL
+    // bindings. The mock column descriptor has no DECIMAL precision: declare
+    // the request's precision with declareDecimal.
+    void addTiForthDecimalTable()
+    {
+        context.addMockTable(
+            {db_name, "tiforth_decimal"},
+            {{"g", TiDB::TP::TypeLong}, {"d", TiDB::TP::TypeNewDecimal}},
+            {toNullableVec<Int32>("g", {1, 1, 2, 2, {}, 3, 3}),
+             createColumn<Nullable<Decimal64>>(
+                 std::make_tuple(10, 2),
+                 {"1.50", "-2.25", {}, "99999999.99", "-99999999.99", {}, {}},
+                 "d")});
+    }
+
+    // Declare DECIMAL(10,2) on the scan and the aggregate the way TiDB does,
+    // matching the stored column.
+    static std::shared_ptr<tipb::DAGRequest> declareDecimal(std::shared_ptr<tipb::DAGRequest> request)
+    {
+        const auto declare = [](tipb::FieldType * type) {
+            if (type->tp() != TiDB::TypeNewDecimal)
+                return;
+            type->set_flen(10);
+            type->set_decimal(2);
+        };
+        auto * aggregation = request->mutable_root_executor()->mutable_aggregation();
+        for (auto & call : *aggregation->mutable_agg_func())
+        {
+            declare(call.mutable_field_type());
+            for (auto & argument : *call.mutable_children())
+                declare(argument.mutable_field_type());
+        }
+        for (auto & key : *aggregation->mutable_group_by())
+            declare(key.mutable_field_type());
+        for (auto & column : *aggregation->mutable_child()->mutable_tbl_scan()->mutable_columns())
+        {
+            if (column.tp() != TiDB::TypeNewDecimal)
+                continue;
+            column.set_columnlen(10);
+            column.set_decimal(2);
+        }
+        return request;
+    }
+
+    // Nullable FLOAT f, DOUBLE d, DATE day and DATETIME(3) dt columns with an
+    // INT key g, for TiForth's MIN/MAX by value: tiforth_values, tiforth_signed_zero
+    // and the empty tiforth_values_empty. The mock scan deals each of n lanes a
+    // contiguous 1/n of the rows, so every tie between -0.0 and 0.0 below sits
+    // within one lane's rows on one and on four lanes, and the first of the two
+    // decides the result whatever order the lanes merge in. The mock column
+    // descriptor has no fsp: declare DATETIME(3) with declareDatetime.
+    void addTiForthValueTables()
+    {
+        using Float32Limits = std::numeric_limits<Float32>;
+        using Float64Limits = std::numeric_limits<Float64>;
+        const MockColumnInfoVec schema{
+            {"g", TiDB::TP::TypeLong},
+            {"f", TiDB::TP::TypeFloat},
+            {"d", TiDB::TP::TypeDouble},
+            {"day", TiDB::TP::TypeDate},
+            {"dt", TiDB::TP::TypeDatetime}};
+        const auto date = [](UInt16 year, UInt8 month, UInt8 day) {
+            return MyDate(year, month, day).toPackedUInt();
+        };
+        const auto millis = [](UInt32 milli) {
+            return MyDateTime(2024, 1, 1, 0, 0, 0, milli * 1000).toPackedUInt();
+        };
+        const auto datetimes = [](const InferredDataVector<Nullable<MyDateTime>> & values) {
+            return createColumn<Nullable<MyDateTime>>(std::make_tuple(3), values, "dt");
+        };
+        const UInt64 zero_date = MyDate(0, 0, 0).toPackedUInt();
+        const UInt64 zero_datetime = MyDateTime(0, 0, 0, 0, 0, 0, 0).toPackedUInt();
+        // Twelve rows, three per lane on four lanes. Group 1 ties 0.0 then
+        // -0.0 in lane 0 and group 2 ties -0.0 then 0.0 in lane 1; group 3
+        // holds the extremes, group 4 only NULLs and group 5 the smallest
+        // magnitudes. The zero date and datetime order below every real one.
+        context.addMockTable(
+            {db_name, "tiforth_values"},
+            schema,
+            {toNullableVec<Int32>("g", {1, 1, 4, 2, 2, 4, 3, 3, 5, 5, 5, 3}),
+             toNullableVec<Float32>(
+                 "f",
+                 {0.0f,
+                  -0.0f,
+                  {},
+                  -0.0f,
+                  0.0f,
+                  {},
+                  Float32Limits::max(),
+                  -Float32Limits::max(),
+                  Float32Limits::denorm_min(),
+                  {},
+                  -Float32Limits::min(),
+                  Float32Limits::min()}),
+             toNullableVec<Float64>(
+                 "d",
+                 {0.0,
+                  -0.0,
+                  {},
+                  -0.0,
+                  0.0,
+                  {},
+                  Float64Limits::max(),
+                  -Float64Limits::max(),
+                  Float64Limits::denorm_min(),
+                  {},
+                  -Float64Limits::min(),
+                  Float64Limits::min()}),
+             toNullableVec<MyDate>(
+                 "day",
+                 {zero_date,
+                  date(2024, 1, 1),
+                  {},
+                  date(1000, 1, 1),
+                  date(9999, 12, 31),
+                  {},
+                  date(2024, 2, 29),
+                  zero_date,
+                  {},
+                  date(2024, 1, 1),
+                  date(1000, 1, 1),
+                  {}}),
+             datetimes(
+                 {millis(1),
+                  millis(0),
+                  {},
+                  zero_datetime,
+                  MyDateTime(9999, 12, 31, 23, 59, 59, 999000).toPackedUInt(),
+                  {},
+                  MyDateTime(1000, 1, 1, 0, 0, 0, 0).toPackedUInt(),
+                  millis(2),
+                  millis(2),
+                  millis(0),
+                  {},
+                  millis(1)})});
+        // Eight rows, two per lane on four lanes: every value of the
+        // ungrouped aggregate is in lane 0, so FLOAT ties -0.0 then 0.0 and
+        // DOUBLE 0.0 then -0.0 there too.
+        context.addMockTable(
+            {db_name, "tiforth_signed_zero"},
+            schema,
+            {toNullableVec<Int32>("g", {1, 1, 2, 2, 2, 2, 2, 2}),
+             toNullableVec<Float32>("f", {-0.0f, 0.0f, {}, {}, {}, {}, {}, {}}),
+             toNullableVec<Float64>("d", {0.0, -0.0, {}, {}, {}, {}, {}, {}}),
+             toNullableVec<MyDate>("day", {date(2024, 1, 1), zero_date, {}, {}, {}, {}, {}, {}}),
+             datetimes({millis(2), millis(1), {}, {}, {}, {}, {}, {}})});
+        context.addMockTable(
+            {db_name, "tiforth_values_empty"},
+            schema,
+            {toNullableVec<Int32>("g", {}),
+             toNullableVec<Float32>("f", {}),
+             toNullableVec<Float64>("d", {}),
+             toNullableVec<MyDate>("day", {}),
+             datetimes({})});
+    }
+
+    // Declare DATETIME(3) on the scan and the aggregate the way TiDB does,
+    // matching the stored column.
+    static std::shared_ptr<tipb::DAGRequest> declareDatetime(std::shared_ptr<tipb::DAGRequest> request)
+    {
+        const auto declare = [](tipb::FieldType * type) {
+            if (type->tp() == TiDB::TypeDatetime)
+                type->set_decimal(3);
+        };
+        auto * aggregation = request->mutable_root_executor()->mutable_aggregation();
+        for (auto & call : *aggregation->mutable_agg_func())
+        {
+            declare(call.mutable_field_type());
+            for (auto & argument : *call.mutable_children())
+                declare(argument.mutable_field_type());
+        }
+        for (auto & key : *aggregation->mutable_group_by())
+            declare(key.mutable_field_type());
+        for (auto & column : *aggregation->mutable_child()->mutable_tbl_scan()->mutable_columns())
+        {
+            if (column.tp() == TiDB::TypeDatetime)
+                column.set_decimal(3);
+        }
+        return request;
+    }
+
+    // Each row of `columns` with every FLOAT or DOUBLE value's sign written
+    // out: the unordered column comparison reads -0.0 as equal to 0.0.
+    static std::multiset<String> signedRows(const ColumnsWithTypeAndName & columns)
+    {
+        std::multiset<String> rows;
+        const size_t size = columns.empty() ? 0 : columns.front().column->size();
+        for (size_t row = 0; row < size; ++row)
+        {
+            String text;
+            for (const auto & column : columns)
+            {
+                const Field value = (*column.column)[row];
+                if (value.getType() == Field::Types::Float64)
+                {
+                    const auto number = value.get<Float64>();
+                    text += fmt::format("{}{} ", std::signbit(number) ? '-' : '+', std::fabs(number));
+                }
+                else
+                    text += value.toString() + " ";
+            }
+            rows.insert(std::move(text));
+        }
+        return rows;
+    }
 
     void initializeContext() override
     {
@@ -1653,11 +1881,488 @@ try
            toNullableVec<Int32>({1, 2}),
            toNullableVec<String>({"a", "b"}),
            toNullableVec<String>({"a", "b"})};
+    // GROUP BY without ORDER BY promises no row order; this case checks the
+    // zero-row blocks a semi join yields at max_block_size=1, not the order of
+    // the hash table that emits the groups.
     WRAP_FOR_TEST_BEGIN
-    ASSERT_COLUMNS_EQ_R(executeStreams(req), expected);
+    ASSERT_COLUMNS_EQ_UR(executeStreams(req), expected);
     WRAP_FOR_TEST_END
 }
 CATCH
+
+TEST_F(AggExecutorTestRunner, TiForthRawCountInFinalMode)
+{
+    auto request = context.scan("test_db", "test_table")
+                       .aggregation({Count(col("s1"))}, {})
+                       .build(context);
+    const DAGRequest dag(request.get());
+    const auto & root = dag.rootExecutor();
+    ASSERT_TRUE(root.has_aggregation());
+    ASSERT_EQ(root.aggregation().agg_func_size(), 1);
+    const auto & count = root.aggregation().agg_func(0);
+    EXPECT_EQ(count.tp(), tipb::Count);
+    EXPECT_EQ(count.aggfuncmode(), tipb::AggFunctionMode::FinalMode);
+    ASSERT_EQ(count.children_size(), 1);
+    EXPECT_EQ(count.children(0).tp(), tipb::ColumnRef);
+    const ColumnsWithTypeAndName expected{toVec<UInt64>({3})};
+    context.context->setSetting("enable_resource_control", Field(UInt64{1}));
+    for (const bool on : tiforthTestModes())
+    {
+        context.context->setSetting("tiforth_enabled", Field(UInt64(on)));
+        context.context->setSetting("tiforth_route_receipt", Field(UInt64{1}));
+        ASSERT_COLUMNS_EQ_R(executeStreams(request, 1), expected);
+    }
+}
+
+TEST_F(AggExecutorTestRunner, TiForthDeclinedBindingRunsNatively)
+try
+{
+    // TiForth binds no DECIMAL grouping key (F22). Native ForceStreaming passes
+    // a MAX through, which TiForth's streaming partial aggregate does not: the
+    // bridge declines the execution phase while constructing the fragment
+    // (F21). With the switch on, each aggregate declines before its route is
+    // committed and runs natively, instead of failing the statement, and its
+    // route record carries the inventory code and the decline.
+    const auto streaming = context.scan(db_name, table_types)
+                               .aggregation(
+                                   {Max(col(types_col_name[5]))},
+                                   {col(types_col_name[4])},
+                                   0,
+                                   std::make_shared<AutoPassThroughSwitcher>(
+                                       true,
+                                       tipb::TiFlashPreAggMode::ForceStreaming))
+                               .build(context);
+    streaming->mutable_root_executor()->mutable_aggregation()->mutable_agg_func(0)->set_aggfuncmode(
+        tipb::AggFunctionMode::Partial1Mode);
+    addTiForthDecimalTable();
+    const std::vector<std::tuple<std::shared_ptr<tipb::DAGRequest>, String, String>> cases{
+        {declareDecimal(
+             context.scan(db_name, "tiforth_decimal").aggregation({Count(col("g"))}, {col("d")}).build(context)),
+         "F22",
+         "tiflash_aggregate_binding: a grouping key without bound native equality"},
+        {streaming,
+         "F21",
+         "tiforth_aggregate_decline: scheduled COUNT: HashAgg: ForceStreaming requires grouped scalar COUNT partial "
+         "rows"},
+    };
+    size_t statement = 0;
+    for (const auto & [request, reason, cause] : cases)
+    {
+        // The stream executor never routes to TiForth.
+        enablePipeline(false);
+        const auto expected = executeStreams(request, 1);
+        enablePipeline(true);
+        for (const bool on : tiforthTestModes())
+        {
+            SCOPED_TRACE(fmt::format("{} switch {}", reason, on));
+            context.context->setSetting("tiforth_enabled", Field(UInt64(on)));
+            context.context->setSetting("tiforth_route_receipt", Field(UInt64{1}));
+            context.context->getClientInfo().current_query_id
+                = fmt::format("AggExecutorTestRunner.TiForthDeclinedBindingRunsNatively.route:{}", ++statement);
+            DAGContext dag(*request, "tiforth_declined_binding", 1);
+            TiFlashTestEnv::setUpTestContext(*context.context, &dag, context.mockStorage(), TestType::EXECUTOR_TEST);
+            Blocks blocks;
+            auto executor = queryExecute(*context.context, /*internal=*/true);
+            executor->execute([&blocks](const Block & block) { blocks.push_back(block); }).verify();
+            // The query's registration lives with its executor and decides the
+            // aggregate's route record (RouteLog.cpp).
+            const auto route = TiForthBound::routeDecision(*context.context, request->root_executor().executor_id());
+            ASSERT_TRUE(route.has_value());
+            EXPECT_EQ(route->enabled, on);
+            EXPECT_EQ(route->native_reason, on ? reason : String{});
+            EXPECT_EQ(route->cause, on ? cause : String{});
+            executor.reset();
+            ASSERT_COLUMNS_EQ_UR(expected, vstackBlocks(std::move(blocks)).getColumnsWithTypeAndName());
+        }
+    }
+}
+CATCH
+
+TEST_F(AggExecutorTestRunner, TiForthDecimalMinMax)
+try
+{
+    // TiForth binds DECIMAL MIN/MAX by value over working words and returns
+    // the argument's native DECIMAL. With the switch on, the aggregate runs on
+    // TiForth (its route is enabled with no native reason or decline) grouped
+    // and ungrouped, in the complete and partial phases, on one or several
+    // build lanes, including NULLs, an all-NULL group and the DECIMAL(10,2)
+    // extremes, and returns the stream executor's result.
+    addTiForthDecimalTable();
+    const auto partial = [](std::shared_ptr<tipb::DAGRequest> request) {
+        for (auto & call : *request->mutable_root_executor()->mutable_aggregation()->mutable_agg_func())
+            call.set_aggfuncmode(tipb::AggFunctionMode::Partial1Mode);
+        return request;
+    };
+    const auto min_max = [&](MockAstVec keys) {
+        return declareDecimal(
+            context.scan(db_name, "tiforth_decimal").aggregation({Max(col("d")), Min(col("d"))}, keys).build(context));
+    };
+    const std::vector<std::pair<String, std::shared_ptr<tipb::DAGRequest>>> cases{
+        {"grouped", min_max({col("g")})},
+        {"ungrouped", min_max({})},
+        {"grouped partial", partial(min_max({col("g")}))},
+        {"ungrouped partial", partial(min_max({}))},
+    };
+    size_t statement = 0;
+    for (const auto & [shape, request] : cases)
+    {
+        // The stream executor never routes to TiForth.
+        enablePipeline(false);
+        const auto expected = executeStreams(request, 1);
+        enablePipeline(true);
+        for (const bool on : tiforthTestModes())
+        {
+            for (const size_t lanes : {1, 4})
+            {
+                SCOPED_TRACE(fmt::format("{} switch {} lanes {}", shape, on, lanes));
+                context.context->setSetting("tiforth_enabled", Field(UInt64(on)));
+                context.context->setSetting("tiforth_route_receipt", Field(UInt64{1}));
+                context.context->getClientInfo().current_query_id
+                    = fmt::format("AggExecutorTestRunner.TiForthDecimalMinMax.route:{}", ++statement);
+                DAGContext dag(*request, "tiforth_decimal_min_max", lanes);
+                TiFlashTestEnv::setUpTestContext(
+                    *context.context,
+                    &dag,
+                    context.mockStorage(),
+                    TestType::EXECUTOR_TEST);
+                Blocks blocks;
+                auto executor = queryExecute(*context.context, /*internal=*/true);
+                executor->execute([&blocks](const Block & block) { blocks.push_back(block); }).verify();
+                const auto route
+                    = TiForthBound::routeDecision(*context.context, request->root_executor().executor_id());
+                ASSERT_TRUE(route.has_value());
+                EXPECT_EQ(route->enabled, on);
+                EXPECT_EQ(route->native_reason, String{});
+                EXPECT_EQ(route->cause, String{});
+                executor.reset();
+                ASSERT_COLUMNS_EQ_UR(expected, vstackBlocks(std::move(blocks)).getColumnsWithTypeAndName());
+            }
+        }
+    }
+}
+CATCH
+
+TEST_F(AggExecutorTestRunner, TiForthValueMinMax)
+try
+{
+    // TiForth binds FLOAT and DOUBLE MIN/MAX in IEEE order and DATE and
+    // DATETIME MIN/MAX by their packed civil words, and like native MIN/MAX it
+    // replaces a value only with a strictly smaller or larger one, so of a tied
+    // -0.0 and 0.0 the first stays. With the switch on, each runs on TiForth
+    // (its route is enabled with no native reason or decline) grouped and
+    // ungrouped, in the complete and partial phases, on one or four build
+    // lanes, and returns the stream executor's result, signed zeros included:
+    // the type's extremes and smallest magnitudes, the zero date and datetime
+    // below real ones, DATETIME(3) values a millisecond apart, the 1000-01-01
+    // and 9999-12-31 23:59:59.999 boundaries, NULLs, an all-NULL group and an
+    // empty input.
+    addTiForthValueTables();
+    const auto partial = [](std::shared_ptr<tipb::DAGRequest> request) {
+        for (auto & call : *request->mutable_root_executor()->mutable_aggregation()->mutable_agg_func())
+            call.set_aggfuncmode(tipb::AggFunctionMode::Partial1Mode);
+        return request;
+    };
+    std::vector<std::pair<String, std::shared_ptr<tipb::DAGRequest>>> cases;
+    for (const String table : {"tiforth_values", "tiforth_signed_zero", "tiforth_values_empty"})
+    {
+        for (const String value : {"f", "d", "day", "dt"})
+        {
+            for (const bool grouped : {true, false})
+            {
+                const auto min_max = [&] {
+                    return declareDatetime(context.scan(db_name, table)
+                                               .aggregation(
+                                                   {Max(col(value)), Min(col(value))},
+                                                   grouped ? MockAstVec{col("g")} : MockAstVec{})
+                                               .build(context));
+                };
+                const auto shape = fmt::format("{} {} {}", table, value, grouped ? "grouped" : "ungrouped");
+                cases.emplace_back(shape, min_max());
+                cases.emplace_back(shape + " partial", partial(min_max()));
+            }
+        }
+    }
+    size_t statement = 0;
+    for (const auto & [shape, request] : cases)
+    {
+        // The stream executor never routes to TiForth.
+        enablePipeline(false);
+        const auto expected = executeStreams(request, 1);
+        enablePipeline(true);
+        for (const bool on : tiforthTestModes())
+        {
+            for (const size_t lanes : {1, 4})
+            {
+                SCOPED_TRACE(fmt::format("{} switch {} lanes {}", shape, on, lanes));
+                context.context->setSetting("tiforth_enabled", Field(UInt64(on)));
+                context.context->setSetting("tiforth_route_receipt", Field(UInt64{1}));
+                context.context->getClientInfo().current_query_id
+                    = fmt::format("AggExecutorTestRunner.TiForthValueMinMax.route:{}", ++statement);
+                DAGContext dag(*request, "tiforth_value_min_max", lanes);
+                TiFlashTestEnv::setUpTestContext(
+                    *context.context,
+                    &dag,
+                    context.mockStorage(),
+                    TestType::EXECUTOR_TEST);
+                Blocks blocks;
+                auto executor = queryExecute(*context.context, /*internal=*/true);
+                executor->execute([&blocks](const Block & block) { blocks.push_back(block); }).verify();
+                const auto route
+                    = TiForthBound::routeDecision(*context.context, request->root_executor().executor_id());
+                ASSERT_TRUE(route.has_value());
+                EXPECT_EQ(route->enabled, on);
+                EXPECT_EQ(route->native_reason, String{});
+                EXPECT_EQ(route->cause, String{});
+                executor.reset();
+                const auto actual = vstackBlocks(std::move(blocks)).getColumnsWithTypeAndName();
+                ASSERT_COLUMNS_EQ_UR(expected, actual);
+                EXPECT_EQ(signedRows(expected), signedRows(actual));
+            }
+        }
+    }
+}
+CATCH
+
+// Under any memory limit, a TiForth GROUP BY either completes or fails with
+// TiFlash's own memory-limit error, wherever the quota refuses: in the hash
+// table, in a grouping key's encoding or in an aggregate state. A refusal
+// TiForth wraps in another error is still the host's refusal, never an
+// internal error.
+TEST_F(AggExecutorTestRunner, TiForthQuotaRefusalIsTheMemoryLimitError)
+try
+{
+    if (std::getenv("TIFLASH_TEST_TIFORTH") && !context.context->getSettingsRef().tiforth_enabled)
+        return;
+    std::vector<String> keys;
+    for (size_t key = 0; key < 512; ++key)
+        keys.push_back(fmt::format("{:064}", key));
+    context.addMockTable(
+        {"test_db", "tiforth_quota_keys"},
+        {{"k", TiDB::TP::TypeString, false}},
+        {toVec<String>("k", keys)});
+    const auto request = context.scan("test_db", "tiforth_quota_keys")
+                             .aggregation({Count(lit(Field(UInt64{1})))}, {col("k")})
+                             .build(context);
+    SCOPE_EXIT({ context.context->setSetting("max_memory_usage", Field(UInt64{0})); });
+    size_t statement = 0;
+    for (const size_t lanes : {1, 4})
+    {
+        size_t refused = 0, completed = 0;
+        for (UInt64 limit = 4096; limit <= (UInt64{64} << 20); limit *= 2)
+        {
+            SCOPED_TRACE(fmt::format("lanes {} limit {}", lanes, limit));
+            context.context->setSetting("tiforth_enabled", Field(UInt64{1}));
+            context.context->setSetting("tiforth_route_receipt", Field(UInt64{1}));
+            context.context->setSetting("max_memory_usage", Field(limit));
+            context.context->getClientInfo().current_query_id
+                = fmt::format("AggExecutorTestRunner.TiForthQuotaRefusalIsTheMemoryLimitError:{}", ++statement);
+            DAGContext dag(*request, "tiforth_quota_refusal", lanes);
+            TiFlashTestEnv::setUpTestContext(*context.context, &dag, context.mockStorage(), TestType::EXECUTOR_TEST);
+            try
+            {
+                size_t rows = 0;
+                auto executor = queryExecute(*context.context, /*internal=*/true);
+                executor->execute([&rows](const Block & block) { rows += block.rows(); }).verify();
+                // The route is registered with the query, which the executor holds.
+                const auto route
+                    = TiForthBound::routeDecision(*context.context, request->root_executor().executor_id());
+                executor.reset();
+                EXPECT_EQ(rows, keys.size());
+                EXPECT_TRUE(route.has_value() && route->enabled);
+                ++completed;
+            }
+            catch (const TiFlashException & e)
+            {
+                EXPECT_TRUE(e.getError().is(Errors::Coprocessor::MemoryLimitExceeded)) << e.displayText();
+                ++refused;
+            }
+            catch (const Exception & e)
+            {
+                ADD_FAILURE() << "not the memory-limit error: " << e.displayText();
+            }
+            catch (const std::exception & e)
+            {
+                ADD_FAILURE() << "not the memory-limit error: " << e.what();
+            }
+        }
+        EXPECT_GT(refused, 0);
+        EXPECT_GT(completed, 0);
+    }
+}
+CATCH
+
+TEST_F(AggExecutorTestRunner, TiForthConcurrentCounts)
+{
+    auto all = context.scan("test_db", "test_table")
+                   .aggregation({Count(lit(Field(UInt64{1})))}, {})
+                   .build(context);
+    auto nulls = context.scan("test_db", "test_table")
+                     .aggregation({Count(lit(Field()))}, {})
+                     .build(context);
+
+    for (const bool on : tiforthTestModes())
+    {
+        DAGContext first_dag(*all, "tiforth-count-all", 1);
+        DAGContext second_dag(*nulls, "tiforth-count-nulls", 1);
+        Context first = *context.context;
+        Context second = *context.context;
+        const auto setup = [&](Context & query, DAGContext & dag, const char * id) {
+            query.getClientInfo().current_query_id.clear();
+            query.setCurrentQueryId(id);
+            query.setSetting("enable_resource_control", Field(UInt64{1}));
+            query.setSetting("tiforth_enabled", Field(UInt64(on)));
+            query.setSetting("tiforth_route_receipt", Field(UInt64{1}));
+            TiFlashTestEnv::setUpTestContext(query, &dag, context.mockStorage(), TestType::EXECUTOR_TEST);
+        };
+        setup(first, first_dag, "tiforth-count-all");
+        setup(second, second_dag, "tiforth-count-nulls");
+        // Both query registrations are alive before either executor runs.
+        auto first_executor = queryExecute(first, true);
+        auto second_executor = queryExecute(second, true);
+        const auto count = [](QueryExecutor & executor) {
+            size_t rows = 0;
+            UInt64 value = 0;
+            executor.execute([&](const Block & block) {
+                rows += block.rows();
+                for (size_t i = 0; i < block.rows(); ++i)
+                    value += block.getByPosition(0).column->getUInt(i);
+            }).verify();
+            return std::pair{rows, value};
+        };
+        auto first_result = std::async(std::launch::async, count, std::ref(*first_executor));
+        auto second_result = std::async(std::launch::async, count, std::ref(*second_executor));
+        EXPECT_EQ(first_result.get(), (std::pair<size_t, UInt64>{1, 3}));
+        EXPECT_EQ(second_result.get(), (std::pair<size_t, UInt64>{1, 0}));
+    }
+}
+
+TEST_F(AggExecutorTestRunner, TiForthBlockingCountBuildLanes)
+{
+    context.addMockTable(
+        {"test_db", "count_lanes"},
+        {{"k", TiDB::TP::TypeLongLong, false}},
+        {toVec<Int64>("k", {2, 8, 2, -1, 8, 2, 8, -1})});
+    context.addMockTable(
+        {"test_db", "count_empty_lanes"},
+        {{"k", TiDB::TP::TypeLongLong, false}},
+        {toVec<Int64>("k", {})});
+    auto grouped
+        = context.scan("test_db", "count_lanes").aggregation({Count(lit(Field(UInt64{1})))}, {col("k")}).build(context);
+    auto empty_grouped = context.scan("test_db", "count_empty_lanes")
+                             .aggregation({Count(lit(Field(UInt64{1})))}, {col("k")})
+                             .build(context);
+    auto empty_scalar
+        = context.scan("test_db", "count_empty_lanes").aggregation({Count(lit(Field(UInt64{1})))}, {}).build(context);
+    using Rows = std::vector<std::pair<Int64, UInt64>>;
+    const auto run = [&](tipb::DAGRequest & request, bool keyed, bool on, UInt64 lanes, const char * shape) {
+        const auto id = fmt::format("tiforth-count-{}-{}", shape, lanes);
+        DAGContext dag(request, id, lanes);
+        Context query = *context.context;
+        query.getClientInfo().current_query_id.clear();
+        query.setCurrentQueryId(id);
+        query.setSetting("enable_resource_control", Field(UInt64{1}));
+        query.setSetting("tiforth_enabled", Field(UInt64(on)));
+        query.setSetting("tiforth_route_receipt", Field(UInt64{1}));
+        TiFlashTestEnv::setUpTestContext(query, &dag, context.mockStorage(), TestType::EXECUTOR_TEST);
+        auto executor = queryExecute(query, true);
+        Rows rows;
+        executor
+            ->execute([&](const Block & block) {
+                for (size_t row = 0; row < block.rows(); ++row)
+                {
+                    const auto key = keyed ? block.getByPosition(1).column->getInt(row) : 0;
+                    rows.emplace_back(key, block.getByPosition(0).column->getUInt(row));
+                }
+            })
+            .verify();
+        std::sort(rows.begin(), rows.end());
+        return rows;
+    };
+    for (const bool on : tiforthTestModes())
+    {
+        for (const UInt64 lanes : {1, 2, 4})
+        {
+            SCOPED_TRACE(fmt::format("switch {}, lanes {}", on, lanes));
+            EXPECT_EQ(run(*grouped, true, on, lanes, "grouped"), (Rows{{-1, 2}, {2, 3}, {8, 3}}));
+            EXPECT_TRUE(run(*empty_grouped, true, on, lanes, "empty-grouped").empty());
+            EXPECT_EQ(run(*empty_scalar, false, on, lanes, "empty-scalar"), (Rows{{0, 0}}));
+        }
+    }
+}
+
+TEST_F(AggExecutorTestRunner, TiForthBlockingCountBackpressureAndCancel)
+{
+    // This fixture waits for backpressure from the TiForth COUNT result source.
+    if (std::getenv("TIFLASH_TEST_TIFORTH") && !context.context->getSettingsRef().tiforth_enabled)
+        return;
+
+    std::vector<Int64> keys(512);
+    std::iota(keys.begin(), keys.end(), Int64{0});
+    context.addMockTable(
+        {"test_db", "count_backpressure"},
+        {{"k", TiDB::TP::TypeLongLong, false}},
+        {toVec<Int64>("k", keys)});
+    auto request = context.scan("test_db", "count_backpressure")
+                       .aggregation({Count(lit(Field(UInt64{1})))}, {col("k")})
+                       .build(context);
+
+    for (const UInt64 lanes : {2, 4})
+    {
+        for (const bool cancel : {false, true})
+        {
+            SCOPED_TRACE(fmt::format("lanes {}, cancel {}", lanes, cancel));
+            const auto id = fmt::format("tiforth-count-backpressure-{}-{}", lanes, cancel);
+            DAGContext dag(*request, id, lanes);
+            Context query = *context.context;
+            query.getClientInfo().current_query_id.clear();
+            query.setCurrentQueryId(id);
+            query.setSetting("enable_resource_control", Field(UInt64{1}));
+            query.setSetting("tiforth_enabled", Field(UInt64{1}));
+            query.setSetting("tiforth_route_receipt", Field(UInt64{1}));
+            query.setSetting("max_block_size", Field(UInt64{4}));
+            TiFlashTestEnv::setUpTestContext(query, &dag, context.mockStorage(), TestType::EXECUTOR_TEST);
+
+            auto executor = queryExecute(query, true);
+            auto & waiting = GET_METRIC(tiflash_pipeline_wait_on_notify_tasks, type_wait_on_result_queue_write);
+            const auto before = waiting.Value();
+            std::vector<Int64> observed_keys;
+            size_t blocks = 0;
+            bool saw_backpressure = false;
+            executor
+                ->execute([&](const Block & block) {
+                    ++blocks;
+                    if (blocks == 1)
+                    {
+                        // Keep the consumer on its first page until a producer actually parks on the result queue.
+                        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+                        while (waiting.Value() <= before && std::chrono::steady_clock::now() < deadline)
+                            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+                        saw_backpressure = waiting.Value() > before;
+                        if (cancel)
+                        {
+                            executor->cancel();
+                            return;
+                        }
+                    }
+                    for (size_t row = 0; row < block.rows(); ++row)
+                    {
+                        EXPECT_EQ(block.getByPosition(0).column->getUInt(row), 1);
+                        observed_keys.push_back(block.getByPosition(1).column->getInt(row));
+                    }
+                })
+                .verify();
+            EXPECT_TRUE(saw_backpressure);
+            EXPECT_EQ(waiting.Value(), before);
+            if (cancel)
+                EXPECT_EQ(blocks, 1);
+            else
+            {
+                std::sort(observed_keys.begin(), observed_keys.end());
+                EXPECT_EQ(observed_keys, keys);
+            }
+        }
+    }
+}
 
 #undef WRAP_FOR_AGG_FAILPOINTS_START
 #undef WRAP_FOR_AGG_FAILPOINTS_END
