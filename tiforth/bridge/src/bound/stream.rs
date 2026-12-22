@@ -805,6 +805,130 @@ mod tests {
         0
     }
 
+    const DECLARED_VALUE: [LogicalField<'static>; 1] = [LogicalField {
+        id: 0,
+        name: "0",
+        sql_type: tiforth_functions::scalar::BIGINT,
+        nullable: false,
+    }];
+
+    fn receive_physical_null(
+        memory: HostMemory,
+        build: impl FnOnce(LogicalSchema<'_>, HostMemory) -> SharedPipeOp<TiForthTypes>,
+        output_nullable: Option<bool>,
+        written: &mut Rows,
+    ) -> Result<(), Failure> {
+        let schema = Arc::new(Schema::new(vec![Field::new("0", DataType::Int64, false)]));
+        let logical = LogicalSchema::new(&DECLARED_VALUE).unwrap();
+        let declared = match output_nullable {
+            None => Declared::Input(schema.clone()),
+            Some(nullable) => Declared::Outputs(arrays::DeclaredOutput::new(vec![nullable])),
+        };
+        let run = Run::assemble(
+            build(logical, memory.clone()),
+            declared,
+            None,
+            memory,
+            vec![HostLane {
+                memory: FlashMemory::system(),
+                sink: Sink {
+                    state: std::ptr::from_mut(written).cast(),
+                    write: record,
+                    ..Sink::DETACHED
+                },
+            }],
+            schema,
+            vec![0],
+        )?;
+        let values = [7, 99];
+        let nulls = [0, 1];
+        let column = arrays::testing::bigints(&values, Some(&nulls));
+        run.push(0, Some(arrays::testing::page(&[column], values.len())))?;
+        run.push(0, None)?;
+        Ok(())
+    }
+
+    #[test]
+    fn selection_filters_a_physical_null_before_native_receipt() {
+        use tiforth_functions::scalar::{BIGINT, Scalar, ScalarFunction};
+
+        let memory = HostMemory::new(Arc::new(LaneMemory::default()));
+        let mut written = Rows::new();
+        receive_physical_null(
+            memory,
+            |logical, memory| {
+                let predicate = BoundExpression::call(
+                    ScalarFunction::GtI64,
+                    [
+                        BoundExpression::column(0, logical).unwrap(),
+                        BoundExpression::literal(BIGINT, Scalar::I64(Some(0))).unwrap(),
+                    ],
+                )
+                .unwrap();
+                let plan = SelectionPlan::compile(&[predicate], logical).unwrap();
+                Operator::Selection(plan)
+                    .instance(memory, ExpressionConfig::default(), 1)
+                    .unwrap()
+            },
+            None,
+            &mut written,
+        )
+        .unwrap();
+        assert_eq!(written, [values(&[7])]);
+    }
+
+    #[test]
+    fn projection_evaluates_a_physical_null_before_native_receipt() {
+        use tiforth_functions::scalar::{BIGINT, Scalar, ScalarFunction};
+
+        let build = |logical, memory: HostMemory| {
+            let expression = BoundExpression::call(
+                ScalarFunction::PlusInt,
+                [
+                    BoundExpression::column(0, logical).unwrap(),
+                    BoundExpression::literal(BIGINT, Scalar::I64(Some(1))).unwrap(),
+                ],
+            )
+            .unwrap();
+            let projection = Projection::build_bound(
+                &[("answer".to_owned(), expression)],
+                logical,
+                memory.clone(),
+                0,
+            )
+            .unwrap();
+            Operator::Projection(Box::new(projection))
+                .instance(memory, ExpressionConfig::default(), 1)
+                .unwrap()
+        };
+        let memory = HostMemory::new(Arc::new(LaneMemory::default()));
+        let mut written = Rows::new();
+        let failure = receive_physical_null(memory.clone(), build, Some(false), &mut written)
+            .expect_err("NULL cannot reach a NOT NULL output");
+        assert!(failure.text.contains("NullabilityViolation"), "{failure:?}");
+        assert!(written.is_empty());
+
+        receive_physical_null(memory, build, Some(true), &mut written).unwrap();
+        assert_eq!(
+            written,
+            [vec![Some(arrow_buffer::i256::from_i128(8)), None]]
+        );
+    }
+
+    #[test]
+    fn limit_can_stop_before_a_physical_null_reaches_the_host() {
+        let memory = HostMemory::new(Arc::new(LaneMemory::default()));
+        let mut written = Rows::new();
+        receive_physical_null(
+            memory,
+            |_, _| Arc::new(tiforth_operator::limit::Limit::new(0, 1)),
+            None,
+            &mut written,
+        )
+        .unwrap();
+        assert_eq!(written, [values(&[7])]);
+    }
+
     fn failing_run(ahead: usize, written: &mut [&mut Rows]) -> Run {
         let schema = Arc::new(Schema::new(vec![Field::new("0", DataType::Int64, true)]));
         let memory = HostMemory::new(Arc::new(LaneMemory::default()));
