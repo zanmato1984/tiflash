@@ -645,20 +645,8 @@ public:
 protected:
     ExecTaskStatus executeImpl() override
     {
-        if (TiForthBound::routeReceipt(run.ctx))
-        {
-            Poco::JSON::Object record;
-            record.set("host", "tiflash");
-            record.set("stmt", TiForthBound::routeStatement(run.ctx));
-            record.set("plan_id", run.bound_executor_id);
-            record.set("operator", "Aggregation");
-            record.set("engine", "tiforth");
-            record.set("switch", "on");
-            std::ostringstream line;
-            record.stringify(line);
-            TiForthBound::probeRecord(line.str());
-            LOG_INFO(run.ctx.getDAGContext()->log, "TiForth executor route {}", line.str());
-        }
+        // Build and convergence record the original aggregation's route.
+        // The merge task is a phase of that same fragment.
         const CountWorkerScope worker(run.parallel_inputs, CountWorker::Merge, partition);
         checkParallel(run, scheduled_count_parallel_merge(run.parallel_fragment.get(), partition), "merge");
         return ExecTaskStatus::FINISHED;
