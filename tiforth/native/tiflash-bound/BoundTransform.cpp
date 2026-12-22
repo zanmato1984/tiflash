@@ -69,6 +69,7 @@ public:
         ++audit.started;
     }
     String getName() const override { return "TiForthBoundExpressionTransformOp"; }
+    void operatePrefixImpl() override { recordOpen(); }
     void transformHeaderImpl(Block & b) override { b = result; }
     OperatorStatus tryOutputImpl(Block & block) override
     {

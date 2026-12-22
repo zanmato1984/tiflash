@@ -2,7 +2,6 @@
 
 #include <Common/Logger.h>
 #include <Flash/Coprocessor/DAGContext.h>
-#include <Flash/Pipeline/Exec/PipelineExecBuilder.h>
 #include <Flash/Planner/PhysicalPlanNode.h>
 #include <Flash/Planner/Plans/PhysicalMockTableScan.h>
 #include <Flash/Planner/Plans/PhysicalTableScan.h>
@@ -77,8 +76,8 @@ bool join(PlanType type)
 }
 
 void addRecord(
-    RouteRecords & records,
-    const Operator & executor,
+    BoundaryLane * boundary,
+    const LoggerPtr & log,
     const String & stmt,
     const String & id,
     const String & name,
@@ -100,38 +99,21 @@ void addRecord(
         record.set("cause", cause);
     std::ostringstream json;
     record.stringify(json);
-    records.add(executor, std::move(json).str());
+    auto line = std::move(json).str();
+    if (boundary)
+        boundary->addOpenRecord(std::move(line));
+    else
+    {
+        probeRecord(line);
+        LOG_INFO(log, "TiForth executor route {}", line);
+    }
 }
 } // namespace
-
-void RouteRecordsDeleter::operator()(RouteRecords * records) const noexcept
-{ delete records; }
-
-RouteRecords::RouteRecords(LoggerPtr log_)
-    : log(std::move(log_))
-{}
-
-void RouteRecords::add(const Operator & executor, String line)
-{ records[&executor].push_back(std::move(line)); }
-
-void RouteRecords::opened(const Operator & executor) const
-{
-    if (const auto entry = records.find(&executor); entry != records.end())
-        for (const auto & line : entry->second)
-        {
-            probeRecord(line);
-            LOG_INFO(log, "TiForth executor route {}", line);
-        }
-}
 
 bool isTiForthExecutor(const Operator & executor)
 { return dynamic_cast<const Metered *>(&executor) != nullptr; }
 
-void recordRoute(
-    const Context & ctx,
-    const PhysicalPlanNode & plan,
-    const Operator & executor,
-    PipelineExecBuilder & lane)
+void recordRoute(const Context & ctx, const PhysicalPlanNode & plan, Operator & executor)
 {
     const auto type = plan.tp();
     // Host-generated final projections reuse their child's executor ID.
@@ -142,20 +124,21 @@ void recordRoute(
     const auto route = routeDecision(ctx, id);
     if (!route)
         return;
-    if (!lane.route_records)
-        lane.route_records.reset(new RouteRecords(ctx.getDAGContext()->log));
-    auto & records = *lane.route_records;
+    const auto & log = ctx.getDAGContext()->log;
+    auto * metered = dynamic_cast<Metered *>(&executor);
+    auto * boundary = metered ? metered->boundary.get() : nullptr;
+    RUNTIME_CHECK(!metered || boundary);
     const auto stmt = routeStatement(ctx);
     const bool on = route->enabled;
     const String name = aggregation(type) ? "Aggregation" : join(type) ? "Join" : type.toString();
     if (hostOperator(type))
-        addRecord(records, executor, stmt, id, name, on, "host");
-    else if (isTiForthExecutor(executor))
-        addRecord(records, executor, stmt, id, name, on, "tiforth");
+        addRecord(boundary, log, stmt, id, name, on, "host");
+    else if (metered)
+        addRecord(boundary, log, stmt, id, name, on, "tiforth");
     else
         addRecord(
-            records,
-            executor,
+            boundary,
+            log,
             stmt,
             id,
             name,
@@ -170,8 +153,8 @@ void recordRoute(
     // separate from the retained storage read.
     if (const auto * scan = dynamic_cast<const PhysicalTableScan *>(&plan); scan && scan->hasFilterConditions())
         addRecord(
-            records,
-            executor,
+            boundary,
+            log,
             stmt,
             scan->getFilterConditionsId(),
             "Filter",
@@ -180,8 +163,8 @@ void recordRoute(
             on ? "F03" : "switch_off");
     if (const auto * scan = dynamic_cast<const PhysicalMockTableScan *>(&plan); scan && scan->hasFilterConditions())
         addRecord(
-            records,
-            executor,
+            boundary,
+            log,
             stmt,
             scan->getFilterConditionsId(),
             "Filter",

@@ -20,16 +20,6 @@
 
 namespace DB
 {
-namespace TiForthBound
-{
-class RouteRecords;
-struct RouteRecordsDeleter
-{
-    void operator()(RouteRecords *) const noexcept;
-};
-using RouteRecordsPtr = std::unique_ptr<RouteRecords, RouteRecordsDeleter>;
-} // namespace TiForthBound
-
 // The executor for push model operator.
 // A pipeline will generate multiple pipeline_execs.
 // data flow: source --> transform --> .. --> transform --> sink
@@ -40,9 +30,7 @@ public:
         SourceOpPtr && source_op_,
         TransformOps && transform_ops_,
         SinkOpPtr && sink_op_,
-        bool has_pipeline_breaker_wait_time_,
-        TiForthBound::RouteRecordsPtr route_records_ = {});
-    ~PipelineExec();
+        bool has_pipeline_breaker_wait_time_);
 
     void executePrefix();
     void executeSuffix();
@@ -58,9 +46,6 @@ public:
     void finalizeProfileInfo(UInt64 queuing_time, UInt64 pipeline_breaker_wait_time);
 
 private:
-    template <typename Open>
-    void executePrefixImpl(Open open);
-
     inline OperatorStatus executeImpl();
 
     inline OperatorStatus executeIOImpl();
@@ -94,7 +79,6 @@ private:
     SourceOpPtr source_op;
     TransformOps transform_ops;
     SinkOpPtr sink_op;
-    TiForthBound::RouteRecordsPtr route_records;
     bool has_pipeline_breaker_wait_time = false;
     bool source_prefix_executed = false;
 

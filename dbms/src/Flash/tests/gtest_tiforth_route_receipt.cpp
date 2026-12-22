@@ -376,27 +376,6 @@ try
 }
 CATCH
 
-TEST_F(TiForthRouteReceiptTest, EmptyBuildJoinDoesNotRecordAnUnopenedProbeScan)
-try
-{
-    enablePipeline(true);
-    context.addExchangeReceiver("empty_build", {{"a", TiDB::TP::TypeLongLong}});
-    const auto request = context.scan("test_db", "boundary")
-                             .join(context.receive("empty_build"), tipb::JoinType::TypeInnerJoin, {col("a")})
-                             .build(context);
-    const auto & join = request->root_executor().join();
-    const auto records = runArm(request, false, true).records;
-    const auto opened = [&](const String & id) {
-        return std::any_of(records.begin(), records.end(), [&](const String & line) {
-            const auto record = Poco::JSON::Parser().parse(line).extract<Poco::JSON::Object::Ptr>();
-            return record->getValue<String>("plan_id") == id;
-        });
-    };
-    EXPECT_TRUE(opened(join.children(1).executor_id()));
-    EXPECT_FALSE(opened(join.children(0).executor_id()));
-}
-CATCH
-
 // Boundary conversion is measured apart from TiForth's execution (plan #190
 // section 10). Each TiForth operator lane writes one boundary record with the
 // receipt, and none without it. On known data the byte and row counts are

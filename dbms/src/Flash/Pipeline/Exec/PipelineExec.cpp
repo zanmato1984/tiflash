@@ -19,8 +19,6 @@
 #include <Operators/OperatorHelper.h>
 #include <common/logger_useful.h>
 
-#include "tiflash-bound/RouteLog.h"
-
 namespace DB
 {
 namespace FailPoints
@@ -81,46 +79,30 @@ PipelineExec::PipelineExec(
     SourceOpPtr && source_op_,
     TransformOps && transform_ops_,
     SinkOpPtr && sink_op_,
-    bool has_pipeline_breaker_wait_time_,
-    TiForthBound::RouteRecordsPtr route_records_)
+    bool has_pipeline_breaker_wait_time_)
     : source_op(std::move(source_op_))
     , transform_ops(std::move(transform_ops_))
     , sink_op(std::move(sink_op_))
-    , route_records(std::move(route_records_))
     , has_pipeline_breaker_wait_time(has_pipeline_breaker_wait_time_)
 {
     FAIL_POINT_TRIGGER_EXCEPTION(FailPoints::random_pipeline_model_execute_prefix_failpoint);
 }
 
-PipelineExec::~PipelineExec() = default;
-
-template <typename Open>
-void PipelineExec::executePrefixImpl(Open open)
+void PipelineExec::executePrefix()
 {
-    open(*sink_op);
+    sink_op->operatePrefix();
     bool skip_source = false;
     for (auto it = transform_ops.rbegin(); it != transform_ops.rend(); ++it) // NOLINT(modernize-loop-convert)
     {
-        open(**it);
+        (*it)->operatePrefix();
         skip_source |= (*it)->shouldSkipSource();
     }
     if (!skip_source)
     {
-        open(*source_op);
+        source_op->operatePrefix();
         source_prefix_executed = true;
     }
     FAIL_POINT_TRIGGER_EXCEPTION(FailPoints::random_pipeline_model_execute_prefix_failpoint);
-}
-
-void PipelineExec::executePrefix()
-{
-    if (route_records)
-        executePrefixImpl([this](Operator & op) {
-            op.operatePrefix();
-            route_records->opened(op);
-        });
-    else
-        executePrefixImpl([](Operator & op) { op.operatePrefix(); });
 }
 
 void PipelineExec::executeSuffix()

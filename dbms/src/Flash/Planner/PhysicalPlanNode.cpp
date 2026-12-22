@@ -150,7 +150,7 @@ void PhysicalPlanNode::buildPipelineExecGroup(
     buildPipelineExecGroupImpl(exec_context, group_builder, context, concurrency);
     size_t index = 0;
     if (receipt)
-        group_builder.transform([&](PipelineExecBuilder & lane) {
+        group_builder.transform([&](const PipelineExecBuilder & lane) {
             const auto previous = index < before.size() ? before[index] : Lane{};
             ++index;
             Operator * selected = lane.source_op.get() != previous.source ? lane.source_op.get() : nullptr;
@@ -164,7 +164,7 @@ void PhysicalPlanNode::buildPipelineExecGroup(
             if (lane.sink_op && lane.sink_op.get() != previous.sink)
                 prefer(lane.sink_op.get());
             if (selected)
-                TiForthBound::recordRoute(context, *this, *selected, lane);
+                TiForthBound::recordRoute(context, *this, *selected);
         });
     if (is_tidb_operator)
         context.getDAGContext()->addOperatorProfileInfos(executor_id, group_builder.getCurProfileInfos());

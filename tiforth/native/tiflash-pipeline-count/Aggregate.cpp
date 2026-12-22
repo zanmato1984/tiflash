@@ -317,6 +317,7 @@ public:
         boundary = TiForthBound::boundaryLane(run.ctx, run.bound_executor_id, getName(), 0, log);
     }
     String getName() const override { return "TiForthCountBuildSinkOp"; }
+    void operatePrefixImpl() override { recordOpen(); }
     OperatorStatus writeImpl(Block && block) override
     {
         const TiForthBound::BoundaryLane::Call call(boundary.get());
@@ -554,6 +555,7 @@ public:
     }
 
     String getName() const override { return "TiForthCountBuildSinkOp"; }
+    void operatePrefixImpl() override { recordOpen(); }
 
     OperatorStatus writeImpl(Block && block) override
     {
@@ -732,6 +734,7 @@ public:
     }
 
     String getName() const override { return "TiForthCountConvergentSourceOp"; }
+    void operatePrefixImpl() override { recordOpen(); }
 
     OperatorStatus readImpl(Block & block) override
     {
@@ -803,6 +806,7 @@ public:
         return true;
     }
     String getName() const override { return "TiForthCountConvergentSourceOp"; }
+    void operatePrefixImpl() override { recordOpen(); }
     OperatorStatus readImpl(Block & block) override
     {
 #ifdef TIFORTH_COUNT_GTEST_ACCOUNT
@@ -888,6 +892,8 @@ public:
         run.audit = std::move(lane.audit);
         run.fragment = std::move(lane.fragment);
     }
+
+    void operatePrefixImpl() override { recordOpen(); }
 
     String getName() const override
     {
