@@ -94,14 +94,9 @@ PipelineExec::PipelineExec(
 
 PipelineExec::~PipelineExec() = default;
 
-template <bool record_routes>
-void PipelineExec::executePrefixImpl()
+template <typename Open>
+void PipelineExec::executePrefixImpl(Open open)
 {
-    const auto open = [this](Operator & op) {
-        op.operatePrefix();
-        if constexpr (record_routes)
-            route_records->opened(op);
-    };
     open(*sink_op);
     bool skip_source = false;
     for (auto it = transform_ops.rbegin(); it != transform_ops.rend(); ++it) // NOLINT(modernize-loop-convert)
@@ -120,9 +115,12 @@ void PipelineExec::executePrefixImpl()
 void PipelineExec::executePrefix()
 {
     if (route_records)
-        executePrefixImpl<true>();
+        executePrefixImpl([this](Operator & op) {
+            op.operatePrefix();
+            route_records->opened(op);
+        });
     else
-        executePrefixImpl<false>();
+        executePrefixImpl([](Operator & op) { op.operatePrefix(); });
 }
 
 void PipelineExec::executeSuffix()

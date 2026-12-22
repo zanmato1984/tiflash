@@ -58,8 +58,8 @@ public:
     void finalizeProfileInfo(UInt64 queuing_time, UInt64 pipeline_breaker_wait_time);
 
 private:
-    template <bool record_routes>
-    void executePrefixImpl();
+    template <typename Open>
+    void executePrefixImpl(Open open);
 
     inline OperatorStatus executeImpl();
 
