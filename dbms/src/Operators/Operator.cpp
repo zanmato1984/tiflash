@@ -17,6 +17,7 @@
 #include <Flash/Pipeline/Exec/PipelineExec.h>
 #include <Operators/Operator.h>
 #include <Operators/OperatorHelper.h>
+#include <common/logger_useful.h>
 
 namespace DB
 {
@@ -31,6 +32,8 @@ void Operator::operatePrefix()
     profile_info.anchor();
     operatePrefixImpl();
     profile_info.update();
+    for (const auto & record : route_records)
+        LOG_INFO(log, "TiForth executor route {}", record);
 }
 
 void Operator::operateSuffix()

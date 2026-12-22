@@ -32,6 +32,8 @@
 #include <Interpreters/executeQuery.h>
 #include <Storages/S3/S3Common.h>
 
+#include "tiflash-bound/BoundPlan.h"
+
 namespace ProfileEvents
 {
 extern const Event Query;
@@ -152,26 +154,67 @@ std::optional<QueryExecutorPtr> executeAsPipeline(Context & context, bool intern
 
     /// query level memory tracker
     auto memory_tracker = prepareQueryLevelMemoryTracker(context, dag_context, internal);
+    // Read the TiForth switch and route receipt once, before planning.
+    const auto & settings = context.getSettingsRef();
+    dag_context.tiforth = {.enabled = settings.tiforth_enabled, .route_receipt = settings.tiforth_route_receipt};
+    const bool tiforth_enabled = dag_context.tiforth.enabled;
+    if (tiforth_enabled && !memory_tracker)
+    {
+        const auto & server = context.getServerInfo();
+        const auto capacity = server ? server->memory_info.capacity : 0;
+        memory_tracker = MemoryTracker::create(settings.max_memory_usage.getActualBytes(capacity));
+    }
 
     FAIL_POINT_TRIGGER_EXCEPTION(FailPoints::random_interpreter_failpoint);
-    std::unique_ptr<PipelineExecutor> executor;
-    /// if query level memory tracker has a limit, then setup auto spill trigger
-    if (dag_context.isInAutoSpillMode())
+    // Registration must be live during physical planning and must outlive
+    // the pipeline and all scheduled workers.
+    struct TiForthQuery
     {
-        auto register_operator_spill_context = [&context](const OperatorSpillContextPtr & operator_spill_context) {
-            context.getDAGContext()->registerOperatorSpillContext(operator_spill_context);
+        TiForthQuery(Context & ctx, bool enabled)
+            : expressions(ctx, observation, enabled)
+            , aggregates(ctx, enabled)
+        {}
+
+        TiForthBound::Observation observation;
+        TiForthBound::Registration expressions;
+        TiForthBound::AggregateRegistration aggregates;
+    };
+    struct RegisteredPipelineExecutor final : private TiForthQuery, public PipelineExecutor
+    {
+        RegisteredPipelineExecutor(
+            const MemoryTrackerPtr & tracker,
+            AutoSpillTrigger * spill,
+            const RegisterOperatorSpillContext & register_spill,
+            Context & ctx,
+            const String & req_id,
+            bool enabled)
+            : TiForthQuery(ctx, enabled)
+            , PipelineExecutor(tracker, spill, register_spill, ctx, req_id)
+        {}
+    };
+    RegisterOperatorSpillContext register_spill;
+    if (dag_context.isInAutoSpillMode())
+        register_spill = [&dag_context](const OperatorSpillContextPtr & operator_spill_context) {
+            dag_context.registerOperatorSpillContext(operator_spill_context);
         };
+    auto * spill_trigger = dag_context.isInAutoSpillMode() ? dag_context.getAutoSpillTrigger() : nullptr;
+    // With the switch and the receipt off the query pays nothing for TiForth.
+    std::unique_ptr<PipelineExecutor> executor;
+    if (dag_context.tiforth.registered())
+        executor = std::make_unique<RegisteredPipelineExecutor>(
+            memory_tracker,
+            spill_trigger,
+            register_spill,
+            context,
+            logger->identifier(),
+            tiforth_enabled);
+    else
         executor = std::make_unique<PipelineExecutor>(
             memory_tracker,
-            context.getDAGContext()->getAutoSpillTrigger(),
-            register_operator_spill_context,
+            spill_trigger,
+            register_spill,
             context,
             logger->identifier());
-    }
-    else
-    {
-        executor = std::make_unique<PipelineExecutor>(memory_tracker, nullptr, nullptr, context, logger->identifier());
-    }
     if (likely(!internal))
         LOG_INFO(logger, fmt::format("Query pipeline:\n{}", executor->toString()));
     return {std::move(executor)};
