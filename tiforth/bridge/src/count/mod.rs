@@ -1478,8 +1478,8 @@ mod tests {
         let fragment = &mut fragments[0];
         let values = [0, 7];
         let nulls = [1, 0];
-        let columns = [arrays::native::bigints(&values, Some(&nulls))];
-        let page = arrays::native::page(&columns, values.len());
+        let columns = [arrays::testing::bigints(&values, Some(&nulls))];
+        let page = arrays::testing::page(&columns, values.len());
         let mut batch = fragment
             .input
             .import(NonNull::from(&page))
