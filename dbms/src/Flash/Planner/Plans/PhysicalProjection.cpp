@@ -27,6 +27,8 @@
 
 #include <utility>
 
+#include "tiflash-bound/BoundPlan.h"
+
 namespace DB
 {
 PhysicalPlanNodePtr PhysicalProjection::build(
@@ -37,6 +39,8 @@ PhysicalPlanNodePtr PhysicalProjection::build(
     const PhysicalPlanNodePtr & child)
 {
     RUNTIME_CHECK(child);
+    if (auto delegated = TiForthBound::planProjection(context, executor_id, log->identifier(), projection, child))
+        return delegated;
 
     DAGExpressionAnalyzer analyzer{child->getSchema(), context};
     ExpressionActionsPtr project_actions = PhysicalPlanHelper::newActions(child->getSampleBlock());
@@ -157,9 +161,11 @@ void PhysicalProjection::buildBlockInputStreamImpl(DAGPipeline & pipeline, Conte
 void PhysicalProjection::buildPipelineExecGroupImpl(
     PipelineExecutorContext & exec_context,
     PipelineExecGroupBuilder & group_builder,
-    Context & /*context*/,
+    Context & context,
     size_t /*concurrency*/)
 {
+    if (extra_info == "projection")
+        TiForthBound::nativeCompute(context, execId());
     executeExpression(exec_context, group_builder, project_actions, log);
 }
 
