@@ -33,6 +33,8 @@
 #include <Operators/AutoPassThroughAggregateTransform.h>
 #include <Operators/LocalAggregateTransform.h>
 
+#include "tiflash-pipeline-count/Hooks.h"
+
 namespace DB
 {
 HashTableStatsProfileInfoPtr PhysicalAggregation::initHashTableStatsProfileInfo(Context & context)
@@ -78,11 +80,16 @@ PhysicalPlanNodePtr PhysicalAggregation::build(
     KeyRefAggFuncMap key_ref_agg_func;
     AggFuncRefKeyMap agg_func_ref_key;
 
+    Names aggregate_call_names;
     std::unordered_map<String, TiDB::TiDBCollatorPtr> collators;
     {
         std::unordered_set<String> agg_key_set;
         const bool collation_sensitive = AggregationInterpreterHelper::isGroupByCollationSensitive(context);
         analyzer.buildAggFuncs(aggregation, before_agg_actions, aggregate_descriptions, aggregated_columns);
+        // Preserve each call's result name before GROUP BY adds synthetic columns.
+        // Multiple calls can refer to one physical descriptor.
+        if (const auto * dag = context.getDAGContext(); dag && dag->tiforth.enabled)
+            aggregate_call_names = toNames(aggregated_columns);
         analyzer.buildAggGroupBy(
             aggregation.group_by(),
             before_agg_actions,
@@ -123,6 +130,7 @@ PhysicalPlanNodePtr PhysicalAggregation::build(
         AggregationInterpreterHelper::isFinalAgg(aggregation),
         auto_pass_through_switcher,
         aggregate_descriptions,
+        aggregate_call_names,
         expr_after_agg_actions);
     return physical_agg;
 }
@@ -292,6 +300,9 @@ void PhysicalAggregation::buildPipelineExecGroupImpl(
     RUNTIME_CHECK(
         fine_grained_shuffle.enabled() || (auto_pass_through_switcher.enabled() && !aggregation_keys.empty()));
 
+    const auto * dag = context.getDAGContext();
+    const bool tiforth_enabled = dag && dag->tiforth.enabled;
+    const auto original_input = tiforth_enabled ? group_builder.getCurrentHeader() : Block{};
     executeExpression(exec_context, group_builder, before_agg_actions, log);
 
     Block before_agg_header = group_builder.getCurrentHeader();
@@ -300,6 +311,28 @@ void PhysicalAggregation::buildPipelineExecGroupImpl(
     if (context.getDAGContext() != nullptr && context.getDAGContext()->isInAutoSpillMode() && concurrency > 1)
         fine_grained_spill_context = std::make_shared<FineGrainedOperatorSpillContext>("aggregation", log);
     AggregationInterpreterHelper::fillArgColumnNumbers(aggregate_descriptions, before_agg_header);
+    if (tiforth_enabled
+        && TiForthCount::bindTransform(
+            context,
+            exec_context,
+            group_builder,
+            log,
+            executor_id,
+            fine_grained_shuffle.enabled(),
+            auto_pass_through_switcher.forceStreaming(),
+            is_final_agg,
+            original_input,
+            before_agg_header,
+            aggregation_keys,
+            aggregate_descriptions,
+            aggregation_collators,
+            key_ref_agg_func,
+            agg_func_ref_key,
+            &aggregate_call_names))
+    {
+        executeExpression(exec_context, group_builder, expr_after_agg, log);
+        return;
+    }
     SpillConfig spill_config(
         context.getTemporaryPath(),
         log->identifier(),
@@ -406,6 +439,7 @@ void PhysicalAggregation::buildPipeline(
             agg_func_ref_key,
             is_final_agg,
             aggregate_descriptions,
+            aggregate_call_names,
             aggregate_context);
         // Break the pipeline for agg_build.
         auto agg_build_builder = builder.breakPipeline(agg_build);

@@ -1,0 +1,1035 @@
+//! One BP stage per TiFlash Pipeline group, with a BP task per host lane.
+//! Each task owns the offered block and its native callbacks.
+use super::{Failure, arrays, memory::FlashMemory, plan::Plan};
+use crate::boundary::Boundary;
+use arrow_schema::{ArrowError, Field, Schema, SchemaRef};
+use broken_pipeline::{
+    OpOutput, PipeOperator, Pipeline, PipelineChannel, SharedPipeOp, SinkOperator, SourceOperator,
+    Task, TaskContext, TaskStatus, compile,
+};
+use std::{
+    cell::RefCell,
+    ffi::c_void,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, AtomicPtr, Ordering},
+    },
+};
+use tiforth_collation::charset::CharsetCondition;
+use tiforth_expression::{BoundExpression, ReadOnlyWarningBudget};
+use tiforth_functions::{
+    cast::IntegerCondition,
+    scalar::{ConditionLevel, KernelError},
+    statement::{StatementContext, StatementSettings},
+};
+use tiforth_memory::{HostAllocator, HostBlock, HostMemory, MemoryError, RetainedLayout, SiteId};
+use tiforth_operator::{
+    Batch, TiForthTypes,
+    batch_rows::materialize,
+    expression_program::ExpressionConfig,
+    projection::Projection,
+    selection::{SelectionPipe, SelectionPlan},
+};
+use tiforth_types::{LogicalField, LogicalSchema, SqlKind, statement::RenderedCondition};
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct Sink {
+    state: *mut c_void,
+    write: unsafe extern "C" fn(*mut c_void, *const arrays::Output, usize, usize) -> i32,
+    pipe: unsafe extern "C" fn(*mut c_void),
+    condition: unsafe extern "C" fn(*mut c_void, bool, u16, *const u8, *const u8, usize),
+}
+unsafe impl Send for Sink {}
+unsafe impl Sync for Sink {}
+#[cfg(test)]
+unsafe extern "C" fn refuse_write(
+    _: *mut c_void,
+    _: *const arrays::Output,
+    _: usize,
+    _: usize,
+) -> i32 {
+    1
+}
+#[cfg(test)]
+unsafe extern "C" fn ignore_pipe(_: *mut c_void) {}
+#[cfg(test)]
+unsafe extern "C" fn ignore_condition(
+    _: *mut c_void,
+    _: bool,
+    _: u16,
+    _: *const u8,
+    _: *const u8,
+    _: usize,
+) {
+}
+#[cfg(test)]
+impl Sink {
+    const DETACHED: Self = Self {
+        state: std::ptr::null_mut(),
+        write: refuse_write,
+        pipe: ignore_pipe,
+        condition: ignore_condition,
+    };
+}
+pub(super) fn display(condition: RenderedCondition<'_>) -> Result<Vec<u8>, KernelError> {
+    let [limit, actual] = condition.template.signed_args;
+    if condition.template.template_id == 1406
+        && condition.template.mysql_code == 1406
+        && condition.template.sqlstate == *b"22001"
+        && condition.byte_args.is_empty()
+        && limit >= 0
+        && limit < actual
+    {
+        return Ok(format!("Data Too Long, field len {limit}, data len {actual}").into_bytes());
+    }
+    if let Some(integer) = IntegerCondition::from_report(condition) {
+        return Ok(match integer {
+            IntegerCondition::Truncated(value) => [
+                b"Truncated incorrect INTEGER value: '".as_slice(),
+                value,
+                b"'",
+            ]
+            .concat(),
+            IntegerCondition::OutOfRange { unsigned, prefix } => {
+                let ty = if unsigned {
+                    b"BIGINT UNSIGNED".as_slice()
+                } else {
+                    b"BIGINT".as_slice()
+                };
+                [ty, b" value is out of range in '", prefix, b"'"].concat()
+            }
+            IntegerCondition::SignedComplement => {
+                b"Cast to signed converted positive out-of-range integer to its negative complement"
+                    .to_vec()
+            }
+        });
+    }
+    if let Some(numeric) = tiforth_functions::cast::NumericCondition::from_report(condition) {
+        return Ok(numeric.message());
+    }
+    match CharsetCondition::from_report(condition) {
+        Some(CharsetCondition::CannotConvert { value, from, to }) => Ok([
+            b"Cannot convert string '".as_slice(),
+            value,
+            b"' from ",
+            from,
+            b" to ",
+            to,
+        ]
+        .concat()),
+        Some(CharsetCondition::InvalidCharacter { charset, hex }) => {
+            Ok([b"Incorrect ".as_slice(), charset, b" value: '", hex, b"'"].concat())
+        }
+        _ => Err(KernelError::DiagnosticSink),
+    }
+}
+impl Sink {
+    fn report(
+        self,
+        level: ConditionLevel,
+        condition: RenderedCondition<'_>,
+    ) -> Result<(), KernelError> {
+        let message = display(condition)?;
+        unsafe {
+            (self.condition)(
+                self.state,
+                level == ConditionLevel::Warning,
+                condition.template.mysql_code,
+                condition.template.sqlstate.as_ptr(),
+                message.as_ptr(),
+                message.len(),
+            )
+        };
+        Ok(())
+    }
+}
+type Ctx = TaskContext<TiForthTypes>;
+type Step = Result<OpOutput<Batch>, ArrowError>;
+fn invalid(e: impl std::fmt::Display) -> ArrowError {
+    ArrowError::ComputeError(e.to_string())
+}
+#[repr(C)]
+pub struct HostLane {
+    pub(super) memory: FlashMemory,
+    pub(super) sink: Sink,
+}
+
+struct Lane {
+    memory: Arc<FlashMemory>,
+    sink: Sink,
+    offered: Mutex<Option<Option<Batch>>>,
+    boundary: AtomicPtr<Boundary>,
+    done: AtomicBool,
+}
+
+impl From<HostLane> for Lane {
+    fn from(host: HostLane) -> Self {
+        Self {
+            memory: Arc::new(host.memory),
+            sink: host.sink,
+            offered: Mutex::default(),
+            boundary: AtomicPtr::default(),
+            done: AtomicBool::new(false),
+        }
+    }
+}
+
+thread_local! {
+    // BP runs this task on the caller's stack. Re-entry reinstates the
+    // logical lane even if the host schedules it on a different thread.
+    static ACTIVE_LANE: RefCell<Option<Arc<Lane>>> = const { RefCell::new(None) };
+}
+
+struct ActiveLane<'a> {
+    slot: &'a RefCell<Option<Arc<Lane>>>,
+    previous: Option<Arc<Lane>>,
+}
+
+impl Drop for ActiveLane<'_> {
+    fn drop(&mut self) {
+        self.slot.replace(self.previous.take());
+    }
+}
+
+#[derive(Default)]
+struct LaneMemory {
+    allocated_without_lane: AtomicBool,
+}
+
+impl LaneMemory {
+    fn check_protocol(&self) -> Result<(), Failure> {
+        if self.allocated_without_lane.load(Ordering::Relaxed) {
+            return Err(Failure::protocol(
+                "TiFlash expression allocation without an active lane",
+            ));
+        }
+        Ok(())
+    }
+}
+
+impl HostAllocator for LaneMemory {
+    fn allocate(
+        self: Arc<Self>,
+        layout: RetainedLayout,
+        site: SiteId,
+    ) -> Result<HostBlock, MemoryError> {
+        let memory =
+            ACTIVE_LANE.with(|slot| slot.borrow().as_ref().map(|lane| lane.memory.clone()));
+        let Some(memory) = memory else {
+            // The allocator can only return MemoryError. Run::start reports
+            // this misuse as a protocol error before crossing the bridge.
+            self.allocated_without_lane.store(true, Ordering::Relaxed);
+            return Err(MemoryError::InvalidLayout);
+        };
+        // FlashMemory retains the original account on the granted block.
+        // The matching release can run without an active lane.
+        memory.allocate(layout, site)
+    }
+}
+
+struct End {
+    lanes: Box<[Arc<Lane>]>,
+    declared: Declared,
+    /// The memory a Projection's working DECIMAL results are narrowed in
+    /// when they leave TiForth (`arrays::narrow_output_decimals`).
+    narrow: Option<HostMemory>,
+    /// Charged for gathering the rows a batch carries into the host's block.
+    memory: HostMemory,
+}
+/// The schema the host declared for the blocks it receives. Every emitted
+/// block passes `tiforth_types::slice_as_declared` before the host copies it,
+/// so a NULL in a declared NOT NULL column is `NullabilityViolation` rather
+/// than a native default. See
+/// docs/requirements.md#declared-not-null-at-host-receipt.
+enum Declared {
+    /// Selection survivors carry the host's input declaration.
+    Input(SchemaRef),
+    /// Projection results carry the host's NOT NULL flag of each root.
+    Outputs(arrays::DeclaredOutput),
+}
+impl Declared {
+    fn schema(&self, physical: &Schema) -> Result<&SchemaRef, ArrowError> {
+        match self {
+            Self::Input(schema) => Ok(schema),
+            Self::Outputs(declared) => declared
+                .schema(physical)
+                .ok_or_else(|| invalid("bound output width changed")),
+        }
+    }
+}
+impl End {
+    fn lane(&self, task: usize) -> Result<&Lane, ArrowError> {
+        self.lanes
+            .get(task)
+            .map(Arc::as_ref)
+            .ok_or_else(|| invalid(format!("invalid TiFlash expression task {task}")))
+    }
+}
+
+impl SourceOperator<TiForthTypes> for End {
+    fn name(&self) -> &str {
+        "TiFlash native block"
+    }
+    fn source(&self, _: &Ctx, task: usize) -> Step {
+        match self.lane(task)?.offered.lock().unwrap().take() {
+            Some(Some(b)) => Ok(OpOutput::SourcePipeHasMore(b)),
+            Some(None) => Ok(OpOutput::Finished(None)),
+            None => Err(invalid("BP read beyond its single native offer")),
+        }
+    }
+}
+impl SinkOperator<TiForthTypes> for End {
+    fn name(&self) -> &str {
+        "TiFlash result block"
+    }
+    fn sink(&self, _: &Ctx, task: usize, b: Option<Batch>) -> Step {
+        let lane = self.lane(task)?;
+        let b = b.ok_or_else(|| invalid("unexpected sink resumption"))?;
+        // Gathering the rows the batch carries is TiForth's execution, timed
+        // apart; the output boundary starts after it.
+        let boundary = lane.boundary.load(Ordering::Relaxed);
+        let b = unsafe { Boundary::materializing(boundary, || materialize(&b, &self.memory)) }?;
+        // An empty page delivers nothing to the host: a Selection that
+        // reports an error after its last survivor hands one on (#187).
+        if b.num_rows() == 0 {
+            return Ok(OpOutput::PipeSinkNeedsMore);
+        }
+        unsafe { Boundary::enter_output(boundary) };
+        let b = match &self.narrow {
+            Some(memory) => arrays::narrow_output_decimals(&b, memory)
+                .map_err(|error| invalid(Failure::from(error)))?
+                .map_or(b, Arc::new),
+            None => b,
+        };
+        let declared = self.declared.schema(b.schema_ref())?;
+        let b = tiforth_types::slice_as_declared(declared, &b, 0..b.num_rows())
+            .map_err(|code| invalid(format!("TiForth result block: {code:?}")))?;
+        let cols = b
+            .columns()
+            .iter()
+            .map(arrays::output)
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|error| invalid(Failure::from(error)))?;
+        unsafe { Boundary::leave_output(boundary) };
+        if unsafe { (lane.sink.write)(lane.sink.state, cols.as_ptr(), cols.len(), b.num_rows()) }
+            != 0
+        {
+            return Err(invalid("native output failed"));
+        }
+        Ok(OpOutput::PipeSinkNeedsMore)
+    }
+}
+struct Pipe {
+    end: Arc<End>,
+    inner: SharedPipeOp<TiForthTypes>,
+}
+
+impl PipeOperator<TiForthTypes> for Pipe {
+    fn name(&self) -> &str {
+        self.inner.name()
+    }
+
+    fn pipe(&self, ctx: &Ctx, tid: usize, input: Option<Batch>) -> Step {
+        let lane = self.end.lane(tid)?;
+        unsafe { (lane.sink.pipe)(lane.sink.state) };
+        let out = self.inner.pipe(ctx, tid, input)?;
+        // Rows handed on ahead of a row's error end this push too: the host
+        // emits them as this block's output, and the error is raised when
+        // the next push re-enters the operator (#187). Failing this push
+        // would discard the rows the sink already wrote.
+        let ahead_of_error =
+            matches!(&out, OpOutput::SourcePipeHasMore(b) if b.deferred_error().is_some());
+        if ahead_of_error || matches!(out, OpOutput::PipeEven(_) | OpOutput::PipeSinkNeedsMore) {
+            lane.done.store(true, Ordering::Relaxed);
+        }
+        Ok(out)
+    }
+}
+/// The bound operator, built once per plan; each execution takes an
+/// instance with its own memory and configuration.
+enum Operator {
+    Selection(Arc<SelectionPlan>),
+    // Boxed: a bound Projection is much larger than the shared Selection plan.
+    Projection(Box<Projection<TiForthTypes>>),
+}
+impl Operator {
+    fn instance(
+        &self,
+        memory: HostMemory,
+        config: ExpressionConfig,
+        lanes: usize,
+    ) -> Result<SharedPipeOp<TiForthTypes>, Failure> {
+        let pipe: SharedPipeOp<TiForthTypes> = match self {
+            Self::Selection(selection) => {
+                // Native TiFlash filters a whole block per call. Evaluate each
+                // predicate over the block's surviving rows, as TiDB does, and
+                // hand off the block's survivors together, gathered into one
+                // page as native FilterTransformOp copies them.
+                Arc::new(
+                    SelectionPipe::from_bound(selection.clone(), memory, lanes)
+                        .with_compacted_survivors()
+                        .with_config(config)
+                        .map_err(Failure::transport)?,
+                )
+            }
+            Self::Projection(projection) => Arc::new(
+                projection
+                    .instance(memory, 0)
+                    .with_config(config)
+                    .map_err(Failure::transport)?,
+            ),
+        };
+        Ok(pipe)
+    }
+}
+/// Binding retains a schema and a program without allocating runtime pages.
+struct Unprovisioned;
+impl HostAllocator for Unprovisioned {
+    fn allocate(self: Arc<Self>, _: RetainedLayout, _: SiteId) -> Result<HostBlock, MemoryError> {
+        Err(MemoryError::Denied)
+    }
+}
+/// Bound once while the host can still decline the TiForth route.
+/// An execution attaches its memory, task callbacks and warning budget.
+pub struct Prepared {
+    schema: SchemaRef,
+    fsp: Vec<u8>,
+    statement: Arc<StatementContext>,
+    operator: Operator,
+}
+/// Bind the plan. BP compiles its task graph once when the host opens it.
+pub(super) fn prepare(
+    fields: &[LogicalField<'_>],
+    outputs: &[(String, BoundExpression)],
+    output_nullable: &[bool],
+    selection: Option<Arc<SelectionPlan>>,
+    settings: StatementSettings,
+) -> Result<Prepared, Failure> {
+    let logical = LogicalSchema::new(fields).map_err(Failure::transport)?;
+    let schema = Arc::new(Schema::new(
+        fields
+            .iter()
+            .map(|f| {
+                Ok(Field::new(
+                    f.name,
+                    f.sql_type.arrow_data_type().map_err(Failure::transport)?,
+                    f.nullable,
+                ))
+            })
+            .collect::<Result<Vec<_>, Failure>>()?,
+    ));
+    let fsp = fields
+        .iter()
+        .map(|f| match f.sql_type.kind {
+            SqlKind::DateTime { fsp } => fsp,
+            _ => 0,
+        })
+        .collect();
+    let statement = Arc::new(StatementContext::try_from(settings).map_err(Failure::transport)?);
+    let operator = match selection {
+        Some(selection) => Operator::Selection(selection),
+        None => Operator::Projection(Box::new(
+            Projection::build_bound(
+                outputs,
+                logical,
+                HostMemory::new(Arc::new(Unprovisioned)),
+                0,
+                output_nullable,
+            )
+            .map_err(Failure::transport)?,
+        )),
+    };
+    Ok(Prepared {
+        schema,
+        fsp,
+        statement,
+        operator,
+    })
+}
+fn stage(input: &Arc<End>, pipe: &Arc<Pipe>) -> Result<Task<TiForthTypes>, Failure> {
+    let compiled = compile(
+        &Pipeline::new(
+            "TiFlash host expression fragment",
+            vec![PipelineChannel::new(input.clone(), vec![pipe.clone()])],
+            input.clone(),
+        ),
+        input.lanes.len(),
+    )
+    .map_err(Failure::transport)?;
+    let [stage] = compiled.pipelinexes() else {
+        return Err(Failure::transport("expected streaming expression stage"));
+    };
+    let tasks = stage.pipe_exec().task_group();
+    if tasks.num_tasks() != input.lanes.len() {
+        return Err(Failure::transport_text(
+            "unexpected TiFlash expression task count".into(),
+        ));
+    }
+    Ok(tasks.task().clone())
+}
+#[repr(i32)]
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum PushStatus {
+    Complete = 0,
+    Cancelled = 2,
+}
+
+pub struct Run {
+    task: Task<TiForthTypes>,
+    context: Ctx,
+    input: Arc<End>,
+    schema: SchemaRef,
+    memory: HostMemory,
+    fsp: Vec<u8>,
+}
+const _: fn() = || {
+    fn shared<T: Send + Sync>() {}
+    shared::<Run>();
+};
+
+impl Run {
+    pub(super) fn start(
+        plan: &Plan,
+        host_lanes: Vec<HostLane>,
+        warning_budget: Option<ReadOnlyWarningBudget>,
+    ) -> Result<Self, Failure> {
+        let prepared = &plan.prepared;
+        let lane_memory = Arc::new(LaneMemory::default());
+        let memory = HostMemory::new(lane_memory.clone());
+        let mut config = ExpressionConfig::default()
+            .context(prepared.statement.clone())
+            .diagnostics(|_, level, condition| {
+                let sink = ACTIVE_LANE
+                    .with(|slot| slot.borrow().as_ref().map(|lane| lane.sink))
+                    .ok_or(KernelError::DiagnosticSink)?;
+                sink.report(level, condition)
+            });
+        if let Some(budget) = warning_budget {
+            config = config.warning_budget(budget);
+        }
+        // The warning budget belongs to the statement's evaluation of this
+        // stage and is shared by its lanes. Instantiation only creates
+        // execution state and configures the already-bound expression.
+        let inner = prepared
+            .operator
+            .instance(memory.clone(), config, host_lanes.len());
+        lane_memory.check_protocol()?;
+        let inner = inner?;
+        let (declared, narrow) = match prepared.operator {
+            Operator::Selection(_) => (Declared::Input(prepared.schema.clone()), None),
+            Operator::Projection(_) => (
+                Declared::Outputs(arrays::DeclaredOutput::new(plan.output_nullable.clone())),
+                Some(memory.clone()),
+            ),
+        };
+        let run = Self::assemble(
+            inner,
+            declared,
+            narrow,
+            memory,
+            host_lanes,
+            prepared.schema.clone(),
+            prepared.fsp.clone(),
+        );
+        lane_memory.check_protocol()?;
+        run
+    }
+    /// The BP task that runs `inner` between the offered native block and
+    /// the host's output sink.
+    fn assemble(
+        inner: SharedPipeOp<TiForthTypes>,
+        declared: Declared,
+        narrow: Option<HostMemory>,
+        memory: HostMemory,
+        host_lanes: Vec<HostLane>,
+        schema: SchemaRef,
+        fsp: Vec<u8>,
+    ) -> Result<Self, Failure> {
+        let input = Arc::new(End {
+            lanes: host_lanes
+                .into_iter()
+                .map(|host| Arc::new(host.into()))
+                .collect(),
+            declared,
+            narrow,
+            memory: memory.clone(),
+        });
+        let pipe = Arc::new(Pipe {
+            end: input.clone(),
+            inner,
+        });
+        let task = stage(&input, &pipe)?;
+        let context = Ctx::new(
+            (),
+            Arc::new(|| Err(invalid("unexpected block"))),
+            Arc::new(|_| Err(invalid("unexpected wait"))),
+        );
+        Ok(Self {
+            task,
+            context,
+            input,
+            schema,
+            memory,
+            fsp,
+        })
+    }
+    pub(super) fn push(
+        &self,
+        task: usize,
+        input: Option<arrays::Page>,
+    ) -> Result<PushStatus, Failure> {
+        let lane = self.input.lanes.get(task).ok_or_else(|| {
+            Failure::transport_text(format!("invalid TiFlash expression task {task}"))
+        })?;
+        ACTIVE_LANE.with(|slot| {
+            let _active = ActiveLane {
+                slot,
+                previous: slot.replace(Some(lane.clone())),
+            };
+            self.push_lane(task, lane, input)
+        })
+    }
+
+    fn push_lane(
+        &self,
+        task: usize,
+        lane: &Lane,
+        input: Option<arrays::Page>,
+    ) -> Result<PushStatus, Failure> {
+        let eof = input.is_none();
+        if let Some(page) = &input {
+            lane.boundary.store(page.boundary(), Ordering::Relaxed);
+        }
+        let batch = input
+            .map(|p| {
+                arrays::import(Arc::new(p), &self.schema, &self.memory, &self.fsp)
+                    .map(|page| Batch::all(Arc::new(page)))
+            })
+            .transpose()?;
+        *lane.offered.lock().unwrap() = Some(batch);
+        lane.done.store(false, Ordering::Relaxed);
+        loop {
+            match self
+                .task
+                .run(&self.context, task)
+                .map_err(Failure::transport)?
+            {
+                TaskStatus::Finished if eof => return Ok(PushStatus::Complete),
+                TaskStatus::Continue if !eof && lane.done.load(Ordering::Relaxed) => {
+                    return Ok(PushStatus::Complete);
+                }
+                TaskStatus::Cancelled => return Ok(PushStatus::Cancelled),
+                TaskStatus::Continue if !eof => {}
+                _ => return Err(Failure::transport("unexpected BP expression transition")),
+            }
+        }
+    }
+}
+
+/// The results a run writes back, each as its output kind and values.
+#[cfg(test)]
+pub(super) type Written = Vec<(u32, Vec<Option<arrow_buffer::i256>>)>;
+
+/// The results a run of `plan` writes back for one native page, for tests
+/// of the native boundary.
+#[cfg(test)]
+pub(super) fn execute(
+    plan: &Plan,
+    columns: &[arrays::Column],
+    rows: usize,
+) -> Result<Written, Failure> {
+    let (written, _, failure) = execute_written(plan, columns, rows);
+    failure.map_or(Ok(written), Err)
+}
+
+/// The conditions a run reports to the native boundary: whether each is a
+/// warning, its code, SQLSTATE and rendered message.
+#[cfg(test)]
+pub(super) type Conditions = Vec<(bool, u16, [u8; 5], Vec<u8>)>;
+
+/// As [`execute`], keeping what the run wrote back and the conditions it
+/// reported, as the native boundary receives them, up to a failure.
+#[cfg(test)]
+pub(super) fn execute_written(
+    plan: &Plan,
+    columns: &[arrays::Column],
+    rows: usize,
+) -> (Written, Conditions, Option<Failure>) {
+    struct Received {
+        written: Written,
+        conditions: Conditions,
+    }
+    unsafe extern "C" fn write(
+        state: *mut c_void,
+        outputs: *const arrays::Output,
+        width: usize,
+        rows: usize,
+    ) -> i32 {
+        let received = unsafe { &mut *state.cast::<Received>() };
+        for output in unsafe { std::slice::from_raw_parts(outputs, width) } {
+            received
+                .written
+                .push(unsafe { arrays::native::values(output, rows) });
+        }
+        0
+    }
+    unsafe extern "C" fn condition(
+        state: *mut c_void,
+        warning: bool,
+        code: u16,
+        sqlstate: *const u8,
+        message: *const u8,
+        len: usize,
+    ) {
+        let received = unsafe { &mut *state.cast::<Received>() };
+        let sqlstate = unsafe { std::ptr::read(sqlstate.cast::<[u8; 5]>()) };
+        let message = unsafe { std::slice::from_raw_parts(message, len) }.to_vec();
+        received.conditions.push((warning, code, sqlstate, message));
+    }
+    let mut received = Received {
+        written: Written::new(),
+        conditions: Conditions::new(),
+    };
+    let sink = Sink {
+        state: std::ptr::from_mut(&mut received).cast(),
+        write,
+        pipe: ignore_pipe,
+        condition,
+    };
+    let failure = (|| {
+        let run = Run::start(
+            plan,
+            vec![HostLane {
+                memory: FlashMemory::system(),
+                sink,
+            }],
+            None,
+        )?;
+        run.push(0, Some(arrays::native::page(columns, rows)))?;
+        run.push(0, None)?;
+        drop(run);
+        Ok::<_, Failure>(())
+    })()
+    .err();
+    (received.written, received.conditions, failure)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use arrow_array::{Int64Array, RecordBatch};
+    use arrow_schema::DataType;
+    use tiforth_types::ErrorCode;
+
+    fn block(values: Vec<Option<i64>>) -> RecordBatch {
+        let schema = Arc::new(Schema::new(vec![Field::new("0", DataType::Int64, true)]));
+        RecordBatch::try_new(schema, vec![Arc::new(Int64Array::from(values))]).unwrap()
+    }
+
+    #[test]
+    fn allocation_without_active_lane_is_a_protocol_error() {
+        let allocator = Arc::new(LaneMemory::default());
+        let layout = RetainedLayout::new(8, 8, 0).unwrap();
+        assert!(allocator.clone().allocate(layout, SiteId::host(0)).is_err());
+        let failure = allocator.check_protocol().unwrap_err();
+        assert_eq!(failure.origin, b"tiforth_protocol\0");
+        assert_eq!(failure.code, 0);
+        assert_eq!(
+            failure.text,
+            "TiFlash expression allocation without an active lane"
+        );
+    }
+
+    #[test]
+    fn renders_data_too_long_with_full_character_count() {
+        for (signed_args, expected) in [
+            ([3, 4], "Data Too Long, field len 3, data len 4"),
+            ([6, 26], "Data Too Long, field len 6, data len 26"),
+        ] {
+            let condition = RenderedCondition::new(
+                tiforth_types::statement::SqlCondition {
+                    mysql_code: 1406,
+                    sqlstate: *b"22001",
+                    template_id: 1406,
+                    signed_args,
+                },
+                &[],
+            );
+            assert_eq!(display(condition).unwrap(), expected.as_bytes());
+        }
+    }
+
+    #[test]
+    fn rejects_inconsistent_data_too_long_arguments() {
+        for (signed_args, byte_args) in [
+            ([-1, 26], &[][..]),
+            ([26, 26], &[][..]),
+            ([27, 26], &[][..]),
+            ([21, 26], &[b"unexpected".as_slice()][..]),
+        ] {
+            let condition = RenderedCondition::new(
+                tiforth_types::statement::SqlCondition {
+                    mysql_code: 1406,
+                    sqlstate: *b"22001",
+                    template_id: 1406,
+                    signed_args,
+                },
+                byte_args,
+            );
+            assert!(matches!(
+                display(condition),
+                Err(KernelError::DiagnosticSink)
+            ));
+        }
+    }
+
+    #[test]
+    fn projection_result_honours_the_declared_not_null_flag() {
+        let declared = Declared::Outputs(arrays::DeclaredOutput::new(vec![false]));
+        let valid = block(vec![Some(1), Some(2)]);
+        let schema = declared.schema(valid.schema_ref()).unwrap();
+        let received = tiforth_types::slice_as_declared(schema, &valid, 0..2).unwrap();
+        assert!(!received.schema_ref().field(0).is_nullable());
+        let null = block(vec![Some(1), None]);
+        let schema = declared.schema(null.schema_ref()).unwrap();
+        assert_eq!(
+            tiforth_types::slice_as_declared(schema, &null, 0..2).err(),
+            Some(ErrorCode::NullabilityViolation)
+        );
+        let nullable = Declared::Outputs(arrays::DeclaredOutput::new(vec![true]));
+        let schema = nullable.schema(null.schema_ref()).unwrap();
+        assert!(tiforth_types::slice_as_declared(schema, &null, 0..2).is_ok());
+    }
+
+    const ROW_ERROR: &str = "row 2: Truncated incorrect DOUBLE value: 'zz'";
+
+    /// A Selection as the core contract describes it (#187): a page whose
+    /// row fails hands on the rows before that row as a batch carrying the
+    /// error, and raises the error when BP re-enters it with `None`.
+    struct FailsAfter {
+        /// Rows of each page handed on ahead of its error.
+        ahead: usize,
+        pending: Box<[Mutex<Option<tiforth_types::DeferredError>>]>,
+    }
+    impl PipeOperator<TiForthTypes> for FailsAfter {
+        fn name(&self) -> &str {
+            "fails after"
+        }
+        fn pipe(&self, _: &Ctx, task: usize, input: Option<Batch>) -> Step {
+            let pending = self
+                .pending
+                .get(task)
+                .ok_or_else(|| invalid("unexpected test task"))?;
+            let Some(page) = input else {
+                return match pending.lock().unwrap().take() {
+                    Some(error) => Err(error.take()),
+                    None => Ok(OpOutput::PipeSinkNeedsMore),
+                };
+            };
+            let error = tiforth_types::DeferredError::new(invalid(ROW_ERROR));
+            *pending.lock().unwrap() = Some(error.clone());
+            let ahead = page.narrow(0, self.ahead).map_err(invalid)?;
+            Ok(OpOutput::SourcePipeHasMore(
+                ahead.with_deferred_error(Some(error)),
+            ))
+        }
+    }
+
+    type Rows = Vec<Vec<Option<arrow_buffer::i256>>>;
+
+    unsafe extern "C" fn record(
+        state: *mut c_void,
+        outputs: *const arrays::Output,
+        width: usize,
+        rows: usize,
+    ) -> i32 {
+        let written = unsafe { &mut *state.cast::<Rows>() };
+        for output in unsafe { std::slice::from_raw_parts(outputs, width) } {
+            written.push(unsafe { arrays::native::values(output, rows) }.1);
+        }
+        0
+    }
+
+    static DECLARED_VALUE: [LogicalField<'static>; 1] = [LogicalField {
+        id: 0,
+        name: "0",
+        sql_type: tiforth_functions::scalar::BIGINT,
+        nullable: false,
+    }];
+
+    fn receive_physical_null(
+        memory: HostMemory,
+        build: impl FnOnce(LogicalSchema<'static>, HostMemory) -> SharedPipeOp<TiForthTypes>,
+        written: &mut Rows,
+    ) -> Result<(), Failure> {
+        let schema = Arc::new(Schema::new(vec![Field::new("0", DataType::Int64, false)]));
+        let logical = LogicalSchema::new(&DECLARED_VALUE).unwrap();
+        let run = Run::assemble(
+            build(logical, memory.clone()),
+            Declared::Input(schema.clone()),
+            None,
+            memory,
+            vec![HostLane {
+                memory: FlashMemory::system(),
+                sink: Sink {
+                    state: std::ptr::from_mut(written).cast(),
+                    write: record,
+                    ..Sink::DETACHED
+                },
+            }],
+            schema,
+            vec![0],
+        )?;
+        let values = [7, 99];
+        let nulls = [0, 1];
+        let columns = [arrays::testing::bigints(&values, Some(&nulls))];
+        run.push(0, Some(arrays::testing::page(&columns, values.len())))?;
+        run.push(0, None)?;
+        Ok(())
+    }
+
+    #[test]
+    fn selection_filters_a_physical_null_before_native_receipt() {
+        use tiforth_functions::scalar::{BIGINT, Scalar, ScalarFunction};
+
+        let memory = HostMemory::new(Arc::new(LaneMemory::default()));
+        let mut written = Rows::new();
+        receive_physical_null(
+            memory,
+            |logical, memory| {
+                let predicate = BoundExpression::call(
+                    ScalarFunction::GtI64,
+                    [
+                        BoundExpression::column(0, logical).unwrap(),
+                        BoundExpression::literal(BIGINT, Scalar::I64(Some(0))).unwrap(),
+                    ],
+                )
+                .unwrap();
+                let plan = SelectionPlan::compile(&[predicate], logical).unwrap();
+                Operator::Selection(plan)
+                    .instance(memory, ExpressionConfig::default(), 1)
+                    .unwrap()
+            },
+            &mut written,
+        )
+        .unwrap();
+        assert_eq!(written, [values(&[7])]);
+    }
+
+    #[test]
+    fn limit_can_stop_before_a_physical_null_reaches_the_host() {
+        let memory = HostMemory::new(Arc::new(LaneMemory::default()));
+        let mut written = Rows::new();
+        receive_physical_null(
+            memory,
+            |_, _| Arc::new(tiforth_operator::limit::Limit::new(0, 1)),
+            &mut written,
+        )
+        .unwrap();
+        assert_eq!(written, [values(&[7])]);
+    }
+
+    fn failing_run(ahead: usize, written: &mut [&mut Rows]) -> Run {
+        let schema = Arc::new(Schema::new(vec![Field::new("0", DataType::Int64, true)]));
+        let memory = HostMemory::new(Arc::new(LaneMemory::default()));
+        let lanes = written
+            .iter_mut()
+            .map(|written| HostLane {
+                memory: FlashMemory::system(),
+                sink: Sink {
+                    state: std::ptr::from_mut(*written).cast(),
+                    write: record,
+                    ..Sink::DETACHED
+                },
+            })
+            .collect();
+        let inner = Arc::new(FailsAfter {
+            ahead,
+            pending: (0..written.len()).map(|_| Mutex::default()).collect(),
+        });
+        Run::assemble(
+            inner,
+            Declared::Input(schema.clone()),
+            None,
+            memory,
+            lanes,
+            schema,
+            vec![0],
+        )
+        .unwrap_or_else(|failure| panic!("{failure:?}"))
+    }
+
+    fn push(run: &Run, lane: usize, values: &[i64]) -> Result<PushStatus, Failure> {
+        let columns = [arrays::native::column(values.as_ptr().cast(), 0, None, 4)];
+        run.push(lane, Some(arrays::native::page(&columns, values.len())))
+    }
+
+    fn values(values: &[i64]) -> Vec<Option<arrow_buffer::i256>> {
+        values
+            .iter()
+            .map(|&v| Some(arrow_buffer::i256::from_i128(i128::from(v))))
+            .collect()
+    }
+
+    fn assert_row_error(result: Result<PushStatus, Failure>) {
+        let failure = result.expect_err("the push after the rows raises the row's error");
+        assert!(failure.text.contains(ROW_ERROR), "{failure:?}");
+    }
+
+    /// The rows ahead of a row's error end their push: the host emits them
+    /// as that block's output (a failed push discards the block,
+    /// BoundTransform::checkPush), and the next push raises the error.
+    #[test]
+    fn rows_ahead_of_a_row_error_end_their_push() {
+        let mut written = Rows::new();
+        let run = failing_run(1, &mut [&mut written]);
+        push(&run, 0, &[1, 2, 3]).unwrap_or_else(|failure| panic!("{failure:?}"));
+        assert_eq!(written, [values(&[1])]);
+        assert_row_error(push(&run, 0, &[4, 5]));
+        drop(run);
+        assert_eq!(written, [values(&[1])]);
+    }
+
+    #[test]
+    fn two_native_lanes_keep_their_outputs_and_cancel_on_a_siblings_error() {
+        let mut first = Rows::new();
+        let mut second = Rows::new();
+        let run = failing_run(1, &mut [&mut first, &mut second]);
+        push(&run, 0, &[1, 2]).unwrap();
+        assert_eq!(first, [values(&[1])]);
+        assert!(second.is_empty());
+        push(&run, 1, &[8, 9]).unwrap();
+        assert_eq!(second, [values(&[8])]);
+        assert_row_error(run.push(0, None));
+        assert_eq!(second, [values(&[8])]);
+        // The first failing task cancels the shared BP stage. The sibling
+        // must report cancellation without replacing the original SQL error.
+        assert_eq!(run.push(1, None).unwrap(), PushStatus::Cancelled);
+        assert_eq!(first, [values(&[1])]);
+    }
+
+    /// On the last block, the end-of-input push raises the error.
+    #[test]
+    fn end_of_input_raises_the_error_of_the_last_block() {
+        let mut written = Rows::new();
+        let run = failing_run(1, &mut [&mut written]);
+        push(&run, 0, &[1, 2, 3]).unwrap_or_else(|failure| panic!("{failure:?}"));
+        assert_row_error(run.push(0, None));
+        drop(run);
+        assert_eq!(written, [values(&[1])]);
+    }
+
+    /// When the first kept row fails, the push writes nothing and the next
+    /// push raises the error.
+    #[test]
+    fn an_error_on_the_first_kept_row_follows_an_empty_push() {
+        let mut written = Rows::new();
+        let run = failing_run(0, &mut [&mut written]);
+        push(&run, 0, &[1, 2, 3]).unwrap_or_else(|failure| panic!("{failure:?}"));
+        assert!(written.is_empty());
+        assert_row_error(push(&run, 0, &[4]));
+        drop(run);
+        assert!(written.is_empty());
+    }
+}
