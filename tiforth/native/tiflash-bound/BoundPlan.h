@@ -210,6 +210,15 @@ PhysicalPlanNodePtr planTopN(
     const String &,
     const tipb::TopN &,
     const PhysicalPlanNodePtr &);
+// The Sort below a window. With fine-grained shuffle each lane has its own
+// partitions and sorts them, otherwise all rows come in one order.
+PhysicalPlanNodePtr planSort(
+    const Context &,
+    const String &,
+    const String &,
+    const tipb::Sort &,
+    const FineGrainedShuffle &,
+    const PhysicalPlanNodePtr &);
 using PlanPtr = std::shared_ptr<BoundFlashPlan>;
 // Which columns of the host's block a fragment takes, and where each of its
 // pipes finds the columns of its page. A column that no expression reads stays

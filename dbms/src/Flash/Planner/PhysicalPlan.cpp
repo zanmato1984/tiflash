@@ -212,15 +212,15 @@ void PhysicalPlan::build(const tipb::Executor * executor)
             popBack()));
         break;
     case tipb::ExecType::TypeSort:
+    {
         GET_METRIC(tiflash_coprocessor_executor_count, type_window_sort).Increment();
-        pushBack(PhysicalWindowSort::build(
-            context,
-            executor_id,
-            log,
-            executor->sort(),
-            FineGrainedShuffle(executor),
-            popBack()));
+        auto child = popBack();
+        const FineGrainedShuffle shuffle(executor);
+        auto bound = TiForthBound::planSort(context, executor_id, log->identifier(), executor->sort(), shuffle, child);
+        pushBack(
+            bound ? bound : PhysicalWindowSort::build(context, executor_id, log, executor->sort(), shuffle, child));
         break;
+    }
     case tipb::ExecType::TypeTableScan:
         GET_METRIC(tiflash_coprocessor_executor_count, type_ts).Increment();
         buildTableScan(executor_id, executor);

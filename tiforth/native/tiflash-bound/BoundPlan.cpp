@@ -1791,4 +1791,27 @@ PhysicalPlanNodePtr planTopN(
         false,
         child);
 }
+PhysicalPlanNodePtr planSort(
+    const Context & ctx,
+    const String & id,
+    const String & req,
+    const tipb::Sort & p,
+    const FineGrainedShuffle & shuffle,
+    const PhysicalPlanNodePtr & child)
+{
+    // PhysicalWindowSort refuses any other Sort than a window's.
+    if (!enabled(ctx) || !p.ispartialsort())
+        return nullptr;
+    return planOrder(
+        ctx,
+        id,
+        PlanType::WindowSort,
+        shuffle,
+        req,
+        p.byitems(),
+        p.SerializeAsString(),
+        std::nullopt,
+        shuffle.enabled(),
+        child);
+}
 } // namespace DB::TiForthBound

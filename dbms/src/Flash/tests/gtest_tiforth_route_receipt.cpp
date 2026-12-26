@@ -270,6 +270,14 @@ public:
                     signedKey(*item.mutable_expr());
                 executor = executor->mutable_topn()->mutable_child();
             }
+            else if (executor->has_sort())
+            {
+                for (auto & item : *executor->mutable_sort()->mutable_byitems())
+                    signedKey(*item.mutable_expr());
+                executor = executor->mutable_sort()->mutable_child();
+            }
+            else if (executor->has_window())
+                executor = executor->mutable_window()->mutable_child();
             else if (executor->has_aggregation())
                 executor = executor->mutable_aggregation()->mutable_child();
             else
@@ -1293,6 +1301,62 @@ try
         {
             EXPECT_EQ(e.code(), 1690) << e.message();
         }
+    }
+}
+CATCH
+
+// The Sort below a window is the last member of its fragment. Without
+// fine-grained shuffle the window reads all rows in one order, and with it each
+// lane sorts the partitions it receives.
+TEST_F(TiForthRouteReceiptTest, SortFeedsAWindow)
+try
+{
+    enablePipeline(true);
+    const auto settings = context.context->getSettingsRef();
+    SCOPE_EXIT({ context.context->setSettings(settings); });
+    context.context->setSetting("max_block_size", Field(UInt64{5}));
+    constexpr Int64 rows = 40;
+    std::vector<std::optional<Int64>> p, o;
+    for (Int64 row = 0; row < rows; ++row)
+    {
+        p.push_back(row % 9 == 4 ? std::optional<Int64>{} : row % 4);
+        o.push_back(row * 7 % rows);
+    }
+    const MockColumnInfoVec schema{{"p", TiDB::TP::TypeLongLong}, {"o", TiDB::TP::TypeLongLong}};
+    const ColumnsWithTypeAndName columns{toNullableVec<Int64>("p", p), toNullableVec<Int64>("o", o)};
+    context.addMockTable({"test_db", "partitions"}, schema, columns);
+    constexpr size_t lanes = 4;
+    context.addExchangeReceiver("partitions", schema, columns, lanes, {{"p", TiDB::TP::TypeLongLong}});
+    const auto numbered = [&](DAGRequestBuilder input, size_t streams) {
+        return input.sort({{"p", false}, {"o", true}}, true, streams)
+            .window(RowNumber(), {"o", true}, {"p", false}, buildDefaultRowsFrame(), streams)
+            .build(context);
+    };
+    const auto odd = gt(col("o"), lit(Field(Int64{2})));
+    const auto next = plusInt(col("o"), lit(Field(Int64{1})));
+    const auto scan = [&] {
+        return context.scan("test_db", "partitions");
+    };
+    const std::vector<std::tuple<String, std::shared_ptr<tipb::DAGRequest>, size_t>> cases{
+        {"over a scan", likeTiDB(numbered(scan(), 0)), 1},
+        {"over a scan", likeTiDB(numbered(scan(), 0)), lanes},
+        {"over a Filter", likeTiDB(numbered(scan().filter(odd), 0)), lanes},
+        {"over a Projection", likeTiDB(numbered(scan().project({col("o"), next, col("p")}), 0)), lanes},
+        {"fine-grained", numbered(context.receive("partitions", lanes), lanes), lanes},
+    };
+    for (const auto & [name, request, streams] : cases)
+    {
+        SCOPED_TRACE(fmt::format("{} lanes={}", name, streams));
+        const auto off = runArm(request, false, true, streams);
+        const auto on = runArm(request, true, true, streams);
+        ASSERT_COLUMNS_EQ_UR(off.result, on.result);
+        EXPECT_EQ(on.rows, off.rows);
+        const auto routes = byPlan(on.records);
+        const auto & sort = request->root_executor().window().child();
+        EXPECT_EQ(routes.at(sort.executor_id())->getValue<String>("engine"), "tiforth");
+        const auto & input = sort.sort().child();
+        if (input.has_selection() || input.has_projection())
+            EXPECT_EQ(routes.at(input.executor_id())->getValue<String>("folded_into"), sort.executor_id());
     }
 }
 CATCH
