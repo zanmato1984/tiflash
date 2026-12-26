@@ -583,6 +583,15 @@ public:
         child->finalize(names);
     }
 
+    // The result that an expression folded onto this fragment reads as the
+    // column at `slot` of its schema.
+    BoundFlashResult result(size_t slot) const
+    {
+        const auto & column = columns[slot];
+        if (column.kind != ResultColumn::Kind::Computed)
+            return {};
+        return {members()[column.pipe]->plan.get(), column.index};
+    }
     bool feedsAggregation() const { return !hasLimit() && !split_oversized_input; }
     std::optional<ExpressionInput> fragmentInput(std::span<const size_t> slots) const
     {
@@ -900,9 +909,17 @@ PhysicalPlanNodePtr plan(
             return decline("host_result_type", e.message(), "F09");
         }
     }
+    std::vector<BoundFlashResult> below(encoded.slots.size());
+#ifdef TIFORTH_SERVER_ADAPTER
+    if (const auto * fragment = dynamic_cast<const PhysicalBound *>(child.get()))
+        std::transform(encoded.slots.begin(), encoded.slots.end(), below.begin(), [&](size_t slot) {
+            return fragment->result(slot);
+        });
+#endif
     Failure failure;
     auto handle = tiflash_bind_plan(
         encoded.fields.data(),
+        below.data(),
         encoded.fields.size(),
         encoded.exprs.data(),
         encoded.exprs.size(),
@@ -945,6 +962,11 @@ PhysicalPlanNodePtr plan(
                 name = "tiforth_" + id + "_" + std::to_string(i);
             }
             const auto & type = result_types[static_cast<size_t>(i)];
+            // TiFlash gives a DECIMAL literal the type of its value and names it
+            // after that one. A column of TiForth has the declared type, so its
+            // name must tell two declarations of one value apart.
+            if (result.has(name) && !type->equals(*result.getByName(name).type))
+                name += "_" + type->getName();
             const auto & native_sample = actions->getSampleBlock();
             ColumnPtr column;
             if ((isLiteralExpr(e) || e.tp() == tipb::ColumnRef) && native_sample.has(name))

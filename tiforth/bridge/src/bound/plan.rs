@@ -17,12 +17,13 @@ use std::sync::OnceLock;
 use tiforth_expression::BoundExpression;
 use tiforth_functions::scalar::{ResultType, SessionCapabilities};
 use tiforth_host_binding::{
-    CallMetadata, CarrierSupport, Constant, ConstantKind, ConstantValue, DecimalCarrier, Decline,
-    HostBinding, HostTree, NodeBinding, NodeKind, ScalarSig, TreeError, WireField,
+    CallMetadata, CarrierSupport, Constant, ConstantError, ConstantKind, ConstantValue,
+    DecimalCarrier, Decline, HostBinding, HostTree, NodeBinding, NodeKind, ScalarSig, TreeError,
+    WireField,
 };
 use tiforth_operator::{TiForthTypes, projection::Projection, selection::SelectionPlan};
 use tiforth_types::{
-    DecimalIntermediate, DecimalIntermediateLayout, LogicalField, LogicalSchema,
+    DecimalIntermediate, DecimalIntermediateLayout, LogicalField, LogicalSchema, PhysicalLayout,
     mysql::WireFieldType, statement::KnownSourceFlags,
 };
 
@@ -50,6 +51,29 @@ pub struct Expr {
     size: usize,
     children: *const usize,
     arity: usize,
+}
+
+/// `BoundFlashResult`: an input column that the expression below computes in
+/// the same fragment.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct Below<'a> {
+    /// Null for a column of the host.
+    plan: Option<&'a Plan>,
+    index: usize,
+}
+
+impl<'a> Below<'a> {
+    fn result(self) -> Result<Option<&'a BoundExpression>, Failure> {
+        self.plan
+            .map(|plan| {
+                plan.outputs
+                    .get(self.index)
+                    .map(|(_, bound)| bound)
+                    .ok_or_else(|| Failure::protocol("no such result below a TiFlash expression"))
+            })
+            .transpose()
+    }
 }
 
 /// `BoundFlashExpr::tag`.
@@ -324,7 +348,10 @@ impl HostTree for Tree<'_> {
         }
         node.constant()?
             .bind(&node.declared)
-            .map_err(|error| Failure::transport_text(error.to_string()))
+            .map_err(|error| match error {
+                ConstantError::Declaration(decline) => declined(decline),
+                ConstantError::Value { .. } => Failure::transport_text(error.to_string()),
+            })
     }
 
     fn constant_value(&self, node: usize) -> Option<ConstantValue> {
@@ -353,24 +380,41 @@ impl HostTree for Tree<'_> {
 /// Bind and prepare the plan. A catalog decline can leave the operator
 /// native. Invalid bridge input and failures preparing a bound plan fail
 /// the statement.
-pub unsafe fn bind(
+///
+/// `below` has an entry for each column of `source`. A result of the fragment
+/// binds with the type and layout it has there, as it does as an operand in one
+/// expression: a comparison declared BIGINT is a Boolean, and a DECIMAL keeps
+/// Go's working words.
+pub unsafe fn bind_over(
     source: &[FieldType],
+    below: &[Below<'_>],
     exprs: &[Expr],
     roots: &[usize],
     filter: bool,
     dag: &DagSettings,
 ) -> Result<Plan, Failure> {
     let binding = host_binding();
+    let mut layouts = vec![PhysicalLayout::Default; source.len()];
     let input = source
         .iter()
+        .zip(below)
+        .zip(&mut layouts)
         .enumerate()
-        .map(|(i, t)| {
-            let column = binding.column(&wire_field(*t, "", 0)).map_err(declined)?;
+        .map(|(i, ((t, below), layout))| {
+            let column = match below.result()? {
+                Some(result) => {
+                    *layout = result.physical_layout();
+                    result.result_type()
+                }
+                None => binding.column(&wire_field(*t, "", 0)).map_err(declined)?,
+            };
             Ok((i.to_string(), column))
         })
         .collect::<Result<Vec<_>, Failure>>()?;
     let declared = fields(&input);
-    let schema = LogicalSchema::new(&declared).map_err(Failure::transport)?;
+    let schema = LogicalSchema::new(&declared)
+        .and_then(|schema| schema.with_layouts(&layouts))
+        .map_err(Failure::transport)?;
     let mut tree = unsafe { Tree::new(exprs, schema, source.len())? };
     // A nested time operand can need the zone even under an integer root.
     let needs_zone = tree.nodes.iter().any(|node| {
@@ -407,7 +451,7 @@ pub unsafe fn bind(
         None
     };
     let flags = settings.flags;
-    let prepared = stream::prepare(&declared, selection, settings)?;
+    let prepared = stream::prepare(schema, selection, settings)?;
     Ok(Plan {
         outputs,
         flags,
@@ -415,6 +459,24 @@ pub unsafe fn bind(
         prepared,
     })
 }
+
+/// [`bind_over`] columns of the host.
+#[cfg(test)]
+unsafe fn bind(
+    source: &[FieldType],
+    exprs: &[Expr],
+    roots: &[usize],
+    filter: bool,
+    dag: &DagSettings,
+) -> Result<Plan, Failure> {
+    unsafe { bind_over(source, &vec![HOST; source.len()], exprs, roots, filter, dag) }
+}
+
+#[cfg(test)]
+const HOST: Below<'static> = Below {
+    plan: None,
+    index: 0,
+};
 
 #[cfg(test)]
 mod tests {
@@ -424,7 +486,7 @@ mod tests {
     use tiforth_functions::scalar::Scalar;
     use tiforth_host_binding::ScalarSig as S;
     use tiforth_test_expression::Program;
-    use tiforth_types::{DateTimeValue, PhysicalLayout, SqlKind};
+    use tiforth_types::{DateTimeValue, SqlKind};
 
     const UNSIGNED: i32 = 32;
 
@@ -519,6 +581,7 @@ mod tests {
             let plan = unsafe {
                 super::super::tiflash_bind_plan(
                     &field,
+                    &HOST,
                     1,
                     std::ptr::null(),
                     0,
@@ -1583,6 +1646,128 @@ mod tests {
                 (13, written(&[Some(1234), Some(0)])),
             ]
         );
+    }
+
+    /// `SELECT q * 6 FROM (SELECT a / b q FROM t) s WHERE q < 0.1667`, or `>=`,
+    /// as one fragment. Go keeps 0.166666666 for 1/6 and presents 0.1667, so
+    /// the row is below 0.1667 and six times it is 1.0000, not 1.0002. The
+    /// expected rows are those of TiDB.
+    #[test]
+    fn a_fragment_keeps_the_digits_of_a_quotient_that_go_does_not_show() {
+        let (operand, quotient) = (decimal(10, 0, 0), decimal(14, 4, 0));
+        let divide = [
+            node(operand, COLUMN, 0, S::UNSPECIFIED, &[]),
+            node(operand, COLUMN, 1, S::UNSPECIFIED, &[]),
+            node(quotient, CALL, 0, S::DIVIDE_DECIMAL, &[0, 1]),
+        ];
+        let first = unsafe { bind(&[operand, operand], &divide, &[2], false, &dag()) }.unwrap();
+        assert_eq!(first.outputs[0].1.physical_layout(), WORDS);
+        let below = [Below {
+            plan: Some(&first),
+            index: 0,
+        }];
+        // 0.1667 and 6 as Go's `codec.EncodeDecimal` sends them.
+        let constant = |ty, encoded: &'static [u8]| {
+            let mut constant = node(ty, DECIMAL, 0, S::UNSPECIFIED, &[]);
+            (constant.bytes, constant.size) = (encoded.as_ptr(), encoded.len());
+            constant
+        };
+        let shown = || constant(decimal(4, 4, 0), &[4, 4, 0x86, 0x83]);
+        let times = [
+            node(quotient, COLUMN, 0, S::UNSPECIFIED, &[]),
+            constant(decimal(1, 0, 0), &[1, 0, 0x86]),
+            node(decimal(15, 4, 0), CALL, 0, S::MULTIPLY_DECIMAL, &[0, 1]),
+        ];
+        let last = unsafe { bind_over(&[quotient], &below, &times, &[2], false, &dag()) }.unwrap();
+        let left = coefficients(&[1, 2, -1, 5, 0, 1667]);
+        let right = coefficients(&[6, 3, 6, 1, 7, 10_000]);
+        let nulls = [0, 0, 0, 1, 0, 0];
+        let columns = [
+            decimal_column(&left, Some(&nulls)),
+            decimal_column(&right, None),
+        ];
+        for (signature, expected) in [
+            (S::LT_DECIMAL, &[Some(10_000), Some(-10_000), Some(0)][..]),
+            (S::GE_DECIMAL, &[Some(40_000), Some(10_002)]),
+        ] {
+            let predicate = [
+                node(quotient, COLUMN, 0, S::UNSPECIFIED, &[]),
+                shown(),
+                node(bigint(0), CALL, 0, signature, &[0, 1]),
+            ];
+            let filter =
+                unsafe { bind_over(&[quotient], &below, &predicate, &[2], true, &dag()) }.unwrap();
+            let output = stream::execute_fragment(
+                &[&first, &filter, &last].map(stream::PlannedPipe::over_whole_page),
+                &columns,
+                left.len(),
+            )
+            .unwrap_or_else(|failure| panic!("{failure:?}"));
+            assert_eq!(output, [(13, written(expected))]);
+        }
+        let missing = [Below {
+            plan: Some(&first),
+            index: 1,
+        }];
+        let column = [node(quotient, COLUMN, 0, S::UNSPECIFIED, &[])];
+        let failure = unsafe { bind_over(&[quotient], &missing, &column, &[0], false, &dag()) }
+            .err()
+            .unwrap();
+        assert_eq!(failure.origin, b"tiforth_protocol\0");
+    }
+
+    /// The operator with such a constant stays native, as with such a column.
+    #[test]
+    fn a_constant_of_an_unknown_collation_is_declined() {
+        let text = FieldType {
+            tp: 0xfe,
+            collate: 0,
+            ..bigint(0)
+        };
+        let mut constant = node(text, BYTES, 0, S::UNSPECIFIED, &[]);
+        (constant.bytes, constant.size) = (b"a".as_ptr(), 1);
+        let failure = unsafe { bind(&[], &[constant], &[0], false, &dag()) }
+            .err()
+            .expect("declined");
+        assert_eq!(failure.origin, b"tiforth_catalog_decline\0");
+        assert_eq!(failure.text, Decline::Collation(0).to_string());
+    }
+
+    /// A comparison is declared BIGINT and is a Boolean in TiForth.
+    #[test]
+    fn an_expression_reads_the_boolean_of_the_projection_below() {
+        let field = bigint(0);
+        let compare = [
+            node(field, COLUMN, 0, S::UNSPECIFIED, &[]),
+            node(field, INT64, 1, S::UNSPECIFIED, &[]),
+            node(field, CALL, 0, S::GT_INT, &[0, 1]),
+        ];
+        let first = unsafe { bind(&[field], &compare, &[2], false, &dag()) }.unwrap();
+        let below = [Below {
+            plan: Some(&first),
+            index: 0,
+        }];
+        let add = [
+            node(field, COLUMN, 0, S::UNSPECIFIED, &[]),
+            node(field, INT64, 1, S::UNSPECIFIED, &[]),
+            node(field, CALL, 0, S::PLUS_INT, &[0, 1]),
+        ];
+        let sum = unsafe { bind_over(&[field], &below, &add, &[2], false, &dag()) }.unwrap();
+        let filter = unsafe { bind_over(&[field], &below, &add, &[0], true, &dag()) }.unwrap();
+        let values = [0_i64, 1, 2];
+        let columns = [crate::arrays::testing::bigints(&values, None)];
+        for (members, expected) in [
+            (&[&first, &sum][..], &[Some(1), Some(1), Some(2)][..]),
+            (&[&first, &filter, &sum], &[Some(2)]),
+        ] {
+            let members: Vec<_> = members
+                .iter()
+                .map(|plan| stream::PlannedPipe::over_whole_page(plan))
+                .collect();
+            let output = stream::execute_fragment(&members, &columns, values.len())
+                .unwrap_or_else(|failure| panic!("{failure:?}"));
+            assert_eq!(output, [(0, written(expected))]);
+        }
     }
 
     /// Every declaration the readers carry (each type the C++ planner admits

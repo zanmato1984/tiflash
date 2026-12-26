@@ -1639,6 +1639,150 @@ try
 }
 CATCH
 
+namespace
+{
+tipb::FieldType declaredDecimal(int width, int scale)
+{
+    tipb::FieldType result;
+    result.set_tp(TiDB::TypeNewDecimal);
+    result.set_flag(0);
+    result.set_flen(width);
+    result.set_decimal(scale);
+    result.set_collate(-TiDB::ITiDBCollator::BINARY);
+    return result;
+}
+tipb::Expr decimalColumn(Int64 slot, const tipb::FieldType & declared)
+{
+    WriteBufferFromOwnString encoded;
+    encodeDAGInt64(slot, encoded);
+    tipb::Expr expr;
+    expr.set_tp(tipb::ExprType::ColumnRef);
+    expr.set_val(encoded.releaseStr());
+    *expr.mutable_field_type() = declared;
+    return expr;
+}
+tipb::Expr decimalConstant(Int32 coefficient, UInt32 scale, const tipb::FieldType & declared)
+{
+    WriteBufferFromOwnString encoded;
+    encodeDAGDecimal(DecimalField<Decimal32>(Decimal32(coefficient), scale), encoded);
+    tipb::Expr expr;
+    expr.set_tp(tipb::ExprType::MysqlDecimal);
+    expr.set_val(encoded.releaseStr());
+    *expr.mutable_field_type() = declared;
+    return expr;
+}
+tipb::Expr calls(
+    tipb::ScalarFuncSig sig,
+    const tipb::FieldType & declared,
+    const tipb::Expr & left,
+    const tipb::Expr & right)
+{
+    tipb::Expr expr;
+    expr.set_tp(tipb::ExprType::ScalarFunc);
+    expr.set_sig(sig);
+    *expr.mutable_field_type() = declared;
+    *expr.add_children() = left;
+    *expr.add_children() = right;
+    return expr;
+}
+} // namespace
+
+// SELECT q * 6 FROM (SELECT a / b q FROM t) s WHERE q < 0.1667, or >=. TiDB
+// divides an AVG below its HAVING in the same way. Go keeps 0.166666666 for 1/6
+// and shows 0.1667, so the row is below 0.1667 and six times it is 1.0000, not
+// 1.0002. The expected rows are those of TiDB.
+TEST_F(TiForthRouteReceiptTest, AFragmentKeepsTheDigitsOfAQuotientThatGoDoesNotShow)
+try
+{
+    enablePipeline(true);
+    const UInt64 was_enabled = context.context->getSettingsRef().tiforth_enabled;
+    const UInt64 was_receipt = context.context->getSettingsRef().tiforth_route_receipt;
+    SCOPE_EXIT({
+        context.context->setSetting("tiforth_enabled", Field(was_enabled));
+        context.context->setSetting("tiforth_route_receipt", Field(was_receipt));
+    });
+    using Texts = std::vector<std::optional<String>>;
+    const auto operands = [](const Texts & values, const String & name) {
+        return createColumn<Nullable<Decimal64>>(std::make_tuple(10, 0), values, name);
+    };
+    context.addMockTable(
+        {"test_db", "quotients"},
+        {{"a", TiDB::TP::TypeNewDecimal}, {"b", TiDB::TP::TypeNewDecimal}},
+        {operands({"1", "2", "-1", "5", "0", "1667"}, "a"), operands({"6", "3", "6", {}, "7", "10000"}, "b")});
+    const auto operand = declaredDecimal(10, 0);
+    const auto quotient = declaredDecimal(14, 4);
+    tipb::FieldType integer;
+    integer.set_tp(TiDB::TypeLongLong);
+    integer.set_flag(0);
+    integer.set_flen(20);
+    integer.set_decimal(0);
+    integer.set_collate(-TiDB::ITiDBCollator::BINARY);
+    using Sig = tipb::ScalarFuncSig;
+    for (const auto & [sig, expected] :
+         {std::pair{Sig::LTDecimal, Texts{"1.0000", "-1.0000", "0.0000"}},
+          std::pair{Sig::GEDecimal, Texts{"4.0000", "1.0002"}}})
+    {
+        SCOPED_TRACE(tipb::ScalarFuncSig_Name(sig));
+        const auto request = context.scan("test_db", "quotients")
+                                 .project({col("a")})
+                                 .filter(eq(col("a"), col("a")))
+                                 .project({col("a")})
+                                 .build(context);
+        auto & last = *request->mutable_root_executor()->mutable_projection();
+        auto & selection = *last.mutable_child()->mutable_selection();
+        auto & first = *selection.mutable_child()->mutable_projection();
+        auto & scan = *first.mutable_child()->mutable_tbl_scan();
+        ASSERT_EQ(scan.columns_size(), 2);
+        for (auto & column : *scan.mutable_columns())
+        {
+            column.set_columnlen(10);
+            column.set_decimal(0);
+        }
+        *first.mutable_exprs(0)
+            = calls(Sig::DivideDecimal, quotient, decimalColumn(0, operand), decimalColumn(1, operand));
+        *selection.mutable_conditions(0)
+            = calls(sig, integer, decimalColumn(0, quotient), decimalConstant(1667, 4, declaredDecimal(4, 4)));
+        *last.mutable_exprs(0) = calls(
+            Sig::MultiplyDecimal,
+            declaredDecimal(15, 4),
+            decimalColumn(0, quotient),
+            decimalConstant(6, 0, declaredDecimal(1, 0)));
+        const auto on = runArm(request, true, true);
+        ASSERT_COLUMNS_EQ_R(
+            ColumnsWithTypeAndName{createColumn<Nullable<Decimal64>>(std::make_tuple(15, 4), expected)},
+            on.result);
+        expectNoNativeExecutor(on.records);
+    }
+}
+CATCH
+
+// SELECT 0.00, 0.00 of a UNION ALL whose other branch makes the first column a
+// DECIMAL(30,2) and the second a DECIMAL(8,2) (issue_8111.test).
+TEST_F(TiForthRouteReceiptTest, OneConstantUnderTwoDeclarationsIsTwoColumns)
+try
+{
+    enablePipeline(true);
+    const UInt64 was_enabled = context.context->getSettingsRef().tiforth_enabled;
+    const UInt64 was_receipt = context.context->getSettingsRef().tiforth_route_receipt;
+    SCOPE_EXIT({
+        context.context->setSetting("tiforth_enabled", Field(was_enabled));
+        context.context->setSetting("tiforth_route_receipt", Field(was_receipt));
+    });
+    const auto request = context.scan("test_db", "receipt").project({col("a"), col("b")}).build(context);
+    auto & project = *request->mutable_root_executor()->mutable_projection();
+    *project.mutable_exprs(0) = decimalConstant(0, 2, declaredDecimal(30, 2));
+    *project.mutable_exprs(1) = decimalConstant(0, 2, declaredDecimal(8, 2));
+    const auto on = runArm(request, true, true);
+    const std::vector<std::optional<String>> zeros(4, "0.00");
+    ASSERT_COLUMNS_EQ_R(
+        (ColumnsWithTypeAndName{
+            createColumn<Nullable<Decimal128>>(std::make_tuple(30, 2), zeros),
+            createColumn<Nullable<Decimal32>>(std::make_tuple(8, 2), zeros)}),
+        on.result);
+    expectNoNativeExecutor(on.records);
+}
+CATCH
+
 // Go declares a DECIMAL result UNSIGNED where it converts an unsigned integer
 // (the argument of an AVG, for one) or where every branch of an IFNULL, a CASE
 // or a COALESCE is UNSIGNED, and never for arithmetic. The flag changes one

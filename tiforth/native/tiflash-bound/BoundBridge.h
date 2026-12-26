@@ -63,10 +63,19 @@ struct BoundFlashMessage
     void (*write)(void *, uint16_t code, const char * sqlstate, const char * origin, const char * text, size_t bytes);
 };
 struct BoundFlashPlan;
+// An input column that the expression below computes in the same fragment.
+// Without a plan it is a column of the host.
+struct BoundFlashResult
+{
+    const BoundFlashPlan * plan;
+    size_t index;
+};
+static_assert(sizeof(BoundFlashResult) == 16);
 // A null plan with origin "tiforth_catalog_decline" or "unknown_scalar"
 // leaves the operator native. Other failures must reach the caller.
 BoundFlashPlan * tiflash_bind_plan(
     const BoundFlashType *,
+    const BoundFlashResult *,
     size_t width,
     const BoundFlashExpr *,
     size_t nodes,

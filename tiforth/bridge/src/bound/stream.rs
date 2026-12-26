@@ -38,7 +38,7 @@ use tiforth_operator::{
     selection::{SelectionPipe, SelectionPlan},
 };
 use tiforth_types::{
-    DeferredError, LogicalField, LogicalSchema, RecordBatchLayout, RecordBatchRows, SqlKind,
+    DeferredError, LogicalSchema, RecordBatchLayout, RecordBatchRows, SqlKind,
     statement::RenderedCondition,
 };
 
@@ -540,11 +540,11 @@ impl Prepared {
 }
 /// Bind the plan. BP compiles its task graph once when the host opens it.
 pub(super) fn prepare(
-    fields: &[LogicalField<'_>],
+    input: LogicalSchema<'_>,
     selection: Option<Arc<SelectionPlan>>,
     settings: StatementSettings,
 ) -> Result<Prepared, Failure> {
-    let logical = LogicalSchema::new(fields).map_err(Failure::transport)?;
+    let fields = input.fields();
     let schema = Arc::new(Schema::new(
         fields
             .iter()
@@ -568,7 +568,7 @@ pub(super) fn prepare(
     let operator = selection.map_or(Operator::Projection, Operator::Selection);
     Ok(Prepared {
         schema,
-        input: RecordBatchLayout::new(logical),
+        input: RecordBatchLayout::new(input),
         fsp,
         statement,
         operator,
@@ -1135,7 +1135,7 @@ mod tests {
     use arrow_array::{Int64Array, RecordBatch};
     use arrow_schema::DataType;
     use tiforth_expression::BoundExpression;
-    use tiforth_types::ErrorCode;
+    use tiforth_types::{ErrorCode, LogicalField};
 
     fn block(values: Vec<Option<i64>>) -> RecordBatch {
         let schema = Arc::new(Schema::new(vec![Field::new("0", DataType::Int64, true)]));
