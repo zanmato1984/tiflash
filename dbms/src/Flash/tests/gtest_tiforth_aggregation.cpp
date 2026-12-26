@@ -480,6 +480,51 @@ try
 }
 CATCH
 
+// Go caps the declaration of a DECIMAL SUM at 65 digits, not its value: these
+// rows add up to 66 (Go 455ad14a returns them all).
+TEST_F(TiForthAggregationTest, SumBeyondTheDeclaredPrecision)
+try
+{
+    const std::vector<String> rows(20, String(62, '9') + ".99");
+    context.addMockTable(
+        {"test_db", "wide"},
+        {{"k", TiDB::TP::TypeLongLong}, {"w", TiDB::TP::TypeNewDecimal}},
+        {toVec<Int64>("k", std::vector<Int64>(rows.size(), 1)),
+         createColumn<Decimal256>(std::make_tuple(64, 2), rows, "w")});
+    const auto sum = Sum(col("w"));
+    const auto declared = [](auto & type, UInt32 precision) {
+        type.set_flen(precision);
+        type.set_decimal(2);
+    };
+    for (const auto & keys : {MockAstVec{}, MockAstVec{col("k")}})
+    {
+        for (const bool two_phases : {false, true})
+        {
+            auto builder = scan("wide").aggregation({sum}, keys);
+            if (two_phases)
+                builder.aggregation({Sum(col(sum->getColumnName()))}, keys);
+            const auto request = builder.build(context);
+            const auto nodes = aggregations(request);
+            for (auto * node : nodes)
+            {
+                auto & function = *node->mutable_aggregation()->mutable_agg_func(0);
+                function.mutable_field_type()->set_tp(TiDB::TypeNewDecimal);
+                declared(*function.mutable_field_type(), 65);
+                declared(*function.mutable_children(0)->mutable_field_type(), node == nodes.back() ? 64 : 65);
+            }
+            auto & column = *nodes.back()->mutable_aggregation()->mutable_child()->mutable_tbl_scan()->mutable_columns(1);
+            column.set_columnlen(64);
+            column.set_decimal(2);
+            phase(request, two_phases ? tipb::AggFunctionMode::Partial1Mode : tipb::AggFunctionMode::CompleteMode);
+            const auto expected = native(request);
+            const auto value = (*expected.at(0).column)[0].safeGet<DecimalField<Decimal256>>();
+            EXPECT_EQ(Decimal256(value).toString(value.getScale()), "1" + String(63, '9') + ".80");
+            check(fmt::format("grouped {} two phases {}", !keys.empty(), two_phases), request, expected);
+        }
+    }
+}
+CATCH
+
 TEST_F(TiForthAggregationTest, KeysOfEveryType)
 try
 {

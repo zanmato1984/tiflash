@@ -416,7 +416,9 @@ inline bool appendIntegers(const BoundFlashOutput & c, IColumn & dest, size_t ro
 
 // Append one TiForth DECIMAL result column to a native ColumnDecimal<To>, or
 // to its Nullable wrapper. A result leaves the bridge fitted to its declared
-// precision, so narrowing it into the native column must not lose digits.
+// precision, so narrowing it into the native column must not lose digits. The
+// largest precision only caps a declaration: Go returns a longer SUM, and
+// Decimal256 holds every coefficient the bridge can write.
 template <typename To>
 bool appendDecimalsTo(const BoundFlashOutput & c, IColumn & nested, NullMap * nulls, UInt32 precision, size_t rows)
 {
@@ -429,6 +431,7 @@ bool appendDecimalsTo(const BoundFlashOutput & c, IColumn & nested, NullMap * nu
     const auto null_start = nulls ? nulls->size() : 0;
     if (nulls)
         nulls->resize_fill(null_start + rows, 0);
+    const bool capped = precision == maxDecimalPrecision<Decimal256>();
     const auto place = [&](const auto max, const auto coefficient) {
         for (size_t i = 0; i < rows; ++i)
         {
@@ -441,7 +444,7 @@ bool appendDecimalsTo(const BoundFlashOutput & c, IColumn & nested, NullMap * nu
                 continue;
             }
             const auto value = coefficient(i);
-            if (value > max || value < -max)
+            if (!capped && (value > max || value < -max))
                 throw std::logic_error("internal error: a TiForth DECIMAL result exceeds its native precision");
             data[start + i] = To(static_cast<typename To::NativeType>(value));
         }

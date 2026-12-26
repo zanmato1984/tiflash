@@ -642,6 +642,10 @@ pub(crate) fn fit_aggregate_decimals(
     })
 }
 
+/// Go's largest declared precision (mysql.MaxDecimalWidth). It caps a result's
+/// declaration, not its value: a SUM or a product declared DECIMAL(65,s) may
+/// have more digits, which a native Decimal256 column holds up to 256 bits.
+const DECIMAL_CAP: u8 = 65;
 /// Aggregate results fitted to their declared DECIMAL.
 const AGGREGATE_FIT_SITE: SiteId = SiteId::host(0x5185);
 /// Projection results narrowed from working words to their declared DECIMAL.
@@ -655,8 +659,8 @@ const OUTPUT_NARROW_SITE: SiteId = SiteId::host(0x5186);
 /// `resultFrac` (types/mydecimal.go:277-282 at 455ad14a). Only hidden
 /// working digits beyond that scale are
 /// rounded away; a value whose result scale differs from the declaration or
-/// whose rounded coefficient exceeds the declared precision is an internal
-/// error, never a truncation. Working values between TiForth operators keep
+/// whose rounded coefficient exceeds a declared precision below Go's cap is an
+/// internal error, never a truncation. Working values between TiForth operators keep
 /// their words.
 pub(crate) fn narrow_output_decimals(
     batch: &RecordBatch,
@@ -700,7 +704,7 @@ fn narrow_output(
     let limit = i256::from_i128(10)
         .checked_pow(u32::from(precision))
         .ok_or_else(|| NativeError::transport("DECIMAL precision beyond the native carrier"))?;
-    if coefficient >= limit || coefficient <= -limit {
+    if precision < DECIMAL_CAP && (coefficient >= limit || coefficient <= -limit) {
         return Err(NativeError::transport(format!(
             "a working DECIMAL result is outside DECIMAL({precision},{scale})"
         )));
@@ -796,9 +800,11 @@ fn fit_decimal<T: DecimalType>(
     let array = PrimitiveArray::<T>::new(stored.freeze(), values.nulls().cloned())
         .with_precision_and_scale(precision, scale)
         .map_err(NativeError::transport)?;
-    array
-        .validate_decimal_precision(precision)
-        .map_err(NativeError::transport)?;
+    if precision < DECIMAL_CAP {
+        array
+            .validate_decimal_precision(precision)
+            .map_err(NativeError::transport)?;
+    }
     Ok(Arc::new(array))
 }
 
@@ -1591,6 +1597,44 @@ mod tests {
         );
         assert!(values.is_null(1));
         drop(native);
+        assert_eq!(host.stats().live_bytes, 0);
+    }
+
+    /// Go caps the declaration at 65 digits and returns the longer value.
+    #[test]
+    fn a_result_declared_at_the_cap_keeps_more_digits() {
+        let host = TestHost::new(1 << 20);
+        // 1999...999.80: 64 integer digits, 66 in all.
+        let coefficient =
+            i256::from_i128(2) * i256::from_i128(10).checked_pow(65).unwrap() - i256::from_i128(20);
+        let value = |coefficient| {
+            DecimalIntermediate::from_fitted(coefficient, 2, DecimalIntermediateLayout::Words)
+        };
+        let batch = working_batch(
+            decimal_type(65, 2),
+            &[
+                Some(value(coefficient).unwrap()),
+                None,
+                Some(value(-coefficient).unwrap()),
+            ],
+        );
+        for native in [
+            fit_aggregate_decimals(&batch, &host.memory()).unwrap(),
+            narrow_output_decimals(&batch, &host.memory())
+                .unwrap()
+                .unwrap(),
+        ] {
+            let values = native.column(0).as_primitive::<Decimal256Type>();
+            assert_eq!(values.value(0), coefficient);
+            assert!(values.is_null(1));
+            assert_eq!(values.value(2), -coefficient);
+        }
+        // Go's words hold 81 digits, the native column 256 bits.
+        let batch = working_batch(
+            decimal_type(65, 0),
+            &[Some(words(false, 81, 0, 0, &[999_999_999; 9]))],
+        );
+        assert!(fit_aggregate_decimals(&batch, &host.memory()).is_err());
         assert_eq!(host.stats().live_bytes, 0);
     }
 
