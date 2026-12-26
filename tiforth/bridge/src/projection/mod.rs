@@ -297,9 +297,8 @@ fn bind(
         }
     }
     let memory = HostMemory::new(Arc::new(account));
-    let output_nullable: Vec<_> = outputs.iter().map(|output| output.nullable != 0).collect();
-    let pipe = Projection::build_bound(&outputs_bound, schema, memory.clone(), 0, &output_nullable)
-        .map_err(invalid)?;
+    let pipe =
+        Projection::build_bound(&outputs_bound, schema, memory.clone(), 0).map_err(invalid)?;
     let arrow_schema = Schema::new(
         logical
             .iter()

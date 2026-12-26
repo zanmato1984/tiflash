@@ -426,7 +426,6 @@ fn expression_pipe<T>(
     memory: HostMemory,
     config: ExpressionConfig,
     lanes: usize,
-    at_host_output: bool,
 ) -> Result<SharedPipeOp<T>, Failure>
 where
     T: PipelineTypes<Batch = Batch> + 'static,
@@ -436,12 +435,8 @@ where
         Operator::Selection(selection) => selection_pipe(selection.clone(), memory, config, lanes),
         Operator::Projection => {
             let input = plan.prepared.input.schema().map_err(Failure::transport)?;
-            let projection = if at_host_output {
-                Projection::<T>::build_bound(&plan.outputs, input, memory, 0, &plan.output_nullable)
-            } else {
-                Projection::<T>::build_bound_for_fragment(&plan.outputs, input, memory, 0)
-            }
-            .map_err(Failure::transport)?;
+            let projection = Projection::<T>::build_bound(&plan.outputs, input, memory, 0)
+                .map_err(Failure::transport)?;
             Ok(Arc::new(
                 projection.with_config(config).map_err(Failure::transport)?,
             ))
@@ -612,7 +607,7 @@ where
             if let Some(budget) = planned.budget {
                 config = config.warning_budget(budget);
             }
-            let inner = expression_pipe(planned.plan, memory.clone(), config, lanes, false)?;
+            let inner = expression_pipe(planned.plan, memory.clone(), config, lanes)?;
             Ok(Arc::new(PrefixPipe {
                 inner,
                 inputs: planned
@@ -641,14 +636,11 @@ impl Run {
         let lane_memory = Arc::new(LaneMemory::default());
         let memory = HostMemory::new(lane_memory.clone());
         let mut pipes = Vec::with_capacity(plans.len());
-        for (
-            index,
-            &PlannedPipe {
-                plan,
-                budget,
-                inputs,
-            },
-        ) in plans.iter().enumerate()
+        for &PlannedPipe {
+            plan,
+            budget,
+            inputs,
+        } in plans
         {
             let mut config = ExpressionConfig::default()
                 .context(plan.prepared.statement.clone())
@@ -663,13 +655,7 @@ impl Run {
             if let Some(budget) = budget {
                 config = config.warning_budget(budget);
             }
-            let pipe = expression_pipe(
-                plan,
-                memory.clone(),
-                config,
-                host_lanes.len(),
-                index + 1 == plans.len(),
-            )?;
+            let pipe = expression_pipe(plan, memory.clone(), config, host_lanes.len())?;
             lane_memory.check_protocol()?;
             pipes.push((
                 pipe,
