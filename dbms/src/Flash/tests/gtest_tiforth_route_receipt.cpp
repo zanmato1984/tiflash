@@ -1164,12 +1164,28 @@ try
         1);
     for (const int rows : {2, 3})
     {
+        // The Filter reads `s`: a column that only passes through stays with the host.
         const auto request = likeTiDB(context.scan("test_db", "oversized")
-                                          .filter(gt(plusInt(col("a"), lit(Field(Int64{0}))), lit(Field(Int64{0}))))
+                                          .filter(gt(col("s"), lit(Field(String{}))))
                                           .limit(rows)
                                           .build(context));
+        // The mock compares every type as integers.
+        auto & condition = *request->mutable_root_executor()
+                                ->mutable_limit()
+                                ->mutable_child()
+                                ->mutable_selection()
+                                ->mutable_conditions(0);
+        condition.set_sig(tipb::ScalarFuncSig::GTString);
+        condition.mutable_field_type()->set_collate(-TiDB::ITiDBCollator::UTF8MB4_BIN);
+        for (auto & operand : *condition.mutable_children())
+            operand.mutable_field_type()->set_collate(-TiDB::ITiDBCollator::UTF8MB4_BIN);
+        TiForthBound::ReceiptProbe probe;
+        probe.clock = tick;
+        TiForthBound::installReceiptProbe(&probe);
+        SCOPE_EXIT({ TiForthBound::installReceiptProbe(nullptr); });
         SteppedLanes lanes(*context.context, context.mockStorage(), *request, 1);
         lanes.drain(0);
+        expectNoNativeExecutor(probe.records);
         std::vector<Int64> expected{1, 2, 3};
         expected.resize(rows);
         EXPECT_EQ(lanes.rows(0), expected);
