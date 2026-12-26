@@ -177,8 +177,8 @@ TEST_F(TiForthAggregateDeclineTest, DecimalGroupingKeyRunsNatively)
 
 TEST_F(TiForthAggregateDeclineTest, SpillRunsNatively)
 {
-    // Native aggregation may spill under automatic memory revocation; TiForth
-    // binds no spill service.
+    // Native aggregation may spill under automatic memory revocation, which
+    // takes a memory limit and a ratio of it; TiForth binds no spill service.
     expectDecline(
         "spill",
         *aggregate({Count(col("v"))}, {col("g")}),
@@ -186,6 +186,7 @@ TEST_F(TiForthAggregateDeclineTest, SpillRunsNatively)
         "tiflash_aggregate_binding: native aggregation spill without a bound spill service",
         1,
         [](Context & query, TiForthCount::Run &) {
+            query.setSetting("max_memory_usage", Field(UInt64{1} << 30));
             query.setSetting("auto_memory_revoke_trigger_threshold", Field(0.5));
         });
 }

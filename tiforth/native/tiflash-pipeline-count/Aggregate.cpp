@@ -1568,12 +1568,12 @@ void declineRoute(
     LOG_INFO(log, "TiForth executor decline {}", line.str());
 }
 
-// TiForth binds no spill service for a native aggregate that may spill.
+// TiForth binds no spill service for a native aggregate that may spill. TiDB
+// sends a spill ratio with every request, but the query is in auto spill mode
+// only when it also has a memory limit (prepareQueryLevelMemoryTracker).
 bool spillRequested(const Context & ctx)
 {
-    const auto & settings = ctx.getSettingsRef();
-    return settings.max_bytes_before_external_group_by != 0 || settings.auto_memory_revoke_trigger_threshold.get() > 0
-        || ctx.getDAGContext()->isInAutoSpillMode();
+    return ctx.getSettingsRef().max_bytes_before_external_group_by != 0 || ctx.getDAGContext()->isInAutoSpillMode();
 }
 
 } // namespace

@@ -165,7 +165,13 @@ public:
         std::map<String, UInt64> times;
     };
 
-    Arm runArm(const std::shared_ptr<tipb::DAGRequest> & request, bool enabled, bool receipt, size_t concurrency = 1)
+    // An internal query has no memory limit of its own.
+    Arm runArm(
+        const std::shared_ptr<tipb::DAGRequest> & request,
+        bool enabled,
+        bool receipt,
+        size_t concurrency = 1,
+        bool internal = true)
     {
         context.context->setSetting("tiforth_enabled", Field(UInt64(enabled)));
         context.context->setSetting("tiforth_route_receipt", Field(UInt64(receipt)));
@@ -175,7 +181,7 @@ public:
         SCOPE_EXIT({ TiForthBound::installReceiptProbe(nullptr); });
         Arm arm;
         DAGContext dag(*request, dag_context_ptr->log->identifier(), concurrency);
-        arm.result = executeStreams(&dag);
+        arm.result = executeStreams(&dag, internal);
         for (const auto & [id, lanes] : dag.getOperatorProfileInfosMap())
             for (const auto & lane : lanes)
             {
@@ -1464,6 +1470,44 @@ TEST_F(TiForthRouteReceiptTest, AutoAggregationFeedsFinalCount)
     ASSERT_EQ(selected.result.size(), 2U);
     EXPECT_EQ(selected.result.front().column->size(), 4U);
 }
+
+// TiDB sends tiflash_query_spill_ratio, 0.7 by default, with every request.
+// Native aggregation spills by that ratio only under a memory limit, which TiDB
+// leaves unset by default. Without the limit GROUP BY runs in TiForth.
+TEST_F(TiForthRouteReceiptTest, SpillRatioWithoutMemoryLimitKeepsAggregationInTiForth)
+try
+{
+    enablePipeline(true);
+    const UInt64 was_enabled = context.context->getSettingsRef().tiforth_enabled;
+    const UInt64 was_receipt = context.context->getSettingsRef().tiforth_route_receipt;
+    SCOPE_EXIT({
+        context.context->setSetting("tiforth_enabled", Field(was_enabled));
+        context.context->setSetting("tiforth_route_receipt", Field(was_receipt));
+        context.context->setSetting("auto_memory_revoke_trigger_threshold", Field(0.0));
+        context.context->setSetting("max_memory_usage", Field(UInt64{0}));
+    });
+    context.context->setSetting("auto_memory_revoke_trigger_threshold", Field(0.7));
+    const auto request = context.scan("test_db", "boundary").aggregation({Count(col("a"))}, {col("a")}).build(context);
+    const auto & plan_id = request->root_executor().executor_id();
+    for (const UInt64 limit : {UInt64{0}, UInt64{1} << 30})
+        for (const size_t lanes : {1, 4})
+        {
+            SCOPED_TRACE(fmt::format("limit={} lanes={}", limit, lanes));
+            context.context->setSetting("max_memory_usage", Field(limit));
+            const auto off = runArm(request, false, true, lanes, /*internal=*/false);
+            const auto on = runArm(request, true, true, lanes, /*internal=*/false);
+            ASSERT_COLUMNS_EQ_UR(off.result, on.result);
+            ASSERT_FALSE(on.result.empty());
+            EXPECT_EQ(on.result.front().column->size(), 4U);
+            const auto routes = byPlan(on.records);
+            ASSERT_TRUE(routes.contains(plan_id));
+            const auto & route = routes.at(plan_id);
+            EXPECT_EQ(route->getValue<String>("engine"), limit ? "native" : "tiforth");
+            if (limit)
+                EXPECT_EQ(route->getValue<String>("reason"), "F21");
+        }
+}
+CATCH
 
 TEST_F(TiForthRouteReceiptTest, InternalAggregationIsNotLimitedByMaxMemoryUsage)
 try
