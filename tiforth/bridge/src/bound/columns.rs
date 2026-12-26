@@ -36,41 +36,66 @@ pub(crate) enum ColumnSource<'a> {
     Host(usize),
     /// A result of a Projection.
     Result(&'a Plan, usize),
+    /// A number that an Expand gives each of its levels.
+    Number,
+}
+
+/// A column of a page.
+#[derive(Clone, Copy)]
+pub(crate) struct Placed<'a> {
+    pub source: ColumnSource<'a>,
+    /// An Expand makes the column NULL on some level.
+    pub nulled: bool,
+}
+
+impl<'a> From<ColumnSource<'a>> for Placed<'a> {
+    fn from(source: ColumnSource<'a>) -> Self {
+        Self {
+            source,
+            nulled: false,
+        }
+    }
 }
 
 /// The page the last member hands on, and the host columns the fragment takes.
 pub(crate) struct Composition<'a> {
     /// The declaration of each host column; `None` when no expression reads it.
     pub hosts: Vec<Option<HostField>>,
-    pub page: Vec<ColumnSource<'a>>,
+    pub page: Vec<Placed<'a>>,
 }
 
-fn slot<T: Copy>(page: &[T], slot: usize) -> Result<T, Failure> {
+pub(super) fn slot<T: Clone>(page: &[T], slot: usize) -> Result<T, Failure> {
     page.get(slot)
-        .copied()
+        .cloned()
         .ok_or_else(|| Failure::protocol("a TiFlash fragment slot is outside its page"))
 }
 
 impl<'a> Composition<'a> {
     pub(super) fn new(width: usize, members: &[Member<'a>]) -> Result<Self, Failure> {
         let mut hosts = vec![None; width];
-        let mut page: Vec<_> = (0..width).map(ColumnSource::Host).collect();
+        let mut page: Vec<Placed<'_>> = (0..width)
+            .map(|host| ColumnSource::Host(host).into())
+            .collect();
         for member in members {
-            let Member::Expression(PlannedPipe {
+            let PlannedPipe {
                 plan,
                 inputs,
                 carried,
                 ..
-            }) = *member
-            else {
-                continue;
+            } = match *member {
+                Member::Expression(planned) => planned,
+                Member::Limit(_) => continue,
+                Member::Expand(levels) => {
+                    page = levels.place(&page)?;
+                    continue;
+                }
             };
             let declared = plan.prepared.host_fields();
             if declared.len() != inputs.len() {
                 return Err(Failure::protocol("wrong TiFlash expression input width"));
             }
             for (field, &input) in declared.zip(inputs) {
-                if let ColumnSource::Host(host) = slot(&page, input)? {
+                if let ColumnSource::Host(host) = slot(&page, input)?.source {
                     hosts[host].get_or_insert(field);
                 }
             }
@@ -79,7 +104,8 @@ impl<'a> Composition<'a> {
                     .iter()
                     .map(|&kept| slot(&page, kept))
                     .chain(
-                        (0..plan.outputs.len()).map(|index| Ok(ColumnSource::Result(plan, index))),
+                        (0..plan.outputs.len())
+                            .map(|index| Ok(ColumnSource::Result(plan, index).into())),
                     )
                     .collect::<Result<_, _>>()?;
             }
@@ -89,10 +115,13 @@ impl<'a> Composition<'a> {
 
     /// The host's NOT NULL declaration of the page column at `exported`.
     pub(super) fn nullable(&self, exported: usize) -> Result<bool, Failure> {
-        match slot(&self.page, exported)? {
-            ColumnSource::Host(host) => self.host(host).map(|host| host.field.is_nullable()),
-            ColumnSource::Result(plan, index) => Ok(plan.output_nullable[index]),
-        }
+        let Placed { source, nulled } = slot(&self.page, exported)?;
+        let nullable = match source {
+            ColumnSource::Host(host) => self.host(host)?.field.is_nullable(),
+            ColumnSource::Result(plan, index) => plan.output_nullable[index],
+            ColumnSource::Number => false,
+        };
+        Ok(nullable || nulled)
     }
 
     fn host(&self, host: usize) -> Result<&HostField, Failure> {

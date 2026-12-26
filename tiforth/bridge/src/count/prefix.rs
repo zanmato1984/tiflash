@@ -285,7 +285,8 @@ fn prefix_columns(
         .iter()
         .zip(aggregate.fields().iter().zip(fsp))
         .map(|(&slot, (expected, &fsp))| {
-            let carrier = match *composition.page.get(slot).ok_or_else(incompatible)? {
+            let placed = composition.page.get(slot).ok_or_else(incompatible)?;
+            let carrier = match placed.source {
                 ColumnSource::Host(host) => match &composition.hosts[host] {
                     Some(read) => Carrier::plan(&read.field, expected),
                     None => {
@@ -300,6 +301,7 @@ fn prefix_columns(
                     let results = plan.result_schema().map_err(|_| incompatible())?;
                     Carrier::plan(results.field(index), expected)
                 }
+                ColumnSource::Number => None,
             };
             carrier
                 .map(|carrier| (slot, carrier))
@@ -374,7 +376,7 @@ mod tests {
     fn a_column_only_the_aggregate_reads_is_imported_as_it_declares_it() {
         let read = Arc::new(Field::new("0", DataType::Int64, true));
         let expected = Arc::new(Field::new("sum", DataType::UInt64, false));
-        let page = vec![ColumnSource::Host(0), ColumnSource::Host(1)];
+        let page = vec![ColumnSource::Host(0).into(), ColumnSource::Host(1).into()];
         let compose = || Composition {
             hosts: vec![
                 Some(HostField {
