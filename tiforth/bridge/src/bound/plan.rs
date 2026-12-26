@@ -823,13 +823,13 @@ mod tests {
 
     #[test]
     fn narrow_datetime_string_reports_go_truncation_warning() {
-        use tiforth_expression::{CompiledExpression, compat::SynchronousEvaluation};
         use tiforth_functions::{
             cast::CivilTimeZone,
             scalar::{ConditionLevel, EvalContext},
             statement::StatementContext,
         };
         use tiforth_host_binding::{WireDagSettings, settings_from_dag_in_zone};
+        use tiforth_test_expression::Program;
         use tiforth_types::statement::pushdown_flags::{
             FLAG_IN_SELECT_STMT, FLAG_TRUNCATE_AS_WARNING,
         };
@@ -859,7 +859,7 @@ mod tests {
         )];
         let fields = fields(&input);
         let schema = LogicalSchema::new(&fields).unwrap();
-        let program = CompiledExpression::from_bound(&plan.outputs[0].1, schema).unwrap();
+        let program = Program::from_bound(&plan.outputs[0].1, schema).unwrap();
         let settings = settings_from_dag_in_zone(
             &WireDagSettings {
                 flags: FLAG_IN_SELECT_STMT | FLAG_TRUNCATE_AS_WARNING,
@@ -918,12 +918,12 @@ mod tests {
     /// included (#refine:#73 F2).
     #[test]
     fn nested_real_multiply_preserves_go_overflow_text() {
-        use tiforth_expression::{CompiledExpression, compat::SynchronousEvaluation};
         use tiforth_functions::{
             cast::{CivilTimeZone, NumericCondition},
             scalar::{ConditionLevel, EvalContext},
             statement::{StatementContext, StatementSettings},
         };
+        use tiforth_test_expression::Program;
 
         let double = FieldType {
             tp: 5,
@@ -958,7 +958,7 @@ mod tests {
         let schema = LogicalSchema::new(&fields).unwrap();
         let output = &plan.outputs[0].1;
         assert_eq!(output.result_type().sql_type.kind, SqlKind::Float64);
-        let program = CompiledExpression::from_bound(output, schema).unwrap();
+        let program = Program::from_bound(output, schema).unwrap();
         let statement = StatementContext::try_from(StatementSettings {
             flags: plan.flags,
             time_zone: CivilTimeZone::UTC,
@@ -1105,12 +1105,12 @@ mod tests {
     /// value and stays a transport failure.
     #[test]
     fn unsigned_declared_int64_literals_bind_by_value() {
-        use tiforth_expression::{CompiledExpression, compat::SynchronousEvaluation};
         use tiforth_functions::{
             cast::CivilTimeZone,
             scalar::EvalContext,
             statement::{StatementContext, StatementSettings},
         };
+        use tiforth_test_expression::Program;
 
         const NOT_NULL: i32 = 1;
         let count = FieldType {
@@ -1160,8 +1160,8 @@ mod tests {
             statement: &statement,
             report: &mut |_, _, _: tiforth_types::statement::RenderedCondition<'_>| Ok(()),
         };
-        let guard = CompiledExpression::from_bound(&plan.outputs[0].1, schema).unwrap();
-        let divisor = CompiledExpression::from_bound(&plan.outputs[1].1, schema).unwrap();
+        let guard = Program::from_bound(&plan.outputs[0].1, schema).unwrap();
+        let divisor = Program::from_bound(&plan.outputs[1].1, schema).unwrap();
         for (row, (count, zero, expected)) in [(0, true, 1), (3, false, 3)].into_iter().enumerate()
         {
             let input = [Scalar::I64(Some(count))];

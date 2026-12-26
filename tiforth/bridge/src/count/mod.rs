@@ -34,9 +34,9 @@ use failure::FailureKind;
 use native_host::FlashCountHost;
 use tiforth_functions::{
     aggregate::{
-        AggregateCall, CountArgument, CountMode, DecimalAggregate, DecimalAggregateInput,
-        DecimalAggregateOutput, DistinctCountError, RealAggregate, RealAggregateInput,
-        RealAggregateOutput,
+        AggregateCall, ApproxDistinctInput, ApproxDistinctOutput, CountArgument, CountMode,
+        DecimalAggregate, DecimalAggregateInput, DecimalAggregateOutput, DistinctCountError,
+        RealAggregate, RealAggregateInput, RealAggregateOutput,
     },
     cast::CivilTimeZone,
     sql_key::SqlKeyError,
@@ -208,9 +208,12 @@ impl CountCall {
             (6, [slot]) => return Ok(AggregateCall::Max { argument: *slot }),
             (7, [slot]) => return Ok(AggregateCall::FirstRow { argument: *slot }),
             (8, [slot]) => {
-                return Ok(AggregateCall::TiFlashRawApproxDistinct {
-                    argument: *slot,
-                    value_hash: prehashed_raw_value,
+                return Ok(AggregateCall::ApproxCountDistinct {
+                    input: ApproxDistinctInput::Bytes {
+                        argument: *slot,
+                        hash: prehashed_raw_value,
+                    },
+                    output: ApproxDistinctOutput::Sample,
                 });
             }
             (9, [slot]) => {
@@ -432,29 +435,6 @@ fn construct(f: impl FnOnce() -> ResultCode) -> i32 {
     }
 }
 
-/// Borrowed by each native lane only while constructing its fragment.
-pub struct CountZone(CivilTimeZone);
-
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn scheduled_count_zone(
-    dag: crate::dag::DagSettings,
-    needs_zone: bool,
-    msg: crate::bound::Message,
-) -> *mut CountZone {
-    msg.run_settings(|| {
-        let settings = unsafe { dag.settings(needs_zone) }?;
-        Ok(Box::into_raw(Box::new(CountZone(settings.time_zone))))
-    })
-    .unwrap_or(std::ptr::null_mut())
-}
-
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn scheduled_count_drop_zone(zone: *mut CountZone) {
-    if !zone.is_null() {
-        unsafe { drop(Box::from_raw(zone)) }
-    }
-}
-
 enum CountOperator {
     Breaker(SharedSinkOp<Types>),
     Pipe(SharedPipeOp<Types>),
@@ -642,7 +622,6 @@ struct CountBinding<'a> {
     output_groups: &'a [usize],
     calls: &'a [CountCall],
     page_rows: NonZeroUsize,
-    zone: Option<&'a CountZone>,
     final_agg: bool,
 }
 
@@ -655,7 +634,6 @@ unsafe fn bind_count(binding: CountBinding<'_>, execution: u32) -> Result<BoundC
         output_groups,
         calls: native_calls,
         page_rows,
-        zone,
         final_agg,
     } = binding;
     let mode = if final_agg {
@@ -793,8 +771,10 @@ unsafe fn bind_count(binding: CountBinding<'_>, execution: u32) -> Result<BoundC
                 calls,
                 outputs,
             },
-            zone.ok_or(Error::InvalidInput("missing grouping time zone"))?
-                .0,
+            // A TIMESTAMP key arrives in the session's time zone, and Go groups
+            // it by that civil time: the repeated hour at the end of daylight
+            // saving time is one group.
+            CivilTimeZone::UTC,
             page_rows,
         )?;
         // Auto emits partial rows before a group is complete, so like
@@ -850,7 +830,6 @@ pub struct NativeCountPlan {
     output_group_count: usize,
     calls: *const CountCall,
     call_count: usize,
-    zone: *const CountZone,
     execution: u32,
     final_agg: bool,
 }
@@ -864,7 +843,6 @@ impl NativeCountPlan {
             calls: unsafe { slice(self.calls, self.call_count)? },
             page_rows: NonZeroUsize::new(self.result_page_rows)
                 .ok_or(Error::InvalidInput("invalid native result page size"))?,
-            zone: unsafe { self.zone.as_ref() },
             final_agg: self.final_agg,
         };
         unsafe { bind_count(binding, self.execution) }
@@ -1252,7 +1230,6 @@ pub unsafe extern "C" fn scheduled_count_drop(fragment: *mut Fragment) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::dag::tests::request;
     use crate::failure::tests::{assert_failed, assert_failed_as, take_through_abi};
 
     unsafe extern "C" fn running(_: *mut c_void) -> bool {
@@ -1283,7 +1260,6 @@ mod tests {
             output_type: field(8, 0),
             concat: std::ptr::null(),
         };
-        let zone = CountZone(CivilTimeZone::UTC);
         let bind = |calls: &[CountCall], execution| {
             crate::failure::take();
             let declarations = NativeCountPlan {
@@ -1296,7 +1272,6 @@ mod tests {
                 output_group_count: groups.len(),
                 calls: calls.as_ptr(),
                 call_count: calls.len(),
-                zone: &zone,
                 execution,
                 final_agg: false,
             };
@@ -1416,7 +1391,6 @@ mod tests {
             array: 0,
         };
         let groups = [0];
-        let zone = CountZone(CivilTimeZone::UTC);
         let bound = unsafe {
             bind_count(
                 CountBinding {
@@ -1430,7 +1404,6 @@ mod tests {
                         output_type: field,
                         concat: std::ptr::null(),
                     }],
-                    zone: Some(&zone),
                     page_rows: NonZeroUsize::MIN,
                     final_agg: false,
                 },
@@ -1507,7 +1480,6 @@ mod tests {
         use std::collections::BTreeMap;
 
         let groups = [0];
-        let zone = CountZone(CivilTimeZone::UTC);
         let count = count_test_call(0, &[]);
         let bound = unsafe {
             bind_count(
@@ -1516,7 +1488,6 @@ mod tests {
                     groups: &groups,
                     output_groups: &groups,
                     calls: &[count],
-                    zone: Some(&zone),
                     page_rows: NonZeroUsize::new(2).unwrap(),
                     final_agg: false,
                 },
@@ -1593,7 +1564,6 @@ mod tests {
         filter_null: bool,
     ) -> Result<Vec<Option<arrow_buffer::i256>>, String> {
         let fields = vec![NOT_NULL_BIGINT; columns.len()];
-        let zone = CountZone(CivilTimeZone::UTC);
         let grouped = !groups.is_empty();
         let bound = unsafe {
             bind_count(
@@ -1602,7 +1572,6 @@ mod tests {
                     groups,
                     output_groups: groups,
                     calls,
-                    zone: Some(&zone),
                     page_rows: NonZeroUsize::new(8).unwrap(),
                     final_agg: false,
                 },
@@ -1832,7 +1801,6 @@ mod tests {
             output_group_count: 0,
             calls: std::ptr::null(),
             call_count: 0,
-            zone: std::ptr::null(),
             execution: 0,
             final_agg: false,
         };
@@ -1860,7 +1828,6 @@ mod tests {
                 output_group_count: 0,
                 calls: calls.as_ptr(),
                 call_count: calls.len(),
-                zone: std::ptr::null(),
                 execution: 0,
                 final_agg: true,
             }
@@ -1939,7 +1906,6 @@ mod tests {
             output_type: field(246, 0, 65, 0),
             concat: std::ptr::null(),
         }];
-        let zone = CountZone(CivilTimeZone::UTC);
         for (groups, final_agg) in [
             (&[0usize][..], true),
             (&[0], false),
@@ -1959,7 +1925,6 @@ mod tests {
                     output_group_count: groups.len(),
                     calls: calls.as_ptr(),
                     call_count: calls.len(),
-                    zone: &zone,
                     execution: 0,
                     final_agg,
                 }
@@ -1972,51 +1937,6 @@ mod tests {
             );
             unsafe { scheduled_count_drop(fragment) };
         }
-    }
-
-    #[test]
-    fn grouped_count_resolves_zone_before_any_lane_is_created() {
-        use crate::bound::Message;
-        use tiforth_host_binding::Decline;
-        let bind = |dag, needs_zone| {
-            let mut error = String::new();
-            let msg = Message::capture_settings_error(&mut error);
-            let zone = unsafe { scheduled_count_zone(dag, needs_zone, msg) };
-            let value = unsafe { zone.as_ref() }.map(|zone| zone.0);
-            unsafe { scheduled_count_drop_zone(zone) };
-            match value {
-                Some(zone) => {
-                    assert!(error.is_empty());
-                    Ok(zone)
-                }
-                None => Err(error),
-            }
-        };
-        assert_eq!(
-            bind(request(b"America/New_York", 0), true),
-            Ok(CivilTimeZone::named("America/New_York").unwrap())
-        );
-        assert_eq!(
-            bind(request(b"", 20_700), true),
-            Ok(CivilTimeZone::fixed(20_700).unwrap())
-        );
-        for (dag, key) in [
-            (request(b"UTC\0tail", 0), "time zone name"),
-            (request(b"", i64::MAX), "time zone offset"),
-        ] {
-            assert_eq!(
-                bind(dag, true),
-                Err(format!("statement_settings {}", Decline::Statement(key)))
-            );
-        }
-        assert!(bind(request(b"UTC\0tail", 0), false).is_ok());
-        assert_eq!(
-            bind(crate::dag::tests::invalid_precision(), false),
-            Err(format!(
-                "statement_settings {}",
-                Decline::Statement("div_precision_increment")
-            ))
-        );
     }
 
     /// With the receipt (plan #190 §10), exporting a result page stamps the

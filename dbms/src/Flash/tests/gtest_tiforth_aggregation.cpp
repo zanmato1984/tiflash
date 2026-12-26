@@ -489,6 +489,25 @@ try
 }
 CATCH
 
+// The scan has moved a TIMESTAMP to the session's time zone, and TiDB groups by
+// that civil time: two instants of the hour that daylight saving repeats are
+// one group (Go 455ad14a, 2026-11-01 08:30 and 09:30 UTC in Los Angeles).
+TEST_F(TiForthAggregationTest, TimestampKeys)
+try
+{
+    auto request = declare(scan().aggregation({Count(col("n"))}, {col("dt")}).build(context));
+    request->set_time_zone_name("America/Los_Angeles");
+    auto & aggregation = *request->mutable_root_executor()->mutable_aggregation();
+    aggregation.mutable_group_by(0)->mutable_field_type()->set_tp(TiDB::TypeTimestamp);
+    for (auto & column : *aggregation.mutable_child()->mutable_tbl_scan()->mutable_columns())
+    {
+        if (column.tp() == TiDB::TypeDatetime)
+            column.set_tp(TiDB::TypeTimestamp);
+    }
+    check("TIMESTAMP", request);
+}
+CATCH
+
 // TiDB compares JSON numbers by value, whatever their encoding, and orders a
 // string above every number. TiFlash's own aggregate compares the encodings.
 TEST_F(TiForthAggregationTest, JsonByValue)

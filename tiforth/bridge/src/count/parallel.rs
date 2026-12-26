@@ -470,7 +470,6 @@ mod tests {
                 output_group_count: 0,
                 calls: calls.as_ptr(),
                 call_count: calls.len(),
-                zone: std::ptr::null(),
                 execution: 0,
                 final_agg: true,
             }

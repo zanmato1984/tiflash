@@ -927,8 +927,8 @@ try
         context.context->setSetting("tiforth_route_receipt", Field(was_receipt));
     });
     const auto value = lit(Field(String(100, 'v')));
-    // The mock declares this call UNSIGNED, which TiForth's catalog declines.
-    const auto declined = plusInt(col("a"), lit(Field(Int64{1})));
+    // TiForth's catalog has no bitwise AND, so the Projection stays native.
+    const auto declined = makeASTFunction("bitand", col("a"), lit(Field(Int64{1})));
     for (const auto * const other : {"u", "w"})
     {
         SCOPED_TRACE(other);
@@ -936,8 +936,10 @@ try
                            .project({value, declined})
                            .filter(gt(col(value->getColumnName()), lit(Field(String(other)))))
                            .build(context);
-        for (auto & condition : *request->mutable_root_executor()->mutable_selection()->mutable_conditions())
-            signedCalls(condition);
+        // The mock compares every type as integers.
+        auto & condition = *request->mutable_root_executor()->mutable_selection()->mutable_conditions(0);
+        signedCalls(condition);
+        condition.set_sig(tipb::ScalarFuncSig::GTString);
         const auto off = runArm(request, false, true);
         const auto on = runArm(request, true, true);
         ASSERT_COLUMNS_EQ_UR(off.result, on.result);

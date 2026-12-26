@@ -119,36 +119,6 @@ pub struct Message {
         unsafe extern "C" fn(*mut c_void, u16, *const c_char, *const c_char, *const c_char, usize),
 }
 impl Message {
-    pub(crate) fn run_settings<T>(&self, f: impl FnOnce() -> Result<T, Decline>) -> Option<T> {
-        self.run(|| f().map_err(Failure::settings))
-    }
-
-    #[cfg(test)]
-    pub(crate) fn capture_settings_error(output: &mut String) -> Self {
-        unsafe extern "C" fn capture(
-            state: *mut c_void,
-            _code: u16,
-            _sqlstate: *const c_char,
-            origin: *const c_char,
-            text: *const c_char,
-            len: usize,
-        ) {
-            let origin = unsafe { std::ffi::CStr::from_ptr(origin) };
-            let text = unsafe { std::slice::from_raw_parts(text.cast::<u8>(), len) };
-            unsafe {
-                *state.cast::<String>() = format!(
-                    "{} {}",
-                    origin.to_string_lossy(),
-                    String::from_utf8_lossy(text)
-                )
-            };
-        }
-        Self {
-            state: std::ptr::from_mut(output).cast(),
-            write: capture,
-        }
-    }
-
     fn run<T>(&self, f: impl FnOnce() -> Result<T, Failure>) -> Option<T> {
         match catch_unwind(AssertUnwindSafe(f))
             .unwrap_or_else(|_| Err(Failure::transport("Rust panic at TiFlash boundary")))

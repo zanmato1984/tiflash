@@ -29,9 +29,6 @@ extern "C" {
 struct CountFragment;
 struct BoundCountPlan;
 struct ParallelCountFragment;
-struct CountZone;
-CountZone * scheduled_count_zone(BoundFlashDagSettings, bool, BoundFlashMessage);
-void scheduled_count_drop_zone(CountZone *);
 enum class CountKind : uint32_t
 {
     Rows, Null, Column, Distinct, Subtotal, Min, Max, FirstRow, RawApproxDistinct, DecimalSum, SumInt, RealSum,
@@ -76,7 +73,6 @@ struct NativeCountPlan
     size_t output_group_count;
     const CountCall * calls;
     size_t call_count;
-    const CountZone * zone;
     CountExecution execution;
     bool final_agg;
 };

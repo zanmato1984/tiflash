@@ -174,7 +174,6 @@ impl Plan {
                 concat: std::ptr::null(),
             })
             .collect();
-        let zone = CountZone(CivilTimeZone::UTC);
         let groups = self.groups();
         crate::failure::take();
         let mut fragment = std::ptr::null_mut();
@@ -189,7 +188,6 @@ impl Plan {
                 output_group_count: groups.len(),
                 calls: calls.as_ptr(),
                 call_count: calls.len(),
-                zone: &zone,
                 execution: 0,
                 final_agg: self.final_agg,
             }
@@ -250,7 +248,6 @@ impl Plan {
                 concat: std::ptr::null(),
             })
             .collect();
-        let zone = CountZone(CivilTimeZone::UTC);
         let groups = self.groups();
         crate::failure::take();
         let mut fragment: *mut ParallelFragment = std::ptr::null_mut();
@@ -266,7 +263,6 @@ impl Plan {
                 output_group_count: groups.len(),
                 calls: calls.as_ptr(),
                 call_count: calls.len(),
-                zone: &zone,
                 execution: 0,
                 final_agg: self.final_agg,
             }

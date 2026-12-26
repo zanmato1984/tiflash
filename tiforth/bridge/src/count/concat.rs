@@ -212,7 +212,6 @@ mod tests {
             output_type: field(0xfc, 0, -46),
             concat: &concat,
         }];
-        let zone = CountZone(CivilTimeZone::UTC);
         let plan = unsafe {
             bind_count(
                 CountBinding {
@@ -221,7 +220,6 @@ mod tests {
                     output_groups: &[],
                     calls: &calls,
                     page_rows: NonZeroUsize::new(8).unwrap(),
-                    zone: Some(&zone),
                     final_agg: true,
                 },
                 0,

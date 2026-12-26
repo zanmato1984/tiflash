@@ -29,7 +29,6 @@
 
 #include "../tiflash-bound/BoundDiagnostic.h"
 #include "../tiflash-bound/BoundPlan.h"
-#include "../tiflash-bound/DagSettings.h"
 #include "../tiflash-bound/FoldedProfile.h"
 #include "../tiflash-bound/NativeBlock.h"
 #include "../tiflash-bound/RouteLog.h"
@@ -936,24 +935,6 @@ const tipb::Aggregation & originalAggregation(const Context & ctx, const String 
     return *original;
 }
 
-// Each lane copies the resolved zone. Only TIMESTAMP keys require a
-// civil-to-UTC conversion. Scalar COUNT has no grouping zone.
-using ZonePtr = std::unique_ptr<CountZone, decltype(&scheduled_count_drop_zone)>;
-ZonePtr bindZone(const Context & ctx, const Prepared & plan)
-{
-    CountZone * zone = nullptr;
-    if (!plan.groups.empty())
-    {
-        const bool needs_zone = std::any_of(plan.groups.begin(), plan.groups.end(),
-            [&](size_t index) { return plan.fields.at(index).tp == TiDB::TypeTimestamp; });
-        const auto dag = TiForthBound::dagSettings(*ctx.getDAGContext()->dag_request);
-        TiForthBound::Failure failure;
-        zone = scheduled_count_zone(dag, needs_zone, failure.receiver());
-        failure.check(zone != nullptr);
-    }
-    return ZonePtr(zone, scheduled_count_drop_zone);
-}
-
 // Pending failure reasons belong to the calling thread. Read them before
 // another bridge operation. A quota refusal carries the host's own exception.
 std::optional<TiForthBridge::ClassifiedFailure> takeFailureForStatus(int status)
@@ -997,7 +978,6 @@ BoundCountPtr bindBridgePlan(
     bool final,
     int & status)
 {
-    const auto zone = bindZone(ctx, plan);
     const NativeCountPlan declarations{
         ctx.getSettingsRef().max_block_size,
         plan.fields.data(),
@@ -1008,7 +988,6 @@ BoundCountPtr bindBridgePlan(
         plan.output_groups.size(),
         plan.calls.data(),
         plan.calls.size(),
-        zone.get(),
         execution,
         final,
     };

@@ -559,9 +559,22 @@ name = "tiforth-pipeline"
 version = "0.1.0"
 dependencies = [
  "arrow-array",
- "arrow-data",
  "arrow-schema",
  "broken-pipeline",
+ "tiforth-types",
+]
+
+[[package]]
+name = "tiforth-test-expression"
+version = "0.0.0"
+dependencies = [
+ "arrow-array",
+ "arrow-schema",
+ "tiforth-expression",
+ "tiforth-functions",
+ "tiforth-memory",
+ "tiforth-test-host",
+ "tiforth-test-statement",
  "tiforth-types",
 ]
 
@@ -570,6 +583,14 @@ name = "tiforth-test-host"
 version = "0.0.0"
 dependencies = [
  "tiforth-memory",
+]
+
+[[package]]
+name = "tiforth-test-statement"
+version = "0.0.0"
+dependencies = [
+ "tiforth-functions",
+ "tiforth-types",
 ]
 
 [[package]]
@@ -588,6 +609,7 @@ dependencies = [
  "tiforth-memory",
  "tiforth-operator",
  "tiforth-pipeline",
+ "tiforth-test-expression",
  "tiforth-test-host",
  "tiforth-types",
 ]
