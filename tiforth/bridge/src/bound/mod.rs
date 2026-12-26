@@ -19,7 +19,16 @@ use std::{
 pub(crate) use stream::PipeCall;
 use tiforth_functions::scalar::RegistryError;
 use tiforth_host_binding::Decline;
-use tiforth_operator::UnsupportedOperator;
+use tiforth_operator::{UnsupportedOperator, expression_program::ProgramError};
+/// The code of an error Go raises without one.
+pub(crate) const UNCODED: u16 = 1105;
+/// Go's text of such an error, if a row of the program raised one.
+pub(crate) fn client_text(error: &ArrowError) -> Option<String> {
+    match error {
+        ArrowError::ExternalError(cause) => cause.downcast_ref::<ProgramError>()?.client_text(),
+        _ => None,
+    }
+}
 #[derive(Debug)]
 pub(crate) struct Failure {
     code: u16,
@@ -48,8 +57,17 @@ impl Failure {
         }
     }
 
-    /// Why a run ended: TiFlash's own failure as it was, or the core's error.
+    /// Why a run ended: TiFlash's own failure as it was, an error for the
+    /// client ([`client_text`]), or the core's error.
     fn run(error: ArrowError) -> Self {
+        if let Some(text) = client_text(&error) {
+            return Self {
+                code: UNCODED,
+                state: "HY000",
+                origin: b"statement\0",
+                text,
+            };
+        }
         match error {
             ArrowError::ExternalError(error) => match error.downcast() {
                 Ok(failure) => *failure,

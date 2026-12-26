@@ -11,7 +11,9 @@ use arrow_schema::{DataType, Field, Schema, SchemaRef};
 use broken_pipeline::{OpOutput, PipeOperator, SharedPipeOp, TaskContext};
 use tiforth_functions::scalar::{ConditionLevel, KernelError};
 use tiforth_memory::{HostMemory, ScalarLayout, SiteId};
-use tiforth_operator::{batch_rows::materialized, expression_program::ProgramError};
+use tiforth_operator::{
+    aggregate::AggregateError, batch_rows::materialized, expression_program::ProgramError,
+};
 use tiforth_types::{
     BatchPage, DecimalIntermediateLayout, IntegerStorage, IntegerWord, PageColumn, SqlKind,
     SqlType, statement::RenderedCondition, with_integer_storage,
@@ -49,14 +51,29 @@ impl Observer {
         condition: RenderedCondition<'_>,
     ) -> Result<(), KernelError> {
         let message = bound::display(condition)?;
+        self.send(
+            level == ConditionLevel::Warning,
+            condition.template.mysql_code,
+            condition.template.sqlstate,
+            &message,
+        )
+    }
+
+    fn send(
+        self,
+        warning: bool,
+        code: u16,
+        sqlstate: [u8; 5],
+        text: &[u8],
+    ) -> Result<(), KernelError> {
         let status = unsafe {
             (self.report)(
                 self.state,
-                level == ConditionLevel::Warning,
-                condition.template.mysql_code,
-                condition.template.sqlstate.as_ptr(),
-                message.as_ptr(),
-                message.len(),
+                warning,
+                code,
+                sqlstate.as_ptr(),
+                text.as_ptr(),
+                text.len(),
             )
         };
         if status == 0 {
@@ -120,7 +137,7 @@ impl NativeCountPrefix {
         let columns = prefix_columns(&mut prefix.composition, &input.schema, &input.fsp, slots)?;
         let (schema, fsp) = prefix.composition.import().map_err(transport)?;
         let observer = self.observer;
-        let mut pipes = bound::input_prefix::<Types>(
+        let pipes = bound::input_prefix::<Types>(
             &prefix,
             input.memory.clone(),
             lanes,
@@ -128,6 +145,10 @@ impl NativeCountPrefix {
             move |lane, call| observer.called(lane, call),
         )
         .map_err(transport)?;
+        let mut pipes: Vec<SharedPipeOp<Types>> = pipes
+            .into_iter()
+            .map(|inner| Arc::new(Reported { inner, observer }) as _)
+            .collect();
         pipes.push(Arc::new(AggregateInput {
             schema: std::mem::replace(&mut input.schema, schema),
             columns,
@@ -135,6 +156,38 @@ impl NativeCountPrefix {
         }));
         input.fsp = fsp.into();
         Ok(pipes)
+    }
+}
+
+/// An expression pipe before the aggregate. It gives the host the text of an
+/// error without a MySQL code, as a separate expression stage does.
+struct Reported {
+    inner: SharedPipeOp<Types>,
+    observer: Observer,
+}
+
+impl PipeOperator<Types> for Reported {
+    fn name(&self) -> &str {
+        self.inner.name()
+    }
+
+    fn pipe(
+        &self,
+        ctx: &TaskContext<Types>,
+        lane: usize,
+        input: Option<Batch>,
+    ) -> Result<OpOutput<Batch>, Error> {
+        self.inner.pipe(ctx, lane, input).inspect_err(|error| {
+            if let Error::Operator(AggregateError::Arrow(error)) = error
+                && let Some(text) = bound::client_text(error)
+            {
+                // The run fails either way; the host raises the first error it
+                // was given.
+                let _ = self
+                    .observer
+                    .send(false, bound::UNCODED, *b"HY000", text.as_bytes());
+            }
+        })
     }
 }
 

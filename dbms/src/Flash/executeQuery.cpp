@@ -156,7 +156,8 @@ std::optional<QueryExecutorPtr> executeAsPipeline(Context & context, bool intern
     auto memory_tracker = prepareQueryLevelMemoryTracker(context, dag_context, internal);
     // Read the TiForth switch and route receipt once, before planning.
     const auto & settings = context.getSettingsRef();
-    dag_context.tiforth = {.enabled = settings.tiforth_enabled, .route_receipt = settings.tiforth_route_receipt};
+    dag_context.tiforth.enabled = settings.tiforth_enabled;
+    dag_context.tiforth.route_receipt = settings.tiforth_route_receipt;
     const bool tiforth_enabled = dag_context.tiforth.enabled;
     // Internal queries still need a tracker for the TiForth allocator.
     // As with native execution, max_memory_usage does not limit them.

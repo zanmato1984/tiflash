@@ -14,6 +14,7 @@
 
 #pragma once
 
+#include <chrono>
 #include <cstddef>
 #include <mutex>
 #include <unordered_map>
@@ -555,6 +556,8 @@ public:
         bool enabled = false;
         bool route_receipt = false;
         bool registered() const { return enabled || route_receipt; }
+        /// The clock of the request: every clock function in it reads this.
+        std::chrono::system_clock::time_point now = std::chrono::system_clock::now();
     } tiforth;
 
 private:
