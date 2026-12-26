@@ -49,6 +49,9 @@ PhysicalPlanNodePtr PhysicalProjection::build(
     for (const auto & expr : projection.exprs())
     {
         auto expr_name = analyzer.getActions(expr, project_actions);
+        // TiForth reads a column in the type the plan declares, not in the one a native function returns.
+        if (TiForthBound::enabled(context))
+            expr_name = analyzer.appendCastAfterProjection(expr, project_actions, expr_name);
         const auto & col = project_actions->getSampleBlock().getByName(expr_name);
         schema.emplace_back(col.name, col.type);
     }

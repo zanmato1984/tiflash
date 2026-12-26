@@ -3,6 +3,7 @@
 #include <Common/Logger.h>
 #include <Flash/Coprocessor/DAGContext.h>
 #include <Flash/Planner/PhysicalPlanNode.h>
+#include <Flash/Planner/Plans/PhysicalExpand2.h>
 #include <Flash/Planner/Plans/PhysicalMockTableScan.h>
 #include <Flash/Planner/Plans/PhysicalTableScan.h>
 #include <Interpreters/Context.h>
@@ -37,13 +38,12 @@ bool hostOperator(PlanType type)
     }
 }
 
-// The reason of a native stage whose own check recorded none. An aggregate's
-// check always records one.
+// The reason of a native stage whose own check recorded none. The check of an
+// aggregate or a Filter always records one.
 const char * nativeReason(PlanType type)
 {
     switch (type.enum_value)
     {
-    case PlanType::Filter: return "F05";
     case PlanType::Projection: return "F04";
     case PlanType::Join:
     case PlanType::JoinBuild:
@@ -60,6 +60,12 @@ const char * nativeReason(PlanType type)
     default:
         throw std::logic_error("missing TiFlash executor route classification");
     }
+}
+
+// TiFlash gives the Expand of a ROLLUP the plan type of a Filter.
+PlanType planType(const PhysicalPlanNode & plan)
+{
+    return dynamic_cast<const PhysicalExpand2 *>(&plan) ? PlanType(PlanType::Expand) : plan.tp();
 }
 
 bool aggregation(PlanType type)
@@ -131,7 +137,7 @@ String routePlanId(const PhysicalPlanNode & plan)
 
 void recordRoute(const Context & ctx, const PhysicalPlanNode & plan, Operator & executor)
 {
-    const auto type = plan.tp();
+    const auto type = planType(plan);
     const auto id = routePlanId(plan);
     const auto route = routeDecision(ctx, id);
     if (!route)
