@@ -450,7 +450,8 @@ private:
         }
         // TiDB drops the DISTINCT when one argument is a unique key, which
         // leaves a COUNT of several. As in native TiFlash, a row counts when
-        // none of them is NULL.
+        // none of them is NULL. Go's own COUNT, and Rust TiDB's after it,
+        // reads the first argument only and counts too many rows.
         std::vector<int> nullable;
         for (size_t i = 0; i < names.size(); ++i)
             if (input.getByName(names[i]).type->isNullable())
