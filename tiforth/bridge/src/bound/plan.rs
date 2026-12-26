@@ -17,7 +17,7 @@ use std::sync::OnceLock;
 use tiforth_expression::BoundExpression;
 use tiforth_functions::scalar::{ResultType, SessionCapabilities};
 use tiforth_host_binding::{
-    CallMetadata, CarrierSupport, Constant, ConstantKind, ConstantValue,
+    CallMetadata, CarrierSupport, Constant, ConstantError, ConstantKind, ConstantValue,
     DecimalCarrier, Decline, HostBinding, HostTree, NodeBinding, NodeKind, ScalarSig, TreeError,
     WireField,
 };
@@ -353,7 +353,10 @@ impl HostTree for Tree<'_> {
         }
         node.constant()?
             .bind(&node.declared)
-            .map_err(|error| Failure::transport_text(error.to_string()))
+            .map_err(|error| match error {
+                ConstantError::Declaration(decline) => declined(decline),
+                ConstantError::Value { .. } => Failure::transport_text(error.to_string()),
+            })
     }
 
     fn constant_value(&self, node: usize) -> Option<ConstantValue> {
@@ -1716,6 +1719,23 @@ mod tests {
             .err()
             .unwrap();
         assert_eq!(failure.origin, b"tiforth_protocol\0");
+    }
+
+    /// The operator with such a constant stays native, as with such a column.
+    #[test]
+    fn a_constant_of_an_unknown_collation_is_declined() {
+        let text = FieldType {
+            tp: 0xfe,
+            collate: 0,
+            ..bigint(0)
+        };
+        let mut constant = node(text, BYTES, 0, S::UNSPECIFIED, &[]);
+        (constant.bytes, constant.size) = (b"a".as_ptr(), 1);
+        let failure = unsafe { bind(&[], &[constant], &[0], false, &dag()) }
+            .err()
+            .expect("declined");
+        assert_eq!(failure.origin, b"tiforth_catalog_decline\0");
+        assert_eq!(failure.text, Decline::Collation(0).to_string());
     }
 
     /// A comparison is declared BIGINT and is a Boolean in TiForth.

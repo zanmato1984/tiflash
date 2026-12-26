@@ -1756,6 +1756,33 @@ try
 }
 CATCH
 
+// SELECT 0.00, 0.00 of a UNION ALL whose other branch makes the first column a
+// DECIMAL(30,2) and the second a DECIMAL(8,2) (issue_8111.test).
+TEST_F(TiForthRouteReceiptTest, OneConstantUnderTwoDeclarationsIsTwoColumns)
+try
+{
+    enablePipeline(true);
+    const UInt64 was_enabled = context.context->getSettingsRef().tiforth_enabled;
+    const UInt64 was_receipt = context.context->getSettingsRef().tiforth_route_receipt;
+    SCOPE_EXIT({
+        context.context->setSetting("tiforth_enabled", Field(was_enabled));
+        context.context->setSetting("tiforth_route_receipt", Field(was_receipt));
+    });
+    const auto request = context.scan("test_db", "receipt").project({col("a"), col("b")}).build(context);
+    auto & project = *request->mutable_root_executor()->mutable_projection();
+    *project.mutable_exprs(0) = decimalConstant(0, 2, declaredDecimal(30, 2));
+    *project.mutable_exprs(1) = decimalConstant(0, 2, declaredDecimal(8, 2));
+    const auto on = runArm(request, true, true);
+    const std::vector<std::optional<String>> zeros(4, "0.00");
+    ASSERT_COLUMNS_EQ_R(
+        (ColumnsWithTypeAndName{
+            createColumn<Nullable<Decimal128>>(std::make_tuple(30, 2), zeros),
+            createColumn<Nullable<Decimal32>>(std::make_tuple(8, 2), zeros)}),
+        on.result);
+    expectNoNativeExecutor(on.records);
+}
+CATCH
+
 // Go declares a DECIMAL result UNSIGNED where it converts an unsigned integer
 // (the argument of an AVG, for one) or where every branch of an IFNULL, a CASE
 // or a COALESCE is UNSIGNED, and never for arithmetic. The flag changes one

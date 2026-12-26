@@ -962,6 +962,11 @@ PhysicalPlanNodePtr plan(
                 name = "tiforth_" + id + "_" + std::to_string(i);
             }
             const auto & type = result_types[static_cast<size_t>(i)];
+            // TiFlash gives a DECIMAL literal the type of its value and names it
+            // after that one. A column of TiForth has the declared type, so its
+            // name must tell two declarations of one value apart.
+            if (result.has(name) && !type->equals(*result.getByName(name).type))
+                name += "_" + type->getName();
             const auto & native_sample = actions->getSampleBlock();
             ColumnPtr column;
             if ((isLiteralExpr(e) || e.tp() == tipb::ColumnRef) && native_sample.has(name))
