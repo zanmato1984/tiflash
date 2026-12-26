@@ -649,12 +649,12 @@ const OUTPUT_NARROW_SITE: SiteId = SiteId::host(0x5186);
 /// Narrow the working DECIMAL results of a Projection to the fitted
 /// coefficients TiFlash writes back, or `None` when no result is working.
 /// TiFlash's Decimal columns keep no working header, so the native boundary
-/// is where Go's value is presented: rounded half up to its result scale,
-/// which must be the declared scale, as Go's `MyDecimal.String` rounds to
-/// `resultFrac` (types/mydecimal.go:277-282 at 455ad14a). Only hidden
-/// working digits beyond that scale are
-/// rounded away; a value whose result scale differs from the declaration or
-/// whose rounded coefficient exceeds the declared precision is an internal
+/// is where Go's value is presented: rounded half up to the declared scale, as
+/// Go's `MyDecimal.String` rounds to `resultFrac` (types/mydecimal.go:277-282
+/// at 455ad14a). The result scale is the declared one, or a larger one under
+/// a constant that Go sends with more digits than it declares (a folded 1/3 is
+/// 0.333333333 declared DECIMAL(6,4)). A value with a smaller result scale, or
+/// whose rounded coefficient exceeds the declared precision, is an internal
 /// error, never a truncation. Working values between TiForth operators keep
 /// their words.
 pub(crate) fn narrow_output_decimals(
@@ -687,7 +687,7 @@ fn narrow_output(
             "a working DECIMAL result is not in the words layout",
         ));
     };
-    if result_scale != scale {
+    if result_scale < scale {
         return Err(NativeError::transport(format!(
             "a working DECIMAL result at scale {result_scale} is declared DECIMAL({precision},{scale})"
         )));
@@ -1675,6 +1675,29 @@ mod tests {
     }
 
     #[test]
+    fn working_outputs_past_the_declared_scale_are_rounded_to_it() {
+        let host = TestHost::new(1 << 20);
+        // 9.989 and 1.245 times 0.333333333, the 1/3 that Go sends.
+        let batch = working_batch(
+            decimal_type(18, 7),
+            &[
+                Some(words(false, 9, 12, 12, &[3, 329_666_663, 337_000_000])),
+                Some(words(true, 9, 12, 12, &[0, 414_999_999, 585_000_000])),
+                None,
+            ],
+        );
+        let native = narrow_output_decimals(&batch, &host.memory())
+            .unwrap()
+            .unwrap();
+        let values = native.column(0).as_primitive::<Decimal128Type>();
+        assert_eq!(values.value(0), 33_296_667);
+        assert_eq!(values.value(1), -4_150_000);
+        assert!(values.is_null(2));
+        drop(native);
+        assert_eq!(host.stats().live_bytes, 0);
+    }
+
+    #[test]
     fn working_outputs_outside_the_declaration_are_internal_errors() {
         let host = TestHost::new(1 << 20);
         for (ty, value) in [
@@ -1685,9 +1708,9 @@ mod tests {
                 decimal_type(9, 4),
                 words(false, 9, 9, 4, &[99_999, 999_950_000]),
             ),
-            // A result scale other than the declared one.
+            // A result scale below the declared one.
             (
-                decimal_type(10, 2),
+                decimal_type(10, 4),
                 words(false, 9, 3, 3, &[1, 500_000_000]),
             ),
         ] {
