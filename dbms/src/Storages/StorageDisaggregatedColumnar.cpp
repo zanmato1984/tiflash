@@ -701,12 +701,18 @@ void StorageDisaggregated::filterConditionsWithPushedDownFilters(
     // Columnar reader uses late-materialization filters only to reduce packs loaded from disk.
     // It does not guarantee that all rows failing those filters are removed, so merge them into
     // FilterConditions and re-apply them in the TiFlash pipeline for correctness.
-    FilterConditions conditions(filter_conditions.executor_id, filter_conditions.conditions);
+    FilterConditions conditions;
+    if (filter_conditions.runsInScan())
+        conditions = filter_conditions;
     conditions.conditions.MergeFrom(table_scan.getPushedDownFilters());
     if (conditions.hasValue())
     {
         ::DB::executePushedDownFilter(exec_context, group_builder, conditions, analyzer, log);
-        context.getDAGContext()->addOperatorProfileInfos(conditions.executor_id, group_builder.getCurProfileInfos());
+        // A Filter that runs above the scan records its own profile.
+        if (!filter_conditions.runs_above_scan)
+            context.getDAGContext()->addOperatorProfileInfos(
+                conditions.executor_id,
+                group_builder.getCurProfileInfos());
     }
 }
 
