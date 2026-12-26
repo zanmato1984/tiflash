@@ -155,24 +155,7 @@ struct Encoding
     std::vector<BoundFlashType> fields;
     std::vector<BoundFlashExpr> exprs;
     std::deque<std::vector<size_t>> children;
-    // The coefficients of the DECIMAL constants as 32-byte words.
-    std::deque<std::array<UInt8, 32>> coefficients;
     std::optional<UnknownExprId> unknown;
-
-    template <typename T>
-    bool addDecimal(const Field & value, BoundFlashExpr & item)
-    {
-        if (value.getType() != Field::TypeToEnum<DecimalField<T>>::value)
-            return false;
-        const auto & decimal = value.get<DecimalField<T>>();
-        const Decimal256 wide(Int256(decimal.getValue().value));
-        auto & words = coefficients.emplace_back();
-        decimal256Words(&wide, 0, 1, words.data());
-        item.number = decimal.getScale();
-        item.bytes = words.data();
-        item.size = words.size();
-        return true;
-    }
 
     std::optional<size_t> add(const tipb::Expr & e)
     {
@@ -214,9 +197,9 @@ struct Encoding
             item.tag = 2;
             item.number = decodeDAGUInt64(e.val());
             break;
-        case tipb::Float32: // the double Go widened the FLOAT to
+        case tipb::Float32:
         case tipb::Float64:
-            item.tag = 3;
+            item.tag = e.tp() == tipb::Float32 ? 12 : 3;
             item.number = std::bit_cast<UInt64>(decodeDAGFloat64(e.val()));
             break;
         case tipb::String:
@@ -236,14 +219,10 @@ struct Encoding
             item.number = decodeDAGInt64(e.val());
             break;
         case tipb::MysqlDecimal:
-        {
             item.tag = 10;
-            const auto value = decodeDAGDecimal(e.val());
-            if (!addDecimal<Decimal32>(value, item) && !addDecimal<Decimal64>(value, item)
-                && !addDecimal<Decimal128>(value, item) && !addDecimal<Decimal256>(value, item))
-                throw std::logic_error("a DECIMAL constant of an unknown width");
+            item.bytes = reinterpret_cast<const uint8_t *>(e.val().data());
+            item.size = e.val().size();
             break;
-        }
         case tipb::TiDBVectorFloat32:
             item.tag = 11;
             item.bytes = reinterpret_cast<const uint8_t *>(e.val().data());
@@ -259,7 +238,6 @@ struct Encoding
             item.size = e.val().size();
             break;
         case tipb::MysqlBit:
-            // Go serializes a KindBinaryLiteral constant as MysqlBit.
             item.tag = 8;
             item.bytes = reinterpret_cast<const uint8_t *>(e.val().data());
             item.size = e.val().size();

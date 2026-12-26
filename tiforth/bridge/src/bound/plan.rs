@@ -13,19 +13,18 @@ use crate::dag::DagSettings;
 use arrow_buffer::i256;
 use arrow_schema::Schema;
 use std::ffi::{CStr, c_char};
-use std::fmt;
-use std::sync::{Arc, OnceLock};
+use std::sync::OnceLock;
 use tiforth_expression::BoundExpression;
 use tiforth_functions::scalar::{ResultType, Scalar, SessionCapabilities};
 use tiforth_host_binding::{
-    CallMetadata, CarrierSupport, ConstantKind, ConstantValue, DecimalCarrier, Decline,
+    CallMetadata, CarrierSupport, Constant, ConstantKind, ConstantValue, DecimalCarrier, Decline,
     HostBinding, HostTree, NodeBinding, NodeKind, ScalarSig, TreeError, WireField,
     semantics::{HostSemantics, NanSign},
 };
 use tiforth_operator::{TiForthTypes, projection::Projection, selection::SelectionPlan};
 use tiforth_types::{
-    DateTimeValue, DecimalIntermediate, DecimalIntermediateLayout, LogicalField, LogicalSchema,
-    SqlKind, SqlType, decimal_fits, mysql::WireFieldType, statement::KnownSourceFlags,
+    DecimalIntermediate, DecimalIntermediateLayout, LogicalField, LogicalSchema,
+    mysql::WireFieldType, statement::KnownSourceFlags,
 };
 
 /// `BoundFlashField`: a node's tipb `FieldType` on the bound path. It adds
@@ -63,15 +62,16 @@ const BYTES: u32 = 4;
 const TIME: u32 = 5;
 const NULL: u32 = 6;
 const CALL: u32 = 7;
-/// tipb `MysqlBit`, Go's `KindBinaryLiteral` constant.
-const BINARY_LITERAL: u32 = 8;
+/// A BIT value's big-endian bytes.
+const BIT: u32 = 8;
 /// A TIME constant's nanoseconds.
 const DURATION: u32 = 9;
-/// A DECIMAL constant: its coefficient as a 32-byte little-endian word and its
-/// own scale in `number`.
+/// A DECIMAL constant as Go encodes it: see [`decimal`].
 const DECIMAL: u32 = 10;
 /// A VECTOR constant as Go stores it: the number of elements, then the elements.
 const VECTOR: u32 = 11;
+/// The double Go widened a FLOAT value to.
+const FLOAT32: u32 = 12;
 
 /// The declarations the page importer reads (`arrays::import`), by MySQL
 /// type code. ENUM (0xf7) stays declined, so routing is unchanged; the
@@ -170,62 +170,43 @@ fn tree_failure(error: TreeError<Failure>) -> Failure {
     }
 }
 
-/// A DECIMAL constant at the scale Go sent it with, which is the value's own
-/// and not the declared one (`encodeDatum`, pkg/expression/expr_to_pb.go).
-#[derive(Clone, Copy)]
-struct DecimalConstant {
-    coefficient: i256,
-    scale: u8,
-}
-
-impl DecimalConstant {
-    fn read(node: &Node<'_>) -> Option<Self> {
-        Some(Self {
-            coefficient: i256::from_le_bytes(node.bytes.try_into().ok()?),
-            scale: node.number.try_into().ok()?,
-        })
-    }
-
-    /// The value Go evaluates (`Constant.adjustDecimal`,
-    /// pkg/expression/constant.go at 455ad14a): one with fewer fractional
-    /// digits than declared is padded, one with more keeps them.
-    fn declared(self, precision: u8, scale: u8) -> Option<Scalar<'static>> {
-        let padding = scale.saturating_sub(self.scale);
-        let coefficient = i256::from_i128(10)
-            .checked_pow(padding.into())
-            .and_then(|factor| self.coefficient.checked_mul(factor))?;
-        let own = self.scale + padding;
-        if own == scale && decimal_fits(coefficient, precision) {
-            return Some(Scalar::Decimal { coefficient, scale });
+/// Go's `codec.EncodeDecimal`: the precision and the scale of the value itself,
+/// then its digits in groups of nine from the point outwards. The first byte's
+/// top bit is flipped, and every byte of a negative value.
+fn decimal(encoded: &[u8]) -> Option<DecimalIntermediate> {
+    const BYTES_OF: [usize; 10] = [0, 1, 1, 2, 2, 3, 3, 4, 4, 4];
+    let (&[precision, scale], digits) = encoded.split_first_chunk()?;
+    let integer = precision.checked_sub(scale)?;
+    let negative = digits.first()? & 0x80 == 0;
+    let mask = if negative { 0xff } else { 0 };
+    let mut digits = digits
+        .iter()
+        .enumerate()
+        .map(|(i, byte)| byte ^ mask ^ if i == 0 { 0x80 } else { 0 });
+    let groups = std::iter::once(integer % 9)
+        .chain(std::iter::repeat_n(9, usize::from(integer / 9 + scale / 9)))
+        .chain(std::iter::once(scale % 9));
+    let mut coefficient = i256::ZERO;
+    for group in groups {
+        let mut value = 0;
+        for _ in 0..BYTES_OF[usize::from(group)] {
+            value = value << 8 | u32::from(digits.next()?);
         }
-        DecimalIntermediate::from_fitted(coefficient, own, DecimalIntermediateLayout::Words)
-            .ok()
-            .map(Scalar::DecimalIntermediate)
-    }
-}
-
-/// Go's `MyDecimal.String`, which a diagnostic prints.
-impl fmt::Display for DecimalConstant {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let scale = usize::from(self.scale);
-        let digits = format!("{:0>1$}", self.coefficient.wrapping_abs(), scale + 1);
-        let (integer, fraction) = digits.split_at(digits.len() - scale);
-        if self.coefficient.is_negative() {
-            f.write_str("-")?;
+        let radix = 10_u32.pow(group.into());
+        if value >= radix {
+            return None;
         }
-        f.write_str(integer)?;
-        if scale != 0 {
-            write!(f, ".{fraction}")?;
-        }
-        Ok(())
+        coefficient = coefficient
+            .checked_mul(i256::from_i128(radix.into()))?
+            .checked_add(i256::from_i128(value.into()))?;
     }
-}
-
-fn vector(bytes: &[u8]) -> Option<Vec<f32>> {
-    let (count, elements) = bytes.split_first_chunk::<4>()?;
-    let (elements, rest) = elements.as_chunks::<4>();
-    (rest.is_empty() && elements.len() == u32::from_le_bytes(*count) as usize)
-        .then(|| elements.iter().copied().map(f32::from_le_bytes).collect())
+    if digits.next().is_some() {
+        return None;
+    }
+    if negative {
+        coefficient = coefficient.wrapping_neg();
+    }
+    DecimalIntermediate::from_coefficient(coefficient, scale, DecimalIntermediateLayout::Words).ok()
 }
 
 /// One node of the host's array, read once.
@@ -236,6 +217,28 @@ struct Node<'a> {
     bytes: &'a [u8],
     signature: ScalarSig,
     children: &'a [usize],
+}
+
+impl Node<'_> {
+    fn constant(&self) -> Result<Constant<'_>, Failure> {
+        Ok(match self.tag {
+            NULL => Constant::Null,
+            INT64 => Constant::Int64(self.number.cast_signed()),
+            UINT64 => Constant::Uint64(self.number),
+            FLOAT32 => Constant::Float32(f64::from_bits(self.number)),
+            FLOAT64 => Constant::Float64(f64::from_bits(self.number)),
+            BYTES => Constant::Bytes(self.bytes),
+            BIT => Constant::Bit(self.bytes),
+            TIME => Constant::Time(self.number),
+            DURATION => Constant::Duration(self.number.cast_signed()),
+            DECIMAL => Constant::Decimal(
+                decimal(self.bytes)
+                    .ok_or_else(|| Failure::transport("malformed DECIMAL constant"))?,
+            ),
+            VECTOR => Constant::Vector(self.bytes),
+            _ => return Err(Failure::transport("not a constant")),
+        })
+    }
 }
 
 /// The host's postorder array as the shared walk reads it.
@@ -261,8 +264,8 @@ impl<'a> Tree<'a> {
             }
             let signature = match item.tag {
                 CALL => ScalarSig::from_raw(item.signature),
-                COLUMN | INT64 | UINT64 | FLOAT64 | BYTES | TIME | NULL | BINARY_LITERAL
-                | DURATION | DECIMAL | VECTOR
+                COLUMN | INT64 | UINT64 | FLOAT32 | FLOAT64 | BYTES | BIT | TIME | DURATION
+                | DECIMAL | VECTOR | NULL
                     if children.is_empty() =>
                 {
                     ScalarSig::UNSPECIFIED
@@ -275,9 +278,7 @@ impl<'a> Tree<'a> {
                 ));
             }
             let bytes: &[u8] = match item.tag {
-                BYTES | BINARY_LITERAL | CALL | DECIMAL | VECTOR => unsafe {
-                    slice(item.bytes, item.size)?
-                },
+                BYTES | BIT | DECIMAL | VECTOR | CALL => unsafe { slice(item.bytes, item.size)? },
                 _ => &[],
             };
             nodes.push(Node {
@@ -304,75 +305,6 @@ impl<'a> Tree<'a> {
     }
 }
 
-/// The value of a constant other than bytes at its declared type. One TiForth
-/// cannot hold there leaves the operator native: the plan is valid.
-fn constant(node: &Node<'_>, ty: SqlType) -> Result<Scalar<'static>, Failure> {
-    let civil = |fsp| DateTimeValue::from_packed(node.number, fsp).map_err(|_| unfit());
-    Ok(match (node.tag, ty.kind) {
-        (INT64, SqlKind::Signed { .. }) => Scalar::I64(Some(node.number.cast_signed())),
-        (UINT64, SqlKind::Unsigned { .. }) => Scalar::U64(Some(node.number)),
-        // Go encodes a constant by its datum, not its declaration: the
-        // internal 0 and 1 (`NewZero`, `NewOne`) are Int64 datums typed
-        // TINYINT UNSIGNED, as in the `count = 0` guard Go's MPP AVG
-        // split pushes (`ConvertAvgForMPP`). A value both readings agree
-        // on binds as the declared type.
-        (INT64, SqlKind::Unsigned { .. }) if node.number.cast_signed() >= 0 => {
-            Scalar::U64(Some(node.number))
-        }
-        (UINT64, SqlKind::Signed { .. }) if node.number.cast_signed() >= 0 => {
-            Scalar::I64(Some(node.number.cast_signed()))
-        }
-        (FLOAT64, SqlKind::Float64) => Scalar::F64(Some(f64::from_bits(node.number))),
-        // Go widens a FLOAT to a double, which narrows back exactly.
-        (FLOAT64, SqlKind::Float32) => {
-            let value = f64::from_bits(node.number);
-            if f64::from(value as f32) != value {
-                return Err(unfit());
-            }
-            Scalar::F32(value as f32)
-        }
-        (TIME, SqlKind::Date) => Scalar::Date(civil(0)?),
-        (TIME, SqlKind::DateTime { fsp }) => Scalar::DateTime(Some(civil(fsp)?)),
-        (TIME, SqlKind::Timestamp { fsp }) => Scalar::Timestamp(civil(fsp)?),
-        (DURATION, SqlKind::Duration { fsp }) => Scalar::Duration {
-            nanoseconds: node.number.cast_signed(),
-            fsp,
-        },
-        (
-            DECIMAL,
-            SqlKind::Decimal {
-                precision, scale, ..
-            },
-        ) => DecimalConstant::read(node)
-            .and_then(|constant| constant.declared(precision, scale))
-            .ok_or_else(unfit)?,
-        (VECTOR, SqlKind::VectorFloat32 { .. }) => {
-            Scalar::OwnedVectorFloat32(vector(node.bytes).ok_or_else(unfit)?.into())
-        }
-        (NULL, SqlKind::Signed { .. }) => Scalar::I64(None),
-        (NULL, SqlKind::Unsigned { .. }) => Scalar::U64(None),
-        (NULL, SqlKind::Binary(_)) => Scalar::Bytes(None),
-        (NULL, SqlKind::Float64) => Scalar::F64(None),
-        (NULL, SqlKind::DateTime { .. }) => Scalar::DateTime(None),
-        (
-            NULL,
-            SqlKind::Float32
-            | SqlKind::Decimal { .. }
-            | SqlKind::Date
-            | SqlKind::Timestamp { .. }
-            | SqlKind::Duration { .. }
-            | SqlKind::VectorFloat32 { .. },
-        ) => Scalar::TypedNull(ty),
-        _ => return Err(unfit()),
-    })
-}
-
-fn unfit() -> Failure {
-    declined(Decline::Unsupported(
-        "a constant that does not fit its declared type",
-    ))
-}
-
 impl HostTree for Tree<'_> {
     type Node = usize;
     type Error = Failure;
@@ -382,7 +314,7 @@ impl HostTree for Tree<'_> {
         match node.tag {
             COLUMN => NodeKind::Column,
             CALL => NodeKind::Call(node.signature),
-            BINARY_LITERAL => NodeKind::Constant(ConstantKind::BinaryLiteral),
+            BIT => NodeKind::Constant(ConstantKind::BinaryLiteral),
             _ => NodeKind::Constant(ConstantKind::Other),
         }
     }
@@ -405,45 +337,17 @@ impl HostTree for Tree<'_> {
 
     fn leaf(&mut self, node: usize) -> Result<BoundExpression, Failure> {
         let node = &self.nodes[node];
-        match node.tag {
-            COLUMN => {
-                return BoundExpression::column(node.number as usize, self.schema)
-                    .map_err(Failure::transport);
-            }
-            // The tipb constant decoder has no BIT value yet.
-            BINARY_LITERAL => return Err(declined(Decline::Unsupported("a MysqlBit constant"))),
-            _ => {}
-        }
-        let ty = self
-            .binding
-            .column(&node.declared)
-            .map_err(declined)?
-            .sql_type;
-        if node.tag == BYTES {
-            return BoundExpression::owned_bytes_literal(ty, Some(node.bytes.to_vec()))
+        if node.tag == COLUMN {
+            return BoundExpression::column(node.number as usize, self.schema)
                 .map_err(Failure::transport);
         }
-        let value = constant(node, ty)?;
-        BoundExpression::literal(ty, value).map_err(|_| unfit())
+        node.constant()?
+            .bind(&node.declared)
+            .map_err(Failure::transport)
     }
 
     fn constant_value(&self, node: usize) -> Option<ConstantValue> {
-        let node = &self.nodes[node];
-        match node.tag {
-            INT64 => Some(ConstantValue::Int64(node.number.cast_signed())),
-            UINT64 => Some(ConstantValue::Uint64(node.number)),
-            // A real constant travels as its double's bits; a FLOAT
-            // declaration narrows it.
-            FLOAT64 if node.declared.ty.code == 4 => {
-                Some(ConstantValue::Float32(f64::from_bits(node.number) as f32))
-            }
-            FLOAT64 => Some(ConstantValue::Float64(f64::from_bits(node.number))),
-            DECIMAL => {
-                DecimalConstant::read(node).map(|value| ConstantValue::Decimal(Arc::new(value)))
-            }
-            NULL => Some(ConstantValue::Null),
-            _ => None,
-        }
+        self.nodes[node].constant().ok()?.diagnostic_value()
     }
 
     fn on_bound(&mut self, node: usize, bound: &NodeBinding) -> Result<(), Failure> {
@@ -674,9 +578,46 @@ mod tests {
         }
     }
 
-    /// Every constant kind Go pushes down, at the value Go evaluates.
+    /// The encodings of Go's `codec.EncodeDecimal`.
     #[test]
-    fn constants_bind_at_the_value_go_evaluates() {
+    fn a_decimal_constant_keeps_every_digit_go_sent() {
+        let int = i256::from_i128;
+        let long = [&[33, 32, 0x80][..], &[0; 12], &[0, 0, 5]].concat();
+        for (encoded, coefficient, scale) in [
+            (&[2, 1, 0x81, 5][..], 15, 1),
+            (&[2, 2, 0x7a], -5, 2),
+            (
+                &[14, 4, 0x81, 0x0d, 0xfb, 0x38, 0xd2, 4, 0xd2],
+                12_345_678_901_234,
+                4,
+            ),
+            (
+                &[14, 4, 0x7e, 0xf2, 4, 0xc7, 0x2d, 0xfb, 0x2d],
+                -12_345_678_901_234,
+                4,
+            ),
+            (&[1, 0, 0x80], 0, 0),
+            // More fraction digits than a DECIMAL can declare.
+            (&long, 5, 32),
+        ] {
+            let value = decimal(encoded).unwrap();
+            assert_eq!(value.fraction_digits(), scale);
+            assert_eq!(value.coefficient().unwrap(), int(coefficient));
+        }
+        // No digits, a byte too few, one too many, and ten in one digit.
+        for malformed in [
+            &[2, 1][..],
+            &[2, 1, 0x81],
+            &[2, 1, 0x81, 5, 0],
+            &[2, 1, 0x81, 10],
+        ] {
+            assert!(decimal(malformed).is_none());
+        }
+    }
+
+    /// The bridge hands each constant's value to the shared rule.
+    #[test]
+    fn every_constant_binds_under_its_declaration() {
         let ty = |tp, width, decimal| FieldType {
             tp,
             flags: 0,
@@ -685,7 +626,26 @@ mod tests {
             collate: 63,
             array: 0,
         };
-        let read = |ty, tag, number, bytes: &[u8]| {
+        let day = ((1994 * 13 + 1) << 46) | (1 << 41);
+        let vector = [&1_u32.to_le_bytes()[..], &1.5_f32.to_le_bytes()].concat();
+        let number = |tag, number| (tag, number, &[][..]);
+        for (ty, (tag, number, bytes)) in [
+            (ty(8, 20, 0), number(INT64, 1)),
+            (ty(8, 20, 0), number(UINT64, 1)),
+            (ty(4, 12, -1), number(FLOAT32, f64::from(1.1_f32).to_bits())),
+            // CAST(1.1 AS FLOAT), folded.
+            (ty(4, 12, -1), number(FLOAT64, 1.1_f64.to_bits())),
+            (ty(5, 22, -1), number(FLOAT64, 1.1_f64.to_bits())),
+            (ty(15, 1, 0), (BYTES, 0, &b"a"[..])),
+            (ty(16, 8, 0), (BIT, 0, &[5][..])),
+            (ty(10, 10, 0), number(TIME, day)),
+            (ty(12, 19, 0), number(TIME, day)),
+            (ty(7, 19, 0), number(TIME, day)),
+            (ty(11, 10, 0), number(DURATION, 3_600_000_000_000)),
+            (ty(0xf6, 2, 1), (DECIMAL, 0, &[2, 1, 0x81, 5][..])),
+            (ty(0xe1, 1, 0), (VECTOR, 0, &vector[..])),
+            (ty(0xf6, 0, 0), number(NULL, 0)),
+        ] {
             let node = Node {
                 declared: wire_field(ty, "", 0),
                 tag,
@@ -694,122 +654,12 @@ mod tests {
                 signature: S::UNSPECIFIED,
                 children: &[],
             };
-            let sql_type = host_binding().column(&node.declared).unwrap().sql_type;
-            constant(&node, sql_type).and_then(|value| {
-                // The literal accepts the value at this type.
-                BoundExpression::literal(sql_type, value.clone()).map_err(|_| unfit())?;
-                Ok(value)
-            })
-        };
-        let decimal = |precision, scale, coefficient: i256, own: u64| {
-            read(
-                ty(0xf6, precision, scale),
-                DECIMAL,
-                own,
-                &coefficient.to_le_bytes(),
-            )
-        };
-        let int = i256::from_i128;
-        // Go's 1.5 as DECIMAL(2,1), and 1 declared DECIMAL(4,1), which it pads.
-        for (precision, scale, coefficient, own, expected) in
-            [(2, 1, 15, 1, 15), (4, 1, 1, 0, 10), (4, 2, -125, 2, -125)]
-        {
+            let bound = node.constant().unwrap().bind(&node.declared);
             assert_eq!(
-                decimal(precision, scale, int(coefficient), own).unwrap(),
-                Scalar::Decimal {
-                    coefficient: int(expected),
-                    scale: scale as u8,
-                }
+                bound.unwrap().result_type().nullable,
+                tag == NULL,
+                "tag {tag}"
             );
-        }
-        // More fraction digits, or more digits, than declared: Go keeps them.
-        for (precision, scale, coefficient, own) in [(4, 1, 125, 2), (2, 1, 12345, 1)] {
-            let expected = DecimalIntermediate::from_fitted(
-                int(coefficient),
-                own as u8,
-                DecimalIntermediateLayout::Words,
-            )
-            .unwrap();
-            assert_eq!(
-                decimal(precision, scale, int(coefficient), own).unwrap(),
-                Scalar::DecimalIntermediate(expected)
-            );
-        }
-        let widest = i256::from_i128(10).pow(65) - i256::ONE;
-        assert_eq!(
-            decimal(65, 0, widest, 0).unwrap(),
-            Scalar::Decimal {
-                coefficient: widest,
-                scale: 0
-            }
-        );
-        // Padding past 65 digits stays native.
-        let declines = |result: Result<Scalar<'static>, Failure>| {
-            assert_eq!(
-                result.expect_err("should decline").origin,
-                b"tiforth_catalog_decline\0"
-            );
-        };
-        declines(decimal(65, 1, widest, 0));
-
-        let day = ((1994 * 13 + 1) << 46) | (1 << 41);
-        let noon = day | (12 << 36);
-        let packed = |number, fsp| DateTimeValue::from_packed(number, fsp).unwrap();
-        for (ty, tag, number, expected) in [
-            (ty(10, 10, 0), TIME, day, Scalar::Date(packed(day, 0))),
-            (
-                ty(12, 19, 0),
-                TIME,
-                noon,
-                Scalar::DateTime(Some(packed(noon, 0))),
-            ),
-            (ty(7, 23, 3), TIME, noon, Scalar::Timestamp(packed(noon, 3))),
-            (
-                ty(11, 10, 0),
-                DURATION,
-                (-3_600_000_000_000_i64).cast_unsigned(),
-                Scalar::Duration {
-                    nanoseconds: -3_600_000_000_000,
-                    fsp: 0,
-                },
-            ),
-            (
-                ty(4, 12, -1),
-                FLOAT64,
-                f64::from(1.1_f32).to_bits(),
-                Scalar::F32(1.1),
-            ),
-        ] {
-            assert_eq!(read(ty, tag, number, &[]).unwrap(), expected);
-        }
-        // A FLOAT that did not come from one, and a date with a time.
-        declines(read(ty(4, 12, -1), FLOAT64, 1.1_f64.to_bits(), &[]));
-        declines(read(ty(10, 10, 0), TIME, noon, &[]));
-
-        let mut elements = 2_u32.to_le_bytes().to_vec();
-        elements.extend([1.5_f32, -2.0].iter().flat_map(|v| v.to_le_bytes()));
-        assert_eq!(
-            read(ty(0xe1, 2, 0), VECTOR, 0, &elements).unwrap(),
-            Scalar::OwnedVectorFloat32(vec![1.5, -2.0].into())
-        );
-        declines(read(ty(0xe1, 2, 0), VECTOR, 0, &elements[..8]));
-
-        // A NULL of every type an expression can read.
-        for tp in [1, 4, 5, 7, 8, 10, 11, 12, 15, 0xe1, 0xf6] {
-            assert!(read(ty(tp, 10, 0), NULL, 0, &[]).unwrap().is_null());
-        }
-    }
-
-    #[test]
-    fn a_decimal_constant_prints_as_go_prints_it() {
-        for (coefficient, scale, text) in [
-            (15, 1, "1.5"),
-            (-5, 2, "-0.05"),
-            (0, 1, "0.0"),
-            (120, 0, "120"),
-        ] {
-            let coefficient = i256::from_i128(coefficient);
-            assert_eq!(DecimalConstant { coefficient, scale }.to_string(), text);
         }
     }
 
@@ -1441,20 +1291,21 @@ mod tests {
             );
         }
 
-        let negative = [node(
-            tiny_unsigned,
-            INT64,
-            (-1_i64).cast_unsigned(),
-            S::UNSPECIFIED,
-            &[],
-        )];
-        let failure = unsafe { bind(&[count], &negative, &[0], false, &dag()) }
+        // No Go plan has a number declared DATE: the request is malformed, and
+        // the operator does not run natively instead.
+        let date = FieldType {
+            tp: 10,
+            ..tiny_unsigned
+        };
+        let number = [node(date, INT64, 1, S::UNSPECIFIED, &[])];
+        let failure = unsafe { bind(&[count], &number, &[0], false, &dag()) }
             .err()
-            .expect("no single value");
-        // Go can send it, so the operator stays native.
-        assert_eq!(failure.origin, b"tiforth_catalog_decline\0");
+            .expect("no such value");
+        assert_eq!(failure.origin, b"host_adapter\0");
         assert!(
-            failure.text.contains("does not fit its declared type"),
+            failure
+                .text
+                .contains("constant Int64(1) has no value declared as"),
             "{}",
             failure.text
         );

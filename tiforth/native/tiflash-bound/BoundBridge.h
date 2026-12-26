@@ -22,10 +22,9 @@ struct BoundFlashField
     size_t elems;
 };
 // tag: 0 ColumnRef, 1 Int64, 2 Uint64, 3 Float64, 4 String/Bytes, 5 MysqlTime,
-// 6 Null, 7 ScalarFunc, 8 MysqlBit (a binary literal), 9 MysqlDuration,
-// 10 MysqlDecimal (bytes: its coefficient as a 32-byte word; number: its scale),
-// 11 TiDBVectorFloat32. A constant's bytes, or a call's raw tipb Expr.val, are
-// borrowed in bytes/size.
+// 6 Null, 7 ScalarFunc, 8 MysqlBit, 9 MysqlDuration, 10 MysqlDecimal,
+// 11 TiDBVectorFloat32, 12 Float32 (widened to a double). A constant's encoded
+// bytes, or a call's raw tipb Expr.val, are borrowed in bytes/size.
 struct BoundFlashExpr
 {
     BoundFlashField field;
