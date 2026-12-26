@@ -44,7 +44,8 @@ static_assert(offsetof(BoundFlashExpr, bytes) == 56);
 static_assert(offsetof(BoundFlashExpr, size) == 64);
 static_assert(offsetof(BoundFlashExpr, children) == 72);
 static_assert(offsetof(BoundFlashExpr, arity) == 80);
-// The statement fields of the tipb DAGRequest, as the request carries them.
+// The statement fields of the tipb DAGRequest, as the request carries them,
+// and the clock TiFlash read for it.
 struct BoundFlashDagSettings
 {
     uint64_t flags, sql_mode;
@@ -55,6 +56,8 @@ struct BoundFlashDagSettings
     uint32_t div_precision_increment;
     bool has_max_allowed_packet;
     uint64_t max_allowed_packet;
+    int64_t now_seconds; // since the Unix epoch
+    uint32_t now_nanos;
 };
 struct BoundFlashMessage
 {

@@ -693,7 +693,7 @@ PhysicalPlanNodePtr plan(
         outputs.data(),
         outputs.size(),
         filter,
-        dagSettings(*dag),
+        dagSettings(*ctx.getDAGContext()),
         failure.receiver());
     if (!handle)
     {

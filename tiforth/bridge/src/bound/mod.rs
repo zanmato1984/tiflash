@@ -13,9 +13,10 @@ use std::{
     ptr,
 };
 pub(crate) use stream::InputPrefix;
+use arrow_schema::ArrowError;
 use tiforth_functions::scalar::RegistryError;
 use tiforth_host_binding::Decline;
-use tiforth_operator::UnsupportedOperator;
+use tiforth_operator::{UnsupportedOperator, expression_program::ProgramError};
 #[derive(Debug)]
 pub(crate) struct Failure {
     code: u16,
@@ -33,6 +34,25 @@ impl Failure {
             state: "HY000",
             origin: b"host_adapter\0",
             text,
+        }
+    }
+    /// The run failed. An error Go raises without a code reaches the client
+    /// as 1105 with Go's text.
+    fn execution(error: ArrowError) -> Self {
+        let text = match &error {
+            ArrowError::ExternalError(cause) => cause
+                .downcast_ref::<ProgramError>()
+                .and_then(ProgramError::client_text),
+            _ => None,
+        };
+        match text {
+            Some(text) => Self {
+                code: 1105,
+                state: "HY000",
+                origin: b"statement\0",
+                text,
+            },
+            None => Self::transport(error),
         }
     }
     fn protocol(text: &str) -> Self {

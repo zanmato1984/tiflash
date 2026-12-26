@@ -2,10 +2,11 @@
 //! grouping use the same conversion, before the native plan is replaced.
 use crate::native_error::slice;
 use std::ffi::c_char;
-use tiforth_functions::{cast::CivilTimeZone, statement::StatementSettings};
-use tiforth_host_binding::{
-    Decline, WireDagSettings, settings_from_dag, settings_from_dag_in_zone,
+use tiforth_functions::{
+    cast::CivilTimeZone,
+    statement::{StatementInstant, StatementSettings},
 };
+use tiforth_host_binding::{Decline, WireDagSettings, dag_time_zone, settings_from_dag};
 
 /// The C++ BoundFlashDagSettings. A protobuf string can contain NUL bytes.
 #[repr(C)]
@@ -20,45 +21,43 @@ pub struct DagSettings {
     div_precision_increment: u32,
     has_max_allowed_packet: bool,
     max_allowed_packet: u64,
+    now_seconds: i64,
+    now_nanos: u32,
 }
 
 impl DagSettings {
     /// Read the borrowed name only for plans that may consult the zone.
     /// All plans still validate the other statement fields.
     pub(crate) unsafe fn settings(&self, needs_zone: bool) -> Result<StatementSettings, Decline> {
-        let mut dag = WireDagSettings {
+        let time_zone = if needs_zone {
+            let name = unsafe { slice(self.time_zone_name.cast::<u8>(), self.time_zone_len) }
+                .ok()
+                .and_then(|name| std::str::from_utf8(name).ok())
+                .ok_or(Decline::Statement("time zone name"))?;
+            // `System` is the zone of the node's process.
+            dag_time_zone(name, self.time_zone_offset, CivilTimeZone::Local)?
+        } else {
+            CivilTimeZone::UTC
+        };
+        settings_from_dag(&WireDagSettings {
             flags: self.flags,
             sql_mode: self.sql_mode,
-            time_zone_name: "",
-            time_zone_offset: 0,
             div_precision_increment: self
                 .has_div_precision_increment
                 .then_some(self.div_precision_increment),
             max_allowed_packet: self
                 .has_max_allowed_packet
                 .then_some(self.max_allowed_packet),
-            local_time_zone: None,
-        };
-        if !needs_zone {
-            return settings_from_dag_in_zone(&dag, CivilTimeZone::UTC);
-        }
-        let bytes = unsafe { slice(self.time_zone_name.cast::<u8>(), self.time_zone_len) }
-            .map_err(|_| Decline::Statement("time zone name"))?;
-        dag.time_zone_name =
-            std::str::from_utf8(bytes).map_err(|_| Decline::Statement("time zone name"))?;
-        dag.time_zone_offset = self.time_zone_offset;
-        if dag.time_zone_name == "System" {
-            settings_from_dag_in_zone(&dag, CivilTimeZone::local())
-        } else {
-            settings_from_dag(&dag)
-        }
+            time_zone,
+            now: StatementInstant::from_unix(self.now_seconds, self.now_nanos)
+                .ok_or(Decline::Statement("request clock"))?,
+        })
     }
 }
 
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
-    use tiforth_functions::cast::CivilTimeZone;
 
     pub(crate) fn request(name: &'static [u8], offset: i64) -> DagSettings {
         DagSettings {
@@ -83,6 +82,13 @@ pub(crate) mod tests {
         }
     }
 
+    pub(crate) fn flags(flags: u64) -> DagSettings {
+        DagSettings {
+            flags,
+            ..Default::default()
+        }
+    }
+
     pub(crate) fn invalid_precision() -> DagSettings {
         DagSettings {
             has_div_precision_increment: true,
@@ -92,11 +98,25 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn the_clock_is_the_one_the_host_read_for_the_request() {
+        let dag = DagSettings {
+            now_seconds: 1_709_251_199,
+            now_nanos: 999_999_000,
+            ..Default::default()
+        };
+        let now = unsafe { dag.settings(false) }.unwrap().now;
+        assert_eq!(
+            (now.unix_seconds(), now.subsec_nanos()),
+            (1_709_251_199, 999_999_000)
+        );
+    }
+
+    #[test]
     fn system_uses_the_nodes_local_rules() {
         let dag = request(b"System", 20700);
         assert_eq!(
             unsafe { dag.settings(true) }.unwrap().time_zone,
-            CivilTimeZone::local()
+            CivilTimeZone::Local
         );
     }
 }

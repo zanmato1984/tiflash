@@ -832,6 +832,18 @@ pub(crate) mod testing {
         }
     }
 
+    /// A string column as NativeBlock.h packs it: the bytes of all rows and
+    /// one more offset than rows.
+    pub(crate) fn strings(bytes: &[u8], offsets: &[i32]) -> Column {
+        Column {
+            values: bytes.as_ptr().cast(),
+            offsets: offsets.as_ptr(),
+            nulls: ptr::null(),
+            bytes: bytes.len(),
+            integer: 0,
+        }
+    }
+
     /// A native UInt64 column, the carrier of DATE and DATETIME packed civil
     /// words (NativeBlock.h, BoundFlashUInt64).
     pub(crate) fn unsigned_words(values: &[u64], nulls: Option<&[u8]>) -> Column {
