@@ -1,0 +1,24 @@
+[package]
+name = "tiflash-server-rust"
+version = "0.0.0"
+edition = "2024"
+rust-version = "1.94"
+publish = false
+
+[lib]
+crate-type = ["staticlib"]
+
+[workspace]
+
+[dependencies]
+process_metrics = { package = "libprocess_metrics", path = "../../libs/libprocess_metrics" }
+symbolization = { path = "../../libs/libsymbolization" }
+tiforth-tiflash = { path = "../bridge" }
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+
+[profile.release.package.symbolization]
+debug = true
+overflow-checks = false
