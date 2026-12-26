@@ -529,6 +529,13 @@ void DAGExpressionAnalyzer::buildGroupConcat(
     }
 
     String func_string = genFuncString(agg_func_name, aggregate.argument_names, arg_collators);
+    /// With TiForth on, calls that differ only in what this name leaves out are not duplicates.
+    if (const auto * dag = context.getDAGContext(); dag && dag->tiforth.enabled)
+    {
+        func_string += fmt::format(" max_len_{} separator_{}_{}", decodeDAGUInt64(expr.val()), delimiter.size(), delimiter);
+        for (const auto & item : expr.order_by())
+            func_string += item.desc() ? " desc" : " asc";
+    }
     /// return directly if the agg is duplicated
     if (auto duplicated_return_type = findDuplicateAggWindowFunc(func_string, aggregate_descriptions))
     {
