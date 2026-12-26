@@ -14,18 +14,16 @@
 
 namespace DB::tests
 {
-// TiFlash runs each of these aggregates natively, but the adapter or TiForth
-// does not bind it. The binding must decline before the aggregate's route is
-// committed: no statement error, the native result, and a native route record
-// with the inventory code and the decline as its cause. A broken planner
-// contract is an internal error, never a SQL rejection.
+// Two conditions leave an aggregate native: spilling (F21), and in this
+// fixture build more than one build lane (F19). The binding must decline
+// before the aggregate's route is committed: no statement error, the native
+// result, and a native route record with the inventory code and the decline as
+// its cause. A DECIMAL key and a string COUNT(DISTINCT) run in TiForth. A
+// broken planner contract is an internal error, never a SQL rejection.
 //
 // This fixture build's planner hands the binding no aggregate call names
-// (host.patch), so only COUNT forms bind, and a DECIMAL MIN/MAX declines for
-// its phase or call, not its type. gtest_aggregation_executor.cpp covers the
-// server's named DECIMAL MIN/MAX, which binds on TiForth, a DECIMAL grouping
-// key (F22) and a bridge decline of the ForceStreaming phase (F21) with the
-// same route record.
+// (host.patch), so only COUNT forms bind. gtest_tiforth_aggregation.cpp covers
+// the server.
 class TiForthAggregateDeclineTest : public TiForthHostTest
 {
 protected:
@@ -134,6 +132,29 @@ protected:
         report("aggregate_decline/" + id, modes);
     }
 
+    void expectBinds(const String & id, const tipb::DAGRequest & request, const Setup & setup = {})
+    {
+        const auto off = runArm(id, request, false, 1, setup);
+        const auto on = runArm(id, request, true, 1, setup);
+        EXPECT_FALSE(on.rows.empty());
+        EXPECT_EQ(on.rows, off.rows);
+        EXPECT_TRUE(on.declines.empty()) << (on.declines.empty() ? "" : on.declines[0].cause);
+        EXPECT_EQ(on.bind_attempts, 1);
+        EXPECT_EQ(on.native_aggregates, 0);
+        EXPECT_TRUE(on.selected);
+
+        HostResult::Ptr enabled = new HostResult;
+        enabled->set("route", on.selected ? "tiforth" : "native");
+        enabled->set("rows", Poco::UInt64(on.rows.size()));
+        HostResult::Ptr disabled = new HostResult;
+        disabled->set("route", off.native_aggregates ? "native" : "tiforth");
+        disabled->set("rows", Poco::UInt64(off.rows.size()));
+        HostResult modes;
+        modes.set("on", enabled);
+        modes.set("off", disabled);
+        report("aggregate_decline/" + id, modes);
+    }
+
     // The mock column descriptor carries no DECIMAL precision. Declare the
     // stored DECIMAL(9,1) on the scan, keys and calls the way TiDB does, so
     // planning reaches the aggregate binding.
@@ -166,13 +187,9 @@ protected:
     }
 };
 
-TEST_F(TiForthAggregateDeclineTest, DecimalGroupingKeyRunsNatively)
+TEST_F(TiForthAggregateDeclineTest, DecimalGroupingKeyBinds)
 {
-    expectDecline(
-        "decimal_key",
-        *aggregate({Count(col("v"))}, {col("d")}),
-        "F22",
-        "tiflash_aggregate_binding: a grouping key without bound native equality");
+    expectBinds("decimal_key", *aggregate({Count(col("v"))}, {col("d")}));
 }
 
 TEST_F(TiForthAggregateDeclineTest, SpillRunsNatively)
@@ -203,20 +220,16 @@ TEST_F(TiForthAggregateDeclineTest, MultipleBuildLanesRunNatively)
         2);
 }
 
-TEST_F(TiForthAggregateDeclineTest, StringDistinctCountRunsNatively)
+TEST_F(TiForthAggregateDeclineTest, StringDistinctCountBinds)
 {
     // The mock binder compiles no countDistinct call: it drops it from the
     // aggregation. Mark a COUNT DISTINCT the way TiDB sends it.
     const auto request = aggregate({Count(col("s"))}, {col("g")});
     for (auto & call : *request->mutable_root_executor()->mutable_aggregation()->mutable_agg_func())
         call.set_has_distinct(true);
-    expectDecline(
-        "distinct_string",
-        *request,
-        "F25",
-        "tiflash_aggregate_binding: a DISTINCT key type without a native equality proof",
-        1,
-        [](Context & query, TiForthCount::Run &) { query.setSetting("count_distinct_implementation", "uniqExact"); });
+    expectBinds("distinct_string", *request, [](Context & query, TiForthCount::Run &) {
+        query.setSetting("count_distinct_implementation", "uniqExact");
+    });
 }
 
 #ifdef TIFORTH_COUNT_GTEST_ACCOUNT
