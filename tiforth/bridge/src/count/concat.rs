@@ -248,7 +248,9 @@ mod tests {
         let mut fragment = Fragment::new(0, input, terminals, stage);
         let page = testing::page(&columns, keys.len());
         let batch = fragment.input.import(NonNull::from(&page)).unwrap();
-        assert_eq!(fragment.offer(Some(batch)).unwrap(), 0);
+        // The cut that decides a group's text can come with its rows.
+        let taken = fragment.offer(Some(batch)).map_err(|e| format!("{e:?}"))?;
+        assert_eq!(taken, 0);
         let sealed = scheduled_count_seal(&mut fragment);
         let merged = if sealed == 0 {
             scheduled_count_merge(&mut fragment)

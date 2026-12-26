@@ -574,7 +574,7 @@ fn convert_page(
 }
 #[repr(C)]
 pub struct Output {
-    kind: u32,
+    pub(super) kind: u32,
     values: *const c_void,
     offsets: *const i32,
     validity: *const u8,
