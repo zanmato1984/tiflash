@@ -15,7 +15,7 @@ use arrow_schema::Schema;
 use std::ffi::{CStr, c_char};
 use std::sync::OnceLock;
 use tiforth_expression::BoundExpression;
-use tiforth_functions::scalar::{ResultType, Scalar, SessionCapabilities};
+use tiforth_functions::scalar::{ResultType, SessionCapabilities};
 use tiforth_host_binding::{
     CallMetadata, CarrierSupport, Constant, ConstantKind, ConstantValue, DecimalCarrier, Decline,
     HostBinding, HostTree, NodeBinding, NodeKind, ScalarSig, TreeError, WireField,
@@ -66,7 +66,7 @@ const CALL: u32 = 7;
 const BIT: u32 = 8;
 /// A TIME constant's nanoseconds.
 const DURATION: u32 = 9;
-/// A DECIMAL constant as Go encodes it: see [`decimal`].
+/// A DECIMAL constant as Go encodes it: see [`decode_decimal`].
 const DECIMAL: u32 = 10;
 /// A VECTOR constant as Go stores it: the number of elements, then the elements.
 const VECTOR: u32 = 11;
@@ -173,7 +173,7 @@ fn tree_failure(error: TreeError<Failure>) -> Failure {
 /// Go's `codec.EncodeDecimal`: the precision and the scale of the value itself,
 /// then its digits in groups of nine from the point outwards. The first byte's
 /// top bit is flipped, and every byte of a negative value.
-fn decimal(encoded: &[u8]) -> Option<DecimalIntermediate> {
+fn decode_decimal(encoded: &[u8]) -> Option<DecimalIntermediate> {
     const BYTES_OF: [usize; 10] = [0, 1, 1, 2, 2, 3, 3, 4, 4, 4];
     let (&[precision, scale], digits) = encoded.split_first_chunk()?;
     let integer = precision.checked_sub(scale)?;
@@ -232,7 +232,7 @@ impl Node<'_> {
             TIME => Constant::Time(self.number),
             DURATION => Constant::Duration(self.number.cast_signed()),
             DECIMAL => Constant::Decimal(
-                decimal(self.bytes)
+                decode_decimal(self.bytes)
                     .ok_or_else(|| Failure::transport("malformed DECIMAL constant"))?,
             ),
             VECTOR => Constant::Vector(self.bytes),
@@ -245,7 +245,6 @@ impl Node<'_> {
 struct Tree<'a> {
     nodes: Vec<Node<'a>>,
     schema: LogicalSchema<'a>,
-    binding: &'static HostBinding,
 }
 
 impl<'a> Tree<'a> {
@@ -253,7 +252,6 @@ impl<'a> Tree<'a> {
         exprs: &'a [Expr],
         schema: LogicalSchema<'a>,
         width: usize,
-        binding: &'static HostBinding,
     ) -> Result<Self, Failure> {
         let mut nodes = Vec::with_capacity(exprs.len());
         for (index, item) in exprs.iter().enumerate() {
@@ -290,11 +288,7 @@ impl<'a> Tree<'a> {
                 children,
             });
         }
-        Ok(Self {
-            nodes,
-            schema,
-            binding,
-        })
+        Ok(Self { nodes, schema })
     }
 
     fn root_declaration(&self, root: usize) -> Result<WireField<'a>, Failure> {
@@ -343,7 +337,7 @@ impl HostTree for Tree<'_> {
         }
         node.constant()?
             .bind(&node.declared)
-            .map_err(Failure::transport)
+            .map_err(|error| Failure::transport_text(error.to_string()))
     }
 
     fn constant_value(&self, node: usize) -> Option<ConstantValue> {
@@ -390,7 +384,7 @@ pub unsafe fn bind(
         .collect::<Result<Vec<_>, Failure>>()?;
     let declared = fields(&input);
     let schema = LogicalSchema::new(&declared).map_err(Failure::transport)?;
-    let mut tree = unsafe { Tree::new(exprs, schema, source.len(), binding)? };
+    let mut tree = unsafe { Tree::new(exprs, schema, source.len())? };
     // A nested time operand can need the zone even under an integer root.
     let needs_zone = tree.nodes.iter().any(|node| {
         matches!(node.declared.ty.code, 7 | 10 | 12 | 14 | 17 | 18)
@@ -440,8 +434,9 @@ mod tests {
     use super::super::columns::Composition;
     use super::*;
     use arrow_schema::DataType;
+    use tiforth_functions::scalar::Scalar;
     use tiforth_host_binding::ScalarSig as S;
-    use tiforth_types::{PhysicalLayout, mysql::FieldPurpose};
+    use tiforth_types::{DateTimeValue, PhysicalLayout, SqlKind};
 
     const UNSIGNED: i32 = 32;
 
@@ -600,7 +595,7 @@ mod tests {
             // More fraction digits than a DECIMAL can declare.
             (&long, 5, 32),
         ] {
-            let value = decimal(encoded).unwrap();
+            let value = decode_decimal(encoded).unwrap();
             assert_eq!(value.fraction_digits(), scale);
             assert_eq!(value.coefficient().unwrap(), int(coefficient));
         }
@@ -611,7 +606,7 @@ mod tests {
             &[2, 1, 0x81, 5, 0],
             &[2, 1, 0x81, 10],
         ] {
-            assert!(decimal(malformed).is_none());
+            assert!(decode_decimal(malformed).is_none());
         }
     }
 
@@ -1311,11 +1306,10 @@ mod tests {
         );
     }
 
-    /// A call declaring a result Go rewrites as it produces it (FLOAT or
-    /// DOUBLE (M,D), UNSIGNED real) is declined by the shared result
-    /// mapping, which replaced the C++ `declaresUnproducedResult` pre-check.
+    /// Go rewrites a real for its declaration only in a string cast, so any
+    /// other call declared UNSIGNED or (M,D) produces the plain DOUBLE.
     #[test]
-    fn call_results_that_go_rewrites_are_declined() {
+    fn a_call_declared_unsigned_double_binds() {
         let double = FieldType {
             tp: 5,
             flags: 0,
@@ -1332,11 +1326,10 @@ mod tests {
             node(double, COLUMN, 0, S::UNSPECIFIED, &[]),
             node(rewritten, CALL, 0, S::IF_NULL_REAL, &[0, 0]),
         ];
-        let failure = unsafe { bind(&[double], &exprs, &[1], false, &dag()) }
-            .err()
-            .expect("declined");
-        assert_eq!(failure.origin, b"tiforth_catalog_decline\0");
-        assert_eq!(failure.text, Decline::FieldType(5).to_string());
+        let plan = unsafe { bind(&[double], &exprs, &[1], false, &dag()) }
+            .unwrap_or_else(|failure| panic!("{failure:?}"));
+        let result = plan.outputs[0].1.result_type();
+        assert_eq!(result.sql_type.kind, SqlKind::Float64);
     }
 
     /// JSON_UNQUOTE binds in the shared layer but stays native until TiFlash
@@ -1462,8 +1455,7 @@ mod tests {
                 ])
             )]
         );
-        // DECIMAL UNSIGNED stays native: SqlType does not record the flag
-        // under which Go converts a signed operand through uint64.
+        // Go converts the operand of an UNSIGNED result through uint64.
         let exprs = [
             node(source, COLUMN, 0, S::UNSPECIFIED, &[]),
             node(
@@ -1474,10 +1466,24 @@ mod tests {
                 &[0],
             ),
         ];
-        let failure = unsafe { bind(&[source], &exprs, &[1], false, &dag()) }
-            .err()
-            .expect("declined");
-        assert_eq!(failure.text, Decline::FieldType(0xf6).to_string());
+        let plan = unsafe { bind(&[source], &exprs, &[1], false, &dag()) }
+            .unwrap_or_else(|failure| panic!("{failure:?}"));
+        let output = super::super::stream::execute(&plan, &columns, values.len())
+            .unwrap_or_else(|failure| panic!("{failure:?}"));
+        let word = |value: i64| Some(i128::from(value.cast_unsigned()));
+        assert_eq!(
+            output,
+            [(
+                13,
+                written(&[
+                    word(i64::MIN),
+                    word(-1_000_000_000),
+                    None,
+                    word(7),
+                    word(i64::MAX),
+                ])
+            )]
+        );
     }
 
     /// Go's working quotient and product, presented at their declared scale.
@@ -1619,23 +1625,21 @@ mod tests {
                     assert_eq!(output, Err(Decline::Carrier(code)), "code {code}");
                     continue;
                 }
-                for purpose in [FieldPurpose::InputColumn, FieldPurpose::Result] {
-                    let Ok(sql_type) = field.sql_type(purpose) else {
-                        continue;
-                    };
-                    let layout = PhysicalLayout::Default
-                        .arrow_data_type(sql_type)
-                        .unwrap_or_else(|e| panic!("code {code}: {e:?}"));
-                    let writable =
-                        crate::arrays::output(&arrow_array::new_empty_array(&layout)).is_ok();
-                    let expected = if writable {
-                        Ok(())
-                    } else {
-                        Err(Decline::Output(code))
-                    };
-                    assert_eq!(output, expected, "code {code} flags {flags} {purpose:?}");
-                    checked.push(code);
-                }
+                let Ok(sql_type) = field.sql_type() else {
+                    continue;
+                };
+                let layout = PhysicalLayout::Default
+                    .arrow_data_type(sql_type)
+                    .unwrap_or_else(|e| panic!("code {code}: {e:?}"));
+                let writable =
+                    crate::arrays::output(&arrow_array::new_empty_array(&layout)).is_ok();
+                let expected = if writable {
+                    Ok(())
+                } else {
+                    Err(Decline::Output(code))
+                };
+                assert_eq!(output, expected, "code {code} flags {flags}");
+                checked.push(code);
             }
         }
         for code in INPUT_CODES {

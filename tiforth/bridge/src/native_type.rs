@@ -5,7 +5,7 @@ use tiforth_collation::{Collation, CollationMode};
 use tiforth_functions::scalar::ResultType;
 use tiforth_types::{
     ByteSemantics,
-    mysql::{FieldMetadata, FieldPurpose, WireFieldType},
+    mysql::{FieldMetadata, WireFieldType},
 };
 
 #[repr(C)]
@@ -48,7 +48,7 @@ impl FieldType {
     /// ENUM (0xf7) stays declined, so routing is unchanged; the page importer
     /// already reads TiFlash's Enum16 words as TiForth's UInt16 ordinal, see
     /// `arrays::native_storage` for the known difference above 32767.
-    pub(super) fn metadata(self, purpose: FieldPurpose) -> Result<FieldMetadata, NativeError> {
+    pub(super) fn metadata(self) -> Result<FieldMetadata, NativeError> {
         let bytes = match self.tp {
             1..=12 | 0xe1 | 0xf6 => None,
             15 | 249..=254 => Some(self.collation()?),
@@ -59,15 +59,13 @@ impl FieldType {
             }
         };
         self.wire()
-            .field_metadata(bytes, purpose)
+            .field_metadata(bytes)
             .map_err(NativeError::transport)
     }
-    /// Input columns and literals use `FieldPurpose::InputColumn`; call
-    /// results use `FieldPurpose::Result`.
-    pub(super) fn logical(self, purpose: FieldPurpose) -> Result<ResultType, NativeError> {
+    pub(super) fn logical(self) -> Result<ResultType, NativeError> {
         Ok(ResultType {
             sql_type: self
-                .metadata(purpose)?
+                .metadata()?
                 .sql_type()
                 .map_err(NativeError::transport)?,
             nullable: self.wire().declared_nullable(),
@@ -90,11 +88,7 @@ mod tests {
             collate: 63,
             array: 0,
         };
-        let kind = |f: FieldType| {
-            f.logical(FieldPurpose::InputColumn)
-                .ok()
-                .map(|x| x.sql_type.kind)
-        };
+        let kind = |f: FieldType| f.logical().ok().map(|x| x.sql_type.kind);
         assert!(matches!(kind(field), Some(SqlKind::DateTime { fsp: 0 })));
         assert!(matches!(
             kind(FieldType {
@@ -120,7 +114,7 @@ mod tests {
     }
 
     #[test]
-    fn real_and_decimal_rewrites_are_read_but_never_produced() {
+    fn real_attributes_keep_the_carrier_of_the_plain_type() {
         let float = FieldType {
             tp: 4,
             flags: 0,
@@ -137,18 +131,8 @@ mod tests {
             ..float
         };
         for field in [float, unsigned_double] {
-            assert!(field.logical(FieldPurpose::InputColumn).is_ok());
-            assert!(field.logical(FieldPurpose::Result).is_err());
+            assert!(field.logical().is_ok());
         }
-        assert!(
-            FieldType {
-                width: -1,
-                decimal: -1,
-                ..float
-            }
-            .logical(FieldPurpose::Result)
-            .is_ok()
-        );
     }
 
     #[test]
@@ -161,15 +145,10 @@ mod tests {
             collate: 63,
             array: 0,
         };
-        assert!(
-            !field
-                .logical(FieldPurpose::InputColumn)
-                .ok()
-                .is_some_and(|x| x.nullable)
-        );
+        assert!(!field.logical().ok().is_some_and(|x| x.nullable));
         assert!(
             FieldType { flags: 0, ..field }
-                .logical(FieldPurpose::InputColumn)
+                .logical()
                 .ok()
                 .is_some_and(|x| x.nullable)
         );

@@ -52,7 +52,6 @@ use tiforth_operator::{
 use tiforth_pipeline::types::Batch;
 use tiforth_types::{
     DecimalIntermediateLayout, LogicalField, LogicalSchema, PhysicalLayout, SqlKind,
-    mysql::FieldPurpose,
 };
 
 use driver::Stage;
@@ -221,7 +220,7 @@ impl CountCall {
                 return Ok(AggregateCall::Decimal(DecimalAggregate {
                     input: DecimalAggregateInput::Values(*slot),
                     output: DecimalAggregateOutput::Sum,
-                    declaration: self.output_type.logical(FieldPurpose::Result)?.sql_type,
+                    declaration: self.output_type.logical()?.sql_type,
                 }));
             }
             (10, [slot]) => {
@@ -735,7 +734,7 @@ unsafe fn bind_count(binding: CountBinding<'_>, execution: u32) -> Result<BoundC
         .zip(&names)
         .enumerate()
         .map(|(slot, (native, name))| {
-            let t = native.logical(FieldPurpose::InputColumn)?;
+            let t = native.logical()?;
             Ok(LogicalField {
                 id: slot as u64,
                 name,
