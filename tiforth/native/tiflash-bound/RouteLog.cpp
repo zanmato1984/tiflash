@@ -174,29 +174,26 @@ void recordRoute(const Context & ctx, const PhysicalPlanNode & plan, Operator & 
                                                : route->native_reason.c_str(),
             on ? route->cause : String{});
 
-    // A pushed-down filter opens with the scan, but its computation is
+    // A Filter the scan evaluates opens with it, but its computation is
     // separate from the retained storage read.
-    if (const auto * scan = dynamic_cast<const PhysicalTableScan *>(&plan); scan && scan->hasFilterConditions())
+    const auto record_filter = [&](const auto * scan) {
+        if (!scan || !scan->runsFilter())
+            return;
+        const auto & filter_id = scan->getFilterConditionsId();
+        const auto filter = routeDecision(ctx, filter_id);
         addRecord(
             metered,
             log,
             stmt,
-            scan->getFilterConditionsId(),
+            filter_id,
             "Filter",
-            graph.at(scan->getFilterConditionsId()),
+            graph.at(filter_id),
             on,
             "native",
-            on ? "F03" : "switch_off");
-    if (const auto * scan = dynamic_cast<const PhysicalMockTableScan *>(&plan); scan && scan->hasFilterConditions())
-        addRecord(
-            metered,
-            log,
-            stmt,
-            scan->getFilterConditionsId(),
-            "Filter",
-            graph.at(scan->getFilterConditionsId()),
-            on,
-            "native",
-            on ? "F03" : "switch_off");
+            !on ? "switch_off" : filter->native_reason.empty() ? "F03" : filter->native_reason.c_str(),
+            on ? filter->cause : String{});
+    };
+    record_filter(dynamic_cast<const PhysicalTableScan *>(&plan));
+    record_filter(dynamic_cast<const PhysicalMockTableScan *>(&plan));
 }
 } // namespace DB::TiForthBound

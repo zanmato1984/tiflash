@@ -21,6 +21,11 @@
 #include <TiDB/Schema/TiDB.h>
 #include <common/logger_useful.h>
 
+#ifdef TIFORTH_SERVER_ADAPTER
+#include <Flash/Planner/Plans/PhysicalMockTableScan.h>
+#include <Flash/Planner/Plans/PhysicalTableScan.h>
+#endif
+
 #include <bit>
 #include <cstdlib>
 #include <deque>
@@ -1266,6 +1271,27 @@ PhysicalPlanNodePtr planFilter(
     const tipb::Selection & p,
     const PhysicalPlanNodePtr & child)
 { return registered(ctx) ? plan(ctx, id, req, p.conditions(), p.SerializeAsString(), child, true) : nullptr; }
+#ifdef TIFORTH_SERVER_ADAPTER
+PhysicalPlanNodePtr planScanFilter(
+    const Context & ctx,
+    const String & id,
+    const String & req,
+    const tipb::Selection & p,
+    const PhysicalPlanNodePtr & scan)
+{
+    // The storage reader itself evaluates the conditions under this setting.
+    if (ctx.getSettingsRef().force_push_down_all_filters_to_scan)
+        return scan;
+    auto filter = planFilter(ctx, id, req, p, scan);
+    if (!filter)
+        return scan;
+    if (auto * table = dynamic_cast<PhysicalTableScan *>(scan.get()))
+        table->runFilterAbove();
+    else
+        dynamic_cast<PhysicalMockTableScan &>(*scan).runFilterAbove();
+    return filter;
+}
+#endif
 PhysicalPlanNodePtr planLimit(
     const Context & ctx,
     const String & id,

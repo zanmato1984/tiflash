@@ -132,7 +132,12 @@ void PhysicalPlan::build(const tipb::Executor * executor)
         GET_METRIC(tiflash_coprocessor_executor_count, type_sel).Increment();
         auto child = popBack();
         if (pushDownSelection(context, child, executor_id, executor->selection()))
-            pushBack(child);
+            pushBack(TiForthBound::planScanFilter(
+                context,
+                executor_id,
+                log->identifier(),
+                executor->selection(),
+                child));
         else
             pushBack(PhysicalFilter::build(context, executor_id, log, executor->selection(), child));
         break;

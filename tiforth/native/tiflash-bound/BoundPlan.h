@@ -184,6 +184,15 @@ PhysicalPlanNodePtr planFilter(
     const String &,
     const tipb::Selection &,
     const PhysicalPlanNodePtr &);
+// The Filter whose conditions `scan` has taken. When TiForth runs it, it is a
+// member of the fragment above the scan, and the scan no longer evaluates it.
+// Otherwise returns `scan`, which does.
+PhysicalPlanNodePtr planScanFilter(
+    const Context &,
+    const String &,
+    const String &,
+    const tipb::Selection &,
+    const PhysicalPlanNodePtr & scan);
 PhysicalPlanNodePtr planLimit(
     const Context &,
     const String &,

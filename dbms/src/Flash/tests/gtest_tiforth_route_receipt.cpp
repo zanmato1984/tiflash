@@ -849,6 +849,147 @@ try
 }
 CATCH
 
+// TiFlash folds a Filter above a table scan into the scan. TiForth takes it
+// back into its fragment, and the scan evaluates only what TiForth declines.
+class TiForthScanFilterTest : public TiForthRouteReceiptTest
+{
+public:
+    void initializeContext() override
+    {
+        TiForthRouteReceiptTest::initializeContext();
+        context.mockStorage()->setUseDeltaMerge(true);
+        context.addMockDeltaMerge(
+            {"test_db", "scanned"},
+            {{"id", TiDB::TP::TypeLongLong, false}, {"a", TiDB::TP::TypeLongLong}, {"s", TiDB::TP::TypeString}},
+            {toVec<Int64>("id", {1, 2, 3, 4, 5, 6, 7, 8}),
+             toNullableVec<Int64>("a", {1, 2, {}, 3, std::numeric_limits<Int64>::max(), 5, 6, 7}),
+             toNullableVec<String>("s", {"a", {}, "ccc", "d", "e", "f", "g", "h"})});
+        enablePipeline(true);
+        was_enabled = context.context->getSettingsRef().tiforth_enabled;
+        was_receipt = context.context->getSettingsRef().tiforth_route_receipt;
+    }
+    void TearDown() override
+    {
+        context.context->setSetting("tiforth_enabled", Field(was_enabled));
+        context.context->setSetting("tiforth_route_receipt", Field(was_receipt));
+        context.context->setSetting("force_push_down_all_filters_to_scan", Field(UInt64(0)));
+        TiForthRouteReceiptTest::TearDown();
+    }
+    auto scanned(const ASTPtr & condition) { return context.scan("test_db", "scanned").filter(condition); }
+    static const tipb::Executor & selection(const tipb::DAGRequest & request)
+    {
+        const auto * executor = &request.root_executor();
+        while (!executor->has_selection())
+            executor = executor->has_projection() ? &executor->projection().child()
+                : executor->has_limit()           ? &executor->limit().child()
+                                                  : &executor->aggregation().child();
+        return *executor;
+    }
+
+private:
+    UInt64 was_enabled = 0, was_receipt = 0;
+};
+
+TEST_F(TiForthScanFilterTest, JoinsTheFragmentAboveTheScan)
+try
+{
+    const auto above = [&](Int64 bound) {
+        return scanned(gt(col("a"), lit(Field(bound))));
+    };
+    const auto less = lt(col("a"), lit(Field(Int64{100})));
+    // The bound keeps some, none or all of the rows that are not NULL.
+    for (const Int64 bound : {Int64{2}, std::numeric_limits<Int64>::max(), Int64{-1}})
+    {
+        const std::vector<std::shared_ptr<tipb::DAGRequest>> requests{
+            above(bound).build(context),
+            above(bound).project({col("s"), less}).build(context),
+            above(bound).aggregation({Count(col("a"))}, {}).build(context),
+            above(bound).limit(100).build(context),
+        };
+        for (const auto & request : requests)
+        {
+            likeTiDB(request);
+            const auto root = request->root_executor().executor_id();
+            const auto & filter = selection(*request);
+            for (const size_t lanes : {1, 4})
+            {
+                SCOPED_TRACE(fmt::format("bound={} root={} lanes={}", bound, root, lanes));
+                const auto off = runArm(request, false, true, lanes);
+                const auto on = runArm(request, true, true, lanes);
+                ASSERT_COLUMNS_EQ_UR(off.result, on.result);
+                EXPECT_EQ(on.rows, off.rows);
+                const auto routes = byPlan(on.records);
+                const auto & record = routes.at(filter.executor_id());
+                EXPECT_EQ(record->getValue<String>("engine"), "tiforth");
+                EXPECT_FALSE(record->has("reason"));
+                EXPECT_EQ(record->optValue<String>("folded_into", ""), root == filter.executor_id() ? "" : root);
+                EXPECT_EQ(
+                    routes.at(filter.selection().child().executor_id())->getValue<String>("engine"),
+                    "host");
+                const auto native = byPlan(off.records).at(filter.executor_id());
+                EXPECT_EQ(native->getValue<String>("engine"), "native");
+                EXPECT_EQ(native->getValue<String>("reason"), "switch_off");
+            }
+        }
+    }
+}
+CATCH
+
+// The scan's Filter shares a fragment with the LIMIT above it, so the LIMIT
+// decides whether the error of the fifth row is reported.
+TEST_F(TiForthScanFilterTest, LimitSettlesTheErrorOfALaterRow)
+try
+{
+    const auto next = plusInt(col("a"), lit(Field(Int64{1})));
+    for (const int rows : {3, 4})
+    {
+        SCOPED_TRACE(rows);
+        const auto request = likeTiDB(scanned(gt(next, lit(Field(Int64{0})))).limit(rows).build(context));
+        if (rows == 3)
+        {
+            const auto on = runArm(request, true, true);
+            ASSERT_EQ(on.result.at(0).column->size(), 3U);
+            // One block holds the failing row too.
+            EXPECT_EQ(on.rows.at(selection(*request).selection().child().executor_id()), 8U);
+            continue;
+        }
+        try
+        {
+            runArm(request, true, true);
+            ADD_FAILURE() << "expected a BIGINT overflow";
+        }
+        catch (const DB::Exception & e)
+        {
+            EXPECT_EQ(e.code(), 1690) << e.message();
+        }
+    }
+}
+CATCH
+
+TEST_F(TiForthScanFilterTest, StaysInTheScanWhenTiForthDeclinesIt)
+try
+{
+    // The mock declares this call UNSIGNED, which TiForth's catalog declines.
+    const auto declined
+        = scanned(gt(plusInt(col("id"), lit(Field(Int64{1}))), lit(Field(Int64{4})))).build(context);
+    const auto check = [&](const std::shared_ptr<tipb::DAGRequest> & request, const String & reason, bool cause) {
+        const auto off = runArm(request, false, true);
+        const auto on = runArm(request, true, true);
+        ASSERT_COLUMNS_EQ_UR(off.result, on.result);
+        EXPECT_EQ(on.rows, off.rows);
+        const auto record = byPlan(on.records).at(selection(*request).executor_id());
+        EXPECT_EQ(record->getValue<String>("engine"), "native");
+        EXPECT_EQ(record->getValue<String>("reason"), reason);
+        EXPECT_EQ(record->has("cause"), cause);
+    };
+    check(declined, "F11", true);
+    // The storage reader evaluates every condition itself.
+    const auto bound = likeTiDB(scanned(gt(col("id"), lit(Field(Int64{4})))).build(context));
+    context.context->setSetting("force_push_down_all_filters_to_scan", Field(UInt64(1)));
+    check(bound, "F03", false);
+}
+CATCH
+
 // Three rows of 900 MiB overflow Arrow's 32-bit offsets together. Takes about
 // 8 GiB, so run it by name.
 TEST_F(TiForthRouteReceiptTest, DISABLED_LimitSplitsAnOversizedBlock)
