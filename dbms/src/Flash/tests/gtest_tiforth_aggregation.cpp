@@ -625,6 +625,35 @@ try
 }
 CATCH
 
+// TiDB drops the DISTINCT of COUNT(DISTINCT x, id) when id is unique. The COUNT
+// of several arguments that is left counts the rows without a NULL.
+TEST_F(TiForthAggregationTest, CountOfSeveralArguments)
+try
+{
+    const auto count = [](tipb::Expr & expr) {
+        countDistinct(expr);
+        expr.set_has_distinct(false);
+    };
+    checkCalls({arguments({"n", "s"}), arguments({"f", "vec", "s"}), arguments({"js", "dec"})}, count);
+
+    context.addMockTable(
+        {"test_db", "keyed"},
+        {{"id", TiDB::TP::TypeLongLong, false}, {"x", TiDB::TP::TypeLongLong}, {"m", TiDB::TP::TypeLongLong, false}},
+        {toVec<Int64>("id", {1, 2, 3, 4, 5}),
+         toNullableVec<Int64>("x", {{}, 5, 5, 7, {}}),
+         toVec<Int64>("m", {1, 1, 2, 2, 2})});
+    auto request
+        = scan("keyed")
+              .aggregation(
+                  {arguments({"x", "id"}), arguments({"id", "x"}), arguments({"id", "m"}), arguments({"x", "id", "m"})},
+                  {})
+              .build(context);
+    for (int i = 0; i < 4; ++i)
+        count(call(request, i));
+    check("keyed", partial(request), {toVec<Int64>({3}), toVec<Int64>({3}), toVec<Int64>({5}), toVec<Int64>({3})});
+}
+CATCH
+
 TEST_F(TiForthAggregationTest, GroupConcat)
 try
 {

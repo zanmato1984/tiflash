@@ -435,21 +435,39 @@ private:
 
     CountCall bindCount(const tipb::Expr & expr, const Names & names, ColumnNumbers & arguments)
     {
-        check(expr.has_distinct() || expr.children_size() <= 1, "COUNT of several arguments without DISTINCT");
         // The planner drops the argument of COUNT(a NOT NULL column).
         bindingInvariant(
             names.size() == size_t(expr.children_size()) || (!expr.has_distinct() && names.empty()),
             "a native descriptor with other arguments");
         if (std::any_of(names.begin(), names.end(), [&](const auto & name) { return isNull(name); }))
             return {CountKind::Null};
-        for (size_t i = 0; i < names.size(); ++i)
-            arguments.push_back(readArgument(names[i], expr.children(i)));
         if (expr.has_distinct())
         {
             check(!names.empty(), "COUNT(DISTINCT) without an argument");
+            for (size_t i = 0; i < names.size(); ++i)
+                arguments.push_back(readArgument(names[i], expr.children(i)));
             return {CountKind::Distinct};
         }
-        return {names.empty() ? CountKind::Rows : CountKind::Column};
+        // TiDB drops the DISTINCT when one argument is a unique key, which
+        // leaves a COUNT of several. As in native TiFlash, a row counts when
+        // none of them is NULL.
+        std::vector<int> nullable;
+        for (size_t i = 0; i < names.size(); ++i)
+            if (input.getByName(names[i]).type->isNullable())
+                nullable.push_back(static_cast<int>(i));
+        if (nullable.empty())
+            return {CountKind::Rows};
+        if (nullable.size() == 1)
+            arguments = {readArgument(names[nullable[0]], expr.children(nullable[0]))};
+        else
+        {
+            // The hash is NULL when any of its values is; its bytes do not matter.
+            Names hashed;
+            for (const int i : nullable)
+                hashed.push_back(names[i]);
+            arguments = {readHash(hashed, TiDB::TiDBCollators(hashed.size()))};
+        }
+        return {CountKind::Column};
     }
 
     CountCall bindSum(const tipb::Expr & expr, const AggregateDescription & desc) const
