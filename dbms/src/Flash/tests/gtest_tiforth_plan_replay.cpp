@@ -23,6 +23,7 @@
 #include <Common/TiFlashException.h>
 #include <DataTypes/DataTypeNullable.h>
 #include <Debug/MockStorage.h>
+#include <Flash/Coprocessor/DAGContext.h>
 #include <Flash/Coprocessor/DAGDriver.h>
 #include <Flash/Coprocessor/collectOutputFieldTypes.h>
 #include <Flash/Executor/PipelineExecutor.h>
