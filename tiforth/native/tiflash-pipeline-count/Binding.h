@@ -399,7 +399,8 @@ private:
         check(expr.order_by_size() == 0, "ORDER BY in an aggregate function other than GROUP_CONCAT");
         if (expr.tp() == tipb::Count)
             return bindCount(expr, names, arguments);
-        check(!expr.has_distinct(), "DISTINCT in an aggregate function other than COUNT and GROUP_CONCAT");
+        // Native TiFlash has refused it by now (getAggFunctionName).
+        bindingInvariant(!expr.has_distinct(), "DISTINCT in an aggregate function other than COUNT and GROUP_CONCAT");
         bindingInvariant(size_t(expr.children_size()) == names.size(), "a native descriptor with other arguments");
         if (expr.tp() == tipb::ApproxCountDistinct)
         {
@@ -470,7 +471,7 @@ private:
         check(
             value->isInteger() && value->isUnsignedInteger() == result->isUnsignedInteger()
                 && (result->getTypeId() == TypeIndex::Int64 || result->getTypeId() == TypeIndex::UInt64),
-            "a SUM whose argument and result differ in kind");
+            ("a SUM of " + argument->getName() + " declared " + declared->getName()).c_str());
         return {CountKind::SumInt};
     }
 

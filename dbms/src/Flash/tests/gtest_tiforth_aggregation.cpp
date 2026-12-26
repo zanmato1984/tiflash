@@ -686,7 +686,8 @@ try
         State state;
         const auto text = columns.front().column->getDataAt(0).toString();
         ReadBufferFromString buffer(text);
-        state.read(buffer);
+        // The function returns its set alone.
+        state.set.read(buffer);
         EXPECT_TRUE(buffer.eof());
         return state;
     };
@@ -765,13 +766,14 @@ try
                             {Sum(subtotal(count)), Sum(subtotal(sum)), Min(subtotal(min)), Max(subtotal(max))},
                             keys)
                         .build(context))));
-            // The first stage of a COUNT(DISTINCT) only groups.
+            // Only groups, as the first stages of a COUNT(DISTINCT) do. A
+            // group may leave the first aggregate more than once.
             check(
                 "no call",
                 declare(
                     scan()
                         .aggregation(MockAstVec{}, keys, 0, switcher)
-                        .aggregation({Count(keys.front())}, keys)
+                        .aggregation(MockAstVec{}, keys)
                         .build(context)));
         }
     }
@@ -833,9 +835,6 @@ try
         change(call(request));
         return declare(request);
     };
-    checkRefused(
-        built({Sum(col("d"))}, [](auto & expr) { expr.set_has_distinct(true); }),
-        "DISTINCT in an aggregate function other than COUNT and GROUP_CONCAT");
     checkRefused(
         built({Max(col("d"))}, [](auto & expr) { *expr.add_order_by()->mutable_expr() = expr.children(0); }),
         "ORDER BY in an aggregate function other than GROUP_CONCAT");
