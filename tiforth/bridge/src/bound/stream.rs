@@ -483,7 +483,6 @@ fn expression_pipe<T>(
     memory: HostMemory,
     config: ExpressionConfig,
     lanes: usize,
-    at_host_output: bool,
 ) -> Result<SharedPipeOp<T>, Failure>
 where
     T: PipelineTypes<Batch = Batch> + 'static,
@@ -498,18 +497,8 @@ where
             Operator::Projection => {
                 let memory = memory.clone();
                 let input = plan.prepared.input.schema().map_err(Failure::transport)?;
-                let projection = if at_host_output {
-                    Projection::<T>::build_bound(
-                        &plan.outputs,
-                        input,
-                        memory,
-                        0,
-                        &plan.output_nullable,
-                    )
-                } else {
-                    Projection::<T>::build_bound_for_fragment(&plan.outputs, input, memory, 0)
-                }
-                .map_err(Failure::transport)?;
+                let projection = Projection::<T>::build_bound(&plan.outputs, input, memory, 0)
+                    .map_err(Failure::transport)?;
                 Ok(Arc::new(
                     projection.with_config(config).map_err(Failure::transport)?,
                 ))
@@ -746,7 +735,7 @@ where
             if let Some(budget) = planned.budget {
                 config = config.warning_budget(budget);
             }
-            let inner = expression_pipe(planned, width, memory.clone(), config, lanes, false)?;
+            let inner = expression_pipe(planned, width, memory.clone(), config, lanes)?;
             width = planned.width_after(width);
             Ok(Arc::new(PrefixPipe {
                 index,
@@ -781,9 +770,6 @@ impl Run {
                 .map(|&exported| composition.nullable(exported))
                 .collect::<Result<_, _>>()?,
         };
-        let last_expression = members
-            .iter()
-            .rposition(|member| matches!(member, Member::Expression(_)));
         let lane_memory = Arc::new(LaneMemory::default());
         let memory = HostMemory::new(lane_memory.clone());
         let mut pipes = Vec::with_capacity(members.len());
@@ -818,7 +804,6 @@ impl Run {
                 memory.clone(),
                 config,
                 host_lanes.len(),
-                Some(index) == last_expression,
             )?);
             lane_memory.check_protocol()?;
             width = planned.width_after(width);
