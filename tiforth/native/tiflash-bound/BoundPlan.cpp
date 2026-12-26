@@ -374,6 +374,13 @@ bool sameImport(const BoundFlashType & a, const BoundFlashType & b)
     return bindingLayout(a) == bindingLayout(b) && declaredInteger(a) == declaredInteger(b)
         && compatibleDeclarations(a, b) && !((a.flags ^ b.flags) & TiDB::ColumnFlagNotNull);
 }
+// The header of an operator that passes the child's columns on. A native Window
+// describes its columns by type alone, but a native parent runs its functions
+// on this header, so every column must exist. A constant column stays constant.
+Block passedOn(const Block & child)
+{
+    return child.cloneWithColumns(child.cloneEmptyColumns());
+}
 class PhysicalBound final : public PhysicalUnary
 {
 public:
@@ -431,7 +438,7 @@ public:
         UInt64 rows,
         Observation & observation_)
         : PhysicalUnary(id, PlanType::Limit, child_->getSchema(), child_->getFineGrainedShuffle(), req, child_)
-        , sample(child_->getSampleBlock().cloneEmpty())
+        , sample(passedOn(child_->getSampleBlock()))
         , limit(rows)
         , observation(observation_)
     {
@@ -880,7 +887,7 @@ PhysicalPlanNodePtr plan(
         ++probe->expression_binds;
     Block result;
     if (filter)
-        result = child->getSampleBlock().cloneEmpty();
+        result = passedOn(child->getSampleBlock());
     else
     {
         // Preserve real TiFlash field names when the stock analyzer knows the operation.
