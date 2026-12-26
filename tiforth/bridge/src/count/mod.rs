@@ -32,9 +32,9 @@ use failure::{DeclineScope, FailureKind};
 use native_host::FlashCountHost;
 use tiforth_functions::{
     aggregate::{
-        self as functions, Aggregate, AggregateCall, Binder, CountArgument, CountMode,
-        DecimalAggregate, DecimalAggregateInput, DecimalAggregateOutput, DistinctCountError,
-        GroupConcatError,
+        self as functions, Aggregate, AggregateCall, ApproxDistinctInput, ApproxDistinctOutput,
+        Binder, CountArgument, CountMode, DecimalAggregate, DecimalAggregateInput,
+        DecimalAggregateOutput, DistinctCountError, GroupConcatError,
     },
     cast::CivilTimeZone,
     sql_key::SqlKeyError,
@@ -212,9 +212,12 @@ impl CountCall {
             (6, [slot]) => return Ok(AggregateCall::Max { argument: *slot }),
             (7, [slot]) => return Ok(AggregateCall::FirstRow { argument: *slot }),
             (8, [slot]) => {
-                return Ok(AggregateCall::TiFlashRawApproxDistinct {
-                    argument: *slot,
-                    value_hash: prehashed_raw_value,
+                return Ok(AggregateCall::ApproxCountDistinct {
+                    input: ApproxDistinctInput::Bytes {
+                        argument: *slot,
+                        hash: prehashed_raw_value,
+                    },
+                    output: ApproxDistinctOutput::Sample,
                 });
             }
             (9, [slot]) => {
