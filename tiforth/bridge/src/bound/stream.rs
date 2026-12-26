@@ -228,6 +228,8 @@ struct Lane {
     offered: Mutex<Option<Option<Batch>>>,
     boundary: AtomicPtr<Boundary>,
     done: AtomicBool,
+    /// Whether this push has written rows to the host.
+    wrote: AtomicBool,
     /// The pipes BP still has to resume for this lane, upstream first. BP
     /// resumes the last one next.
     pending: Mutex<Vec<Pending>>,
@@ -252,6 +254,7 @@ impl From<HostLane> for Lane {
             offered: Mutex::default(),
             boundary: AtomicPtr::default(),
             done: AtomicBool::new(false),
+            wrote: AtomicBool::new(false),
             pending: Mutex::default(),
         }
     }
@@ -352,8 +355,8 @@ impl SinkOperator<TiForthTypes> for End {
     fn sink(&self, _: &Ctx, task: usize, b: Option<Batch>) -> Step {
         let lane = self.lane(task)?;
         let b = b.ok_or_else(|| invalid("unexpected sink resumption"))?;
-        // An empty page delivers nothing to the host: a Selection that
-        // reports an error after its last survivor hands one on (#187).
+        // An empty page delivers nothing to the host. An operator hands one
+        // on to carry a row's error that no row precedes (#187, #270).
         if b.is_empty() {
             return Ok(OpOutput::PipeSinkNeedsMore);
         }
@@ -388,6 +391,7 @@ impl SinkOperator<TiForthTypes> for End {
         if unsafe { (lane.sink.write)(lane.sink.state, cols.as_ptr(), cols.len(), kept) } != 0 {
             return Err(invalid("native output failed"));
         }
+        lane.wrote.store(true, Ordering::Relaxed);
         Ok(OpOutput::PipeSinkNeedsMore)
     }
 }
@@ -445,8 +449,9 @@ impl PipeOperator<TiForthTypes> for Pipe {
         // Rows handed on ahead of a row's error end this push: the host
         // emits them as this block's output, and the next push raises the
         // error (#187). Failing this push would discard the rows the sink
-        // already wrote. Any other pending pipe still has rows to deliver
-        // from the same native block.
+        // already wrote; one that wrote none goes on (`Run::push_lane`). Any
+        // other pending pipe still has rows to deliver from the same native
+        // block.
         lane.done.store(
             lane.offered.lock().unwrap().is_none()
                 && pending.last().is_none_or(|pipe| pipe.raises.is_some()),
@@ -935,6 +940,7 @@ impl Run {
             .transpose()?;
         *lane.offered.lock().unwrap() = Some(batch);
         lane.done.store(false, Ordering::Relaxed);
+        lane.wrote.store(false, Ordering::Relaxed);
         loop {
             match self
                 .task
@@ -943,7 +949,14 @@ impl Run {
             {
                 TaskStatus::Finished if eof => return Ok(PushStatus::Complete),
                 TaskStatus::Continue if !eof && lane.done.load(Ordering::Relaxed) => {
-                    return Ok(PushStatus::Complete);
+                    if lane.wrote.load(Ordering::Relaxed) || lane.pending.lock().unwrap().is_empty()
+                    {
+                        return Ok(PushStatus::Complete);
+                    }
+                    // No row of this block precedes the error. Between two
+                    // pushes the host runs the operators below, which could
+                    // raise the error of a later row first.
+                    self.settle_beyond_limit(lane);
                 }
                 TaskStatus::Cancelled => return Ok(PushStatus::Cancelled),
                 TaskStatus::Continue => {}
@@ -1474,17 +1487,156 @@ mod tests {
         assert_eq!(written, [values(&[1])]);
     }
 
-    /// When the first kept row fails, the push writes nothing and the next
-    /// push raises the error.
+    /// When the first kept row fails, its push raises the error: before the
+    /// next one the host would run the operators below, and a Selection there
+    /// could raise the error of a later row first.
     #[test]
-    fn an_error_on_the_first_kept_row_follows_an_empty_push() {
+    fn an_error_on_the_first_kept_row_fails_its_push() {
         let mut written = Rows::new();
         let run = failing_run(0, &mut [&mut written]);
-        push(&run, 0, &[1, 2, 3]).unwrap_or_else(|failure| panic!("{failure:?}"));
-        assert!(written.is_empty());
-        assert_row_error(push(&run, 0, &[4]));
+        assert_row_error(push(&run, 0, &[1, 2, 3]));
         drop(run);
         assert!(written.is_empty());
+    }
+
+    /// `slot + addend`, which overflows past `i64::MAX`.
+    fn plus(schema: LogicalSchema<'_>, addend: i64) -> BoundExpression {
+        use tiforth_functions::scalar::{BIGINT, Scalar, ScalarFunction};
+
+        let addend = BoundExpression::literal(BIGINT, Scalar::I64(Some(addend))).unwrap();
+        let operands = [BoundExpression::column(0, schema).unwrap(), addend];
+        BoundExpression::call(ScalarFunction::PlusInt, operands).unwrap()
+    }
+
+    fn value_run(
+        build: impl FnOnce(LogicalSchema<'static>, HostMemory) -> SharedPipeOp<TiForthTypes>,
+        limit: Option<u64>,
+        written: &mut Rows,
+    ) -> Run {
+        let memory = HostMemory::new(Arc::new(LaneMemory::default()));
+        let logical = LogicalSchema::new(&DECLARED_VALUE).unwrap();
+        let mut pipes = vec![build(logical, memory.clone())];
+        let mut limits = Vec::new();
+        if let Some(rows) = limit {
+            let limit = Arc::new(Limit::new(0, rows));
+            pipes.push(limit.clone());
+            limits.push(PlacedLimit(1, limit));
+        }
+        let schema = Arc::new(Schema::new(vec![Field::new("0", DataType::Int64, false)]));
+        let lane = HostLane {
+            memory: FlashMemory::system(),
+            sink: Sink {
+                state: std::ptr::from_mut(written).cast(),
+                write: record,
+                ..Sink::DETACHED
+            },
+        };
+        Run::assemble(pipes, limits, one_column(schema), memory, vec![lane])
+            .unwrap_or_else(|failure| panic!("{failure:?}"))
+    }
+
+    fn plus_projection(
+        addend: i64,
+    ) -> impl FnOnce(LogicalSchema<'static>, HostMemory) -> SharedPipeOp<TiForthTypes> {
+        move |logical, memory| {
+            let outputs = [("0".to_owned(), plus(logical, addend))];
+            Arc::new(Projection::<TiForthTypes>::build_bound(&outputs, logical, memory, 0).unwrap())
+        }
+    }
+
+    /// `SELECT x + MAX WHERE x + 1 > 0` in two runs, as the host drives them.
+    /// Row 1 passes the WHERE and overflows in the projection, row 2
+    /// overflows in the WHERE. The projection's error comes with the block
+    /// that holds row 1, before the host asks the WHERE for more.
+    #[test]
+    fn a_projection_raises_its_first_rows_error_before_the_selection_below_resumes() {
+        use tiforth_functions::scalar::{BIGINT, Scalar, ScalarFunction};
+
+        let (mut kept, mut projected) = (Rows::new(), Rows::new());
+        let selection = value_run(
+            |logical, memory| {
+                let zero = BoundExpression::literal(BIGINT, Scalar::I64(Some(0))).unwrap();
+                let predicate =
+                    BoundExpression::call(ScalarFunction::GtI64, [plus(logical, 1), zero]).unwrap();
+                let plan = SelectionPlan::compile(&[predicate], logical).unwrap();
+                selection_pipe(plan, memory, ExpressionConfig::default(), 1).unwrap()
+            },
+            None,
+            &mut kept,
+        );
+        let projection = value_run(plus_projection(i64::MAX), None, &mut projected);
+        push(&selection, 0, &[5, i64::MAX]).unwrap_or_else(|failure| panic!("{failure:?}"));
+        let failure = push(&projection, 0, &[5]).unwrap_err();
+        assert!(failure.text.contains("code: 1690"), "{failure:?}");
+        let below = selection.push(0, None).unwrap_err();
+        assert!(below.text.contains("code: 1690"), "{below:?}");
+        drop((selection, projection));
+        assert_eq!(kept, [values(&[5])]);
+        assert!(projected.is_empty());
+    }
+
+    /// The LIMIT has its row from the first block, so the error of the second
+    /// block's first row is not raised.
+    #[test]
+    fn a_satisfied_limit_settles_the_error_of_a_blocks_first_row() {
+        let mut written = Rows::new();
+        let run = value_run(plus_projection(1), Some(1), &mut written);
+        push(&run, 0, &[1]).unwrap_or_else(|failure| panic!("{failure:?}"));
+        assert!(run.limit_satisfied());
+        push(&run, 0, &[i64::MAX, 3]).unwrap_or_else(|failure| panic!("{failure:?}"));
+        assert_eq!(run.push(0, None).unwrap(), PushStatus::Complete);
+        drop(run);
+        assert_eq!(written, [values(&[2])]);
+    }
+
+    /// Hands on the first row, then the second row's error on no rows, then
+    /// raises it.
+    struct FailsOnSecondHandoff(Mutex<Vec<Batch>>);
+    impl PipeOperator<TiForthTypes> for FailsOnSecondHandoff {
+        fn name(&self) -> &str {
+            "fails on its second handoff"
+        }
+        fn pipe(&self, _: &Ctx, _: usize, input: Option<Batch>) -> Step {
+            let mut rest = self.0.lock().unwrap();
+            if let Some(page) = input {
+                let error = tiforth_types::DeferredError::new(invalid(ROW_ERROR));
+                let none = page.narrow(0, 0).map_err(invalid)?;
+                rest.push(none.with_deferred_error(Some(error)));
+                let first = page.narrow(0, 1).map_err(invalid)?;
+                return Ok(OpOutput::SourcePipeHasMore(first));
+            }
+            match rest.pop() {
+                Some(none) => Ok(OpOutput::SourcePipeHasMore(none)),
+                None => Err(invalid(ROW_ERROR)),
+            }
+        }
+    }
+
+    /// The push that wrote rows keeps them, also when the error comes later
+    /// on no rows.
+    #[test]
+    fn an_error_on_no_rows_ends_a_push_that_wrote_rows() {
+        let schema = Arc::new(Schema::new(vec![Field::new("0", DataType::Int64, true)]));
+        let mut written = Rows::new();
+        let run = Run::assemble(
+            vec![Arc::new(FailsOnSecondHandoff(Mutex::default())) as _],
+            Vec::new(),
+            one_column(schema),
+            HostMemory::new(Arc::new(LaneMemory::default())),
+            vec![HostLane {
+                memory: FlashMemory::system(),
+                sink: Sink {
+                    state: std::ptr::from_mut(&mut written).cast(),
+                    write: record,
+                    ..Sink::DETACHED
+                },
+            }],
+        )
+        .unwrap();
+        push(&run, 0, &[1, 2, 3]).unwrap_or_else(|failure| panic!("{failure:?}"));
+        assert_row_error(push(&run, 0, &[4]));
+        drop(run);
+        assert_eq!(written, [values(&[1])]);
     }
 
     /// The rows ahead of the error are exactly the LIMIT's: the error is
