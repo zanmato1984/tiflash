@@ -180,7 +180,22 @@ void TiFlashTestEnv::addGlobalContext(
 
 ContextPtr TiFlashTestEnv::getContext()
 {
-    return getContext({});
+    auto context = getContext({});
+    // A suite can repeat its original fixtures under either setting, and with
+    // the route receipt that the route collection reads (pipeline_routes.py).
+    // Individual tests can still set the profile fields on their own Context.
+    for (const auto & [variable, field] :
+         {std::pair{"TIFLASH_TEST_TIFORTH", "tiforth_enabled"},
+          std::pair{"TIFLASH_TEST_TIFORTH_RECEIPT", "tiforth_route_receipt"}})
+    {
+        if (const char * value = getenv(variable))
+        {
+            const std::string_view setting(value);
+            RUNTIME_CHECK(setting == "on" || setting == "off");
+            context->setSetting(field, Field(UInt64(setting == "on")));
+        }
+    }
+    return context;
 }
 
 ContextPtr TiFlashTestEnv::getContext(const DB::Settings & settings, Strings testdata_path)
