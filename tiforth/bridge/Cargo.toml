@@ -26,6 +26,7 @@ tiforth-types = { path = "../source/crates/tiforth-types" }
 bytes = "=1.12.2"
 
 [dev-dependencies]
+tiforth-test-expression = { path = "../source/test-support/expression" }
 tiforth-test-host = { path = "../source/test-support/host-memory" }
 
 [profile.release]
