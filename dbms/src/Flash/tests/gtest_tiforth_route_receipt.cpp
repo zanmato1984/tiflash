@@ -929,8 +929,8 @@ try
         context.context->setSetting("tiforth_route_receipt", Field(was_receipt));
     });
     const auto value = lit(Field(String(100, 'v')));
-    // The mock declares this call UNSIGNED, which TiForth's catalog declines.
-    const auto declined = plusInt(col("a"), lit(Field(Int64{1})));
+    // TiForth's catalog has no bitwise AND, so the Projection stays native.
+    const auto declined = makeASTFunction("bitand", col("a"), lit(Field(Int64{1})));
     for (const auto * const other : {"u", "w"})
     {
         SCOPED_TRACE(other);
@@ -938,8 +938,10 @@ try
                            .project({value, declined})
                            .filter(gt(col(value->getColumnName()), lit(Field(String(other)))))
                            .build(context);
-        for (auto & condition : *request->mutable_root_executor()->mutable_selection()->mutable_conditions())
-            signedCalls(condition);
+        // The mock compares every type as integers.
+        auto & condition = *request->mutable_root_executor()->mutable_selection()->mutable_conditions(0);
+        signedCalls(condition);
+        condition.set_sig(tipb::ScalarFuncSig::GTString);
         const auto off = runArm(request, false, true);
         const auto on = runArm(request, true, true);
         ASSERT_COLUMNS_EQ_UR(off.result, on.result);
@@ -1519,7 +1521,6 @@ try
     };
     using Sig = tipb::ScalarFuncSig;
     const auto dearer = call(Sig::GTDecimal, integer, {column(D), number(999, 2, decimal(3, 2))});
-    const auto rounded = call(Sig::RoundWithFracDec, decimal(12, 2), {column(D), two});
     using Ints = std::vector<std::optional<Int64>>;
     using Texts = std::vector<std::optional<String>>;
     const auto ints = [](const Ints & values) {
@@ -1539,9 +1540,7 @@ try
         {"d * 1.1",
          call(Sig::MultiplyDecimal, decimal(14, 4), {column(D), number(11, 1, decimal(2, 1))}),
          decimals(14, 4, {"10.9879", "10.9901", "1.3695", {}})},
-        {"ROUND(d, 2) = 1.25",
-         call(Sig::EQDecimal, integer, {rounded, number(125, 2, decimal(3, 2))}),
-         ints({0, 0, 1, {}})},
+        {"CASE WHEN d > 9.99 THEN 2 END", call(Sig::CaseWhenInt, integer, {dearer, two}), ints({{}, 2, {}, {}})},
         {"CASE WHEN d > 9.99 THEN 0.5 END",
          call(Sig::CaseWhenDecimal, decimal(2, 1), {dearer, number(5, 1, decimal(2, 1))}),
          createColumn<Nullable<Decimal32>>(std::make_tuple(2, 1), Texts{{}, "0.5", {}, {}})},
