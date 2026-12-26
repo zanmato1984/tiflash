@@ -316,7 +316,7 @@ impl HostTree for Tree<'_> {
         }
     }
 
-    fn on_bound(&mut self, node: usize, bound: &NodeBinding) -> Result<(), Failure> {
+    fn on_bound(&mut self, _: usize, bound: &NodeBinding) -> Result<(), Failure> {
         if bound.call.requirements().may_suspend() {
             return Err(Failure::operator(UnsupportedOperator::new(
                 "TiFlash expression",
