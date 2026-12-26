@@ -44,6 +44,9 @@
 #include <Flash/Statistics/traverseExecutors.h>
 #include <Interpreters/Context.h>
 
+#include "tiflash-bound/BoundPlan.h"
+#include "tiflash-bound/RouteLog.h"
+
 namespace DB
 {
 namespace
@@ -71,9 +74,20 @@ bool pushDownSelection(
 void PhysicalPlan::build(const tipb::DAGRequest * dag_request)
 {
     RUNTIME_CHECK(dag_request);
+    auto * route_children = TiForthBound::routeChildren(context);
+    const bool tree = dag_request->has_root_executor();
     traverseExecutorsReverse(dag_request, [&](const tipb::Executor & executor) {
+        if (route_children)
+        {
+            auto & children = (*route_children)[executor.executor_id()];
+            if (tree)
+                getChildren(executor).forEach(
+                    [&](const tipb::Executor & child) { children.push_back(child.executor_id()); });
+            else if (!route_root.empty())
+                children.push_back(route_root);
+            route_root = executor.executor_id();
+        }
         build(&executor);
-        return true;
     });
 }
 
@@ -102,9 +116,13 @@ void PhysicalPlan::build(const tipb::Executor * executor)
     switch (executor->tp())
     {
     case tipb::ExecType::TypeLimit:
+    {
         GET_METRIC(tiflash_coprocessor_executor_count, type_limit).Increment();
-        pushBack(PhysicalLimit::build(executor_id, log, executor->limit(), popBack()));
+        auto child = popBack();
+        auto bound = TiForthBound::planLimit(context, executor_id, log->identifier(), executor->limit(), child);
+        pushBack(bound ? bound : PhysicalLimit::build(executor_id, log, executor->limit(), child));
         break;
+    }
     case tipb::ExecType::TypeTopN:
         GET_METRIC(tiflash_coprocessor_executor_count, type_topn).Increment();
         pushBack(PhysicalTopN::build(context, executor_id, log, executor->topn(), popBack()));
@@ -114,7 +132,12 @@ void PhysicalPlan::build(const tipb::Executor * executor)
         GET_METRIC(tiflash_coprocessor_executor_count, type_sel).Increment();
         auto child = popBack();
         if (pushDownSelection(context, child, executor_id, executor->selection()))
-            pushBack(child);
+            pushBack(TiForthBound::planScanFilter(
+                context,
+                executor_id,
+                log->identifier(),
+                executor->selection(),
+                child));
         else
             pushBack(PhysicalFilter::build(context, executor_id, log, executor->selection(), child));
         break;
@@ -134,7 +157,7 @@ void PhysicalPlan::build(const tipb::Executor * executor)
     case tipb::ExecType::TypeExchangeSender:
     {
         GET_METRIC(tiflash_coprocessor_executor_count, type_exchange_sender).Increment();
-        buildFinalProjection(fmt::format("{}_", executor_id), true);
+        buildFinalProjection(fmt::format("{}_", executor_id), true, &executor_id);
         if (unlikely(context.isExecutorTest() || context.isInterpreterTest()))
             pushBack(PhysicalMockExchangeSender::build(executor_id, log, popBack()));
         else
@@ -207,10 +230,10 @@ void PhysicalPlan::build(const tipb::Executor * executor)
         GET_METRIC(tiflash_coprocessor_executor_count, type_join).Increment();
         /// Both sides of the join need to have non-root-final-projection to ensure that
         /// there are no duplicate columns in the blocks on the build and probe sides.
-        buildFinalProjection(fmt::format("{}_r_", executor_id), false);
+        buildFinalProjection(fmt::format("{}_r_", executor_id), false, &executor_id, 1);
         auto right = popBack();
 
-        buildFinalProjection(fmt::format("{}_l_", executor_id), false);
+        buildFinalProjection(fmt::format("{}_l_", executor_id), false, &executor_id);
         auto left = popBack();
 
         auto fine_grained_shuffle = FineGrainedShuffle(executor);
@@ -250,7 +273,7 @@ void PhysicalPlan::build(const tipb::Executor * executor)
     }
     case tipb::ExecType::TypeCTESink:
     {
-        buildFinalProjectionForCTE(executor->cte_sink());
+        buildFinalProjectionForCTE(executor->cte_sink(), executor_id);
         GET_METRIC(tiflash_coprocessor_executor_count, type_cte_sink).Increment();
         pushBack(PhysicalCTESink::build(executor_id, log, popBack()));
         break;
@@ -262,7 +285,11 @@ void PhysicalPlan::build(const tipb::Executor * executor)
     }
 }
 
-void PhysicalPlan::buildFinalProjection(const String & column_prefix, bool is_root)
+void PhysicalPlan::buildFinalProjection(
+    const String & column_prefix,
+    bool is_root,
+    const String * route_parent,
+    size_t route_child_index)
 {
     const auto & final_projection = is_root
         ? PhysicalProjection::buildRootFinal(
@@ -274,10 +301,25 @@ void PhysicalPlan::buildFinalProjection(const String & column_prefix, bool is_ro
             dagContext().keep_session_timezone_info,
             popBack())
         : PhysicalProjection::buildNonRootFinal(context, log, column_prefix, popBack());
+    linkFinalProjectionRoute(*final_projection, route_parent, route_child_index);
     pushBack(final_projection);
 }
 
-void PhysicalPlan::buildFinalProjectionForCTE(const tipb::CTESink & sink)
+void PhysicalPlan::linkFinalProjectionRoute(
+    const PhysicalPlanNode & projection,
+    const String * route_parent,
+    size_t route_child_index)
+{
+    if (auto * graph = TiForthBound::routeChildren(context))
+    {
+        auto & child_id = route_parent ? graph->at(*route_parent).at(route_child_index) : route_root;
+        const auto id = TiForthBound::routePlanId(projection);
+        graph->emplace(id, Names{child_id});
+        child_id = id;
+    }
+}
+
+void PhysicalPlan::buildFinalProjectionForCTE(const tipb::CTESink & sink, const String & route_parent)
 {
     auto required_schema_size = sink.field_types_size();
     std::vector<tipb::FieldType> required_schema;
@@ -299,6 +341,7 @@ void PhysicalPlan::buildFinalProjectionForCTE(const tipb::CTESink & sink)
         dagContext().keep_session_timezone_info,
         popBack(),
         sink.cte_id());
+    linkFinalProjectionRoute(*final_projection, &route_parent, 0);
     pushBack(final_projection);
 }
 
