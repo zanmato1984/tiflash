@@ -4,6 +4,7 @@
 #include "RouteLog.h"
 
 #include <Common/Exception.h>
+#include <Common/MyTime.h>
 #include <Common/Stopwatch.h>
 #include <DataTypes/DataTypeArray.h>
 #include <DataTypes/DataTypeNullable.h>
@@ -19,6 +20,7 @@
 #include <Poco/JSON/Object.h>
 #include <TiDB/Decode/TypeMapping.h>
 #include <TiDB/Schema/TiDB.h>
+#include <common/DateLUT.h>
 #include <common/logger_useful.h>
 
 #ifdef TIFORTH_SERVER_ADAPTER
@@ -26,6 +28,7 @@
 #include <Flash/Planner/Plans/PhysicalTableScan.h>
 #endif
 
+#include <array>
 #include <bit>
 #include <cstdlib>
 #include <deque>
@@ -123,17 +126,49 @@ BoundFlashType describe(const tipb::FieldType & f)
 BoundFlashField describeField(const tipb::FieldType & f)
 { return {describe(f), f.charset().c_str(), static_cast<size_t>(f.elems_size())}; }
 
+// A TIMESTAMP constant in the session's time zone, as the columns an expression
+// reads are. Go encodes it in UTC (codec.EncodeMySQLTime).
+UInt64 sessionTimestamp(UInt64 utc, const TimezoneInfo & zone)
+{
+    if (zone.is_utc_timezone)
+        return utc;
+    UInt64 local = 0;
+    if (zone.is_name_based)
+        convertTimeZone(utc, local, DateLUT::instance("UTC"), *zone.timezone);
+    else
+        convertTimeZoneByOffset(utc, local, /*from_utc=*/true, zone.timezone_offset);
+    return local;
+}
+
 // The plan exactly as tipb states it: the shared binding reads each call's
 // signature, declarations and raw metadata and derives every option itself.
 struct Encoding
 {
+    const TimezoneInfo & zone;
     // The child slots the expressions read, ascending, and their declarations.
     // The program sees these columns alone, in this order.
     std::vector<size_t> slots;
     std::vector<BoundFlashType> fields;
     std::vector<BoundFlashExpr> exprs;
     std::deque<std::vector<size_t>> children;
+    // The coefficients of the DECIMAL constants as 32-byte words.
+    std::deque<std::array<UInt8, 32>> coefficients;
     std::optional<UnknownExprId> unknown;
+
+    template <typename T>
+    bool addDecimal(const Field & value, BoundFlashExpr & item)
+    {
+        if (value.getType() != Field::TypeToEnum<DecimalField<T>>::value)
+            return false;
+        const auto & decimal = value.get<DecimalField<T>>();
+        const Decimal256 wide(Int256(decimal.getValue().value));
+        auto & words = coefficients.emplace_back();
+        decimal256Words(&wide, 0, 1, words.data());
+        item.number = decimal.getScale();
+        item.bytes = words.data();
+        item.size = words.size();
+        return true;
+    }
 
     std::optional<size_t> add(const tipb::Expr & e)
     {
@@ -175,6 +210,7 @@ struct Encoding
             item.tag = 2;
             item.number = decodeDAGUInt64(e.val());
             break;
+        case tipb::Float32: // the double Go widened the FLOAT to
         case tipb::Float64:
             item.tag = 3;
             item.number = std::bit_cast<UInt64>(decodeDAGFloat64(e.val()));
@@ -188,6 +224,26 @@ struct Encoding
         case tipb::MysqlTime:
             item.tag = 5;
             item.number = decodeDAGUInt64(e.val());
+            if (e.field_type().tp() == TiDB::TypeTimestamp)
+                item.number = sessionTimestamp(item.number, zone);
+            break;
+        case tipb::MysqlDuration:
+            item.tag = 9;
+            item.number = decodeDAGInt64(e.val());
+            break;
+        case tipb::MysqlDecimal:
+        {
+            item.tag = 10;
+            const auto value = decodeDAGDecimal(e.val());
+            if (!addDecimal<Decimal32>(value, item) && !addDecimal<Decimal64>(value, item)
+                && !addDecimal<Decimal128>(value, item) && !addDecimal<Decimal256>(value, item))
+                throw std::logic_error("a DECIMAL constant of an unknown width");
+            break;
+        }
+        case tipb::TiDBVectorFloat32:
+            item.tag = 11;
+            item.bytes = reinterpret_cast<const uint8_t *>(e.val().data());
+            item.size = e.val().size();
             break;
         case tipb::Null:
             item.tag = 6;
@@ -765,7 +821,7 @@ PhysicalPlanNodePtr plan(
         audit = it->second.audit;
         full_read = it->second.full_read;
     }
-    Encoding encoded;
+    Encoding encoded{ctx.getTimezoneInfo()};
     const auto & dag = ctx.getDAGContext()->dag_request;
     const auto & child_schema = child->getSchema();
     std::vector<std::optional<BoundFlashType>> source(child_schema.size());
