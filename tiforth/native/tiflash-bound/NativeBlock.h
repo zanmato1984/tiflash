@@ -156,8 +156,10 @@ struct NativePage
             released(release_context.get());
     }
     std::vector<BoundFlashArray> arrays;
-    // Arrow Binary and vector offsets. Every integer, DECIMAL, float and civil
-    // column is borrowed from the Block, at its native width.
+    // Arrow Binary values and offsets, and vector offsets. Every other column is
+    // passed on as the Block holds it. The bridge borrows a buffer that Arrow
+    // lays out the same way: integers, floats, civil values and Decimal128. It
+    // converts Decimal32, Decimal64 and Decimal256 into a buffer of its own.
     struct Converted
     {
         std::vector<uint8_t> bytes;
@@ -207,13 +209,16 @@ struct NativePage
             {
                 // TiFlash's strings have a trailing zero per cell. Its host adapter
                 // produces the compatible Arrow Binary offsets/payload once per input.
+                const auto & chars = typeid_cast<const ColumnString &>(col).getChars();
+                const size_t payload = chars.size() - n;
+                if (payload > size_t(INT32_MAX))
+                    throw std::overflow_error("Arrow Binary payload exceeds INT32");
+                copy.bytes.reserve(payload);
                 copy.offsets.reserve(n + 1);
                 copy.offsets.push_back(0);
                 for (size_t i = 0; i < n; ++i)
                 {
                     const auto bytes = col.getDataAt(i);
-                    if (bytes.size > size_t(INT32_MAX) - copy.bytes.size())
-                        throw std::overflow_error("Arrow Binary payload exceeds INT32");
                     copy.bytes.insert(copy.bytes.end(), bytes.data, bytes.data + bytes.size);
                     copy.offsets.push_back(static_cast<int32_t>(copy.bytes.size()));
                 }
@@ -308,7 +313,7 @@ struct NativePage
     }
     static size_t stagedBytes(const Converted & copy)
     {
-        return copy.bytes.size() + copy.offsets.size() * sizeof(int32_t) + copy.nulls.size();
+        return copy.bytes.capacity() + copy.offsets.capacity() * sizeof(int32_t) + copy.nulls.capacity();
     }
     BoundFlashArray hashRows(const RowHash & row_hash)
     {
