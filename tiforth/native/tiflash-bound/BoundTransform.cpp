@@ -30,10 +30,12 @@ public:
     void reset(size_t offered_)
     {
         offered = offered_;
-        first = count = 0;
+        first = count = end = 0;
         mask.clear();
     }
     size_t size() const { return count; }
+    // Computed results are appended in the order their rows arrive, and a host
+    // column is cut or filtered in its own. They agree only if rows ascend.
     void add(const BoundFlashKeptRows & rows)
     {
         if (!rows.rows)
@@ -44,7 +46,8 @@ public:
         {
             if (!count)
                 first = next;
-            TiForthBlocks::require(next + rows.rows <= offered, "a kept row is outside its block");
+            end = next + rows.rows;
+            TiForthBlocks::require(end <= offered, "a kept row is outside its block");
             count += rows.rows;
             return;
         }
@@ -56,8 +59,9 @@ public:
         for (size_t i = 0; i < rows.rows; ++i)
         {
             const size_t row = rows.indices ? rows.indices[i] : rows.first + i;
-            TiForthBlocks::require(row < offered && !mask[row], "a kept row is outside its block or repeated");
+            TiForthBlocks::require(row >= end && row < offered, "a kept row is outside its block or out of order");
             mask[row] = 1;
+            end = row + 1;
         }
         count += rows.rows;
     }
@@ -73,6 +77,8 @@ private:
     size_t offered = 0;
     // The rows from `first` on, unless `mask` marks them.
     size_t first = 0, count = 0;
+    // After the last kept row.
+    size_t end = 0;
     IColumn::Filter mask;
 };
 
