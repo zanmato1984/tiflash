@@ -23,6 +23,8 @@
 #include <Interpreters/Context.h>
 #include <Operators/FilterTransformOp.h>
 
+#include "tiflash-bound/BoundPlan.h"
+
 namespace DB
 {
 PhysicalPlanNodePtr PhysicalFilter::build(
@@ -33,6 +35,8 @@ PhysicalPlanNodePtr PhysicalFilter::build(
     const PhysicalPlanNodePtr & child)
 {
     RUNTIME_CHECK(child);
+    if (auto delegated = TiForthBound::planFilter(context, executor_id, log->identifier(), selection, child))
+        return delegated;
 
     DAGExpressionAnalyzer analyzer{child->getSchema(), context};
     ExpressionActionsPtr before_filter_actions = PhysicalPlanHelper::newActions(child->getSampleBlock());
@@ -64,9 +68,10 @@ void PhysicalFilter::buildBlockInputStreamImpl(DAGPipeline & pipeline, Context &
 void PhysicalFilter::buildPipelineExecGroupImpl(
     PipelineExecutorContext & exec_context,
     PipelineExecGroupBuilder & group_builder,
-    Context & /*context*/,
+    Context & context,
     size_t /*concurrency*/)
 {
+    TiForthBound::nativeCompute(context, execId());
     auto input_header = group_builder.getCurrentHeader();
     group_builder.transform([&](auto & builder) {
         builder.appendTransformOp(std::make_unique<FilterTransformOp>(
