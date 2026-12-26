@@ -518,7 +518,9 @@ try
             phase(request, two_phases ? tipb::AggFunctionMode::Partial1Mode : tipb::AggFunctionMode::CompleteMode);
             const auto expected = native(request);
             const auto value = (*expected.at(0).column)[0].safeGet<DecimalField<Decimal256>>();
-            EXPECT_EQ(Decimal256(value).toString(value.getScale()), "1" + String(63, '9') + ".80");
+            // Decimal256::toString() refuses more than 65 digits.
+            EXPECT_EQ(value.getScale(), 2);
+            EXPECT_TRUE(value.getValue().value == Int256("1" + String(63, '9') + "80"));
             check(fmt::format("grouped {} two phases {}", !keys.empty(), two_phases), request, expected);
         }
     }
