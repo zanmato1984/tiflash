@@ -1300,7 +1300,7 @@ mod tests {
     }
 
     fn decimal_column(values: &[[u8; 32]], nulls: Option<&[u8]>) -> crate::arrays::Column {
-        crate::arrays::native::column(values.as_ptr().cast(), size_of_val(values), nulls, 0)
+        crate::arrays::testing::decimals(values, nulls)
     }
 
     fn written(values: &[Option<i128>]) -> Vec<Option<arrow_buffer::i256>> {

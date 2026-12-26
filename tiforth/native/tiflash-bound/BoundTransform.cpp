@@ -229,7 +229,7 @@ private:
                 if (!sample || !sample->isColumnConst())
                     continue;
                 if (kept.size())
-                    column = ColumnConst::create(column->cut(0, 1), kept.size());
+                    column = ColumnConst::create(std::move(column), kept.size());
                 else
                     column = sample->cloneEmpty();
             }
@@ -340,12 +340,15 @@ private:
                 const auto & c = cols[j];
                 auto & dest = *self.output[j];
                 const auto & type = self.result.getByPosition(self.computed[j]).type;
-                // Integer results arrive at their declared width and are copied
-                // into the native ColumnVector in bulk.
-                if (appendIntegers(c, dest, rows))
+                // One value of a constant result makes the whole native column.
+                const auto & sample = self.result.getByPosition(self.computed[j]).column;
+                const size_t written = sample && sample->isColumnConst() ? std::min<size_t>(rows, dest.empty()) : rows;
+                // Integer and DECIMAL results are copied into the native column
+                // in bulk.
+                if (appendIntegers(c, dest, written) || appendDecimals(c, type, dest, written))
                     continue;
                 const bool native_unsigned = removeNullable(type)->isUnsignedInteger();
-                for (size_t i = 0; i < rows; ++i)
+                for (size_t i = 0; i < written; ++i)
                 {
                     if (c.validity && !bit(c.validity, c.valid_offset + i))
                     {
@@ -353,11 +356,6 @@ private:
                         continue;
                     }
                     if (auto value = integerField(c, i))
-                    {
-                        dest.insert(*value);
-                        continue;
-                    }
-                    if (auto value = decimalField(c, type, i))
                     {
                         dest.insert(*value);
                         continue;

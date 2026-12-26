@@ -17,6 +17,7 @@
 // clang-format off
 #include "../../../../tiforth/native/tiflash-bound/BoundDiagnostic.h"
 #include "../../../../tiforth/native/tiflash-bound/BoundPlan.h"
+#include "../../../../tiforth/native/tiflash-bound/NativeBlock.h"
 #include "../../../../tiforth/native/tiflash/QueryAllocator.h"
 // clang-format on
 
@@ -1379,8 +1380,6 @@ try
     EXPECT_EQ(value("boundary_in_rows"), 4U);
     EXPECT_EQ(value("boundary_in_borrowed_bytes"), 4U * 8);
     EXPECT_EQ(value("boundary_in_converted_bytes"), 0U);
-    EXPECT_EQ(value("repeat_decimal_bytes"), 0U);
-    EXPECT_EQ(value("repeat_decimal_ns"), 0U);
     // Output: the positions of rows 3 and 4, which TiFlash applies to its own
     // columns.
     EXPECT_EQ(value("boundary_out_rows"), 2U);
@@ -1730,4 +1729,64 @@ try
         }
 }
 CATCH
+
+// The bridge reads a DECIMAL column of up to 128 bits in place, and the host
+// unpacks a Decimal256 once. A result returns in Arrow's words, once too.
+TEST(TiForthNativeDecimalTest, EveryWidthCrossesTheBridgeUnchanged)
+try
+{
+    const auto largest = [](UInt32 precision) {
+        return DecimalMaxValue::get(precision);
+    };
+    const auto check = [&]<typename T>(UInt32 precision, BoundFlashDecimal carrier) {
+        SCOPED_TRACE(precision);
+        const auto type = std::make_shared<DataTypeDecimal<T>>(precision, 2);
+        auto source = type->createColumn();
+        const std::vector<Int256> coefficients{0, 1, -1, 255, -256, largest(precision), -largest(precision)};
+        for (const auto & coefficient : coefficients)
+            source->insert(Field(DecimalField<T>(T(static_cast<typename T::NativeType>(coefficient)), 2)));
+        auto page = std::make_unique<TiForthBound::NativePage>();
+        page->block = Block{{std::move(source), type, "d"}};
+        const auto described = page->describe({"d"});
+        const auto & array = described.columns[0];
+        const auto & native = typeid_cast<const ColumnDecimal<T> &>(*page->block.getByPosition(0).column).getData();
+        EXPECT_EQ(array.values, native.data());
+        EXPECT_EQ(array.decimal, carrier);
+
+        const auto rows = coefficients.size();
+        const bool wide = carrier == BoundFlashDecimal256;
+        ASSERT_EQ(array.coefficients != nullptr, wide);
+        std::vector<Int128> words(rows * 2);
+        if (wide)
+            array.coefficients(array.values, 0, rows, reinterpret_cast<UInt8 *>(words.data()));
+        else
+            for (size_t row = 0; row < rows; ++row)
+                words[row] = static_cast<Int128>(coefficients[row]);
+        // The second row of the result is NULL.
+        const UInt8 valid = 0b1111101;
+        const BoundFlashOutput output{wide ? 14U : 13U, words.data(), nullptr, &valid, 0, 0};
+        const auto nullable = makeNullable(type);
+        auto result = nullable->createColumn();
+        ASSERT_TRUE(TiForthBound::appendDecimals(output, nullable, *result, rows));
+        ASSERT_EQ(result->size(), rows);
+        for (size_t row = 0; row < rows; ++row)
+        {
+            SCOPED_TRACE(row);
+            if (row == 1)
+                EXPECT_TRUE(result->isNullAt(row));
+            else
+                EXPECT_EQ((*result)[row], (*page->block.getByPosition(0).column)[row]);
+        }
+        // A result beyond its declared precision is refused, not cut.
+        const auto narrower = std::make_shared<DataTypeDecimal<T>>(precision - 1, 2);
+        auto refused = narrower->createColumn();
+        EXPECT_THROW(TiForthBound::appendDecimals(output, narrower, *refused, rows), std::logic_error);
+    };
+    check.operator()<Decimal32>(9, BoundFlashDecimal32);
+    check.operator()<Decimal64>(18, BoundFlashDecimal64);
+    check.operator()<Decimal128>(38, BoundFlashDecimal128);
+    check.operator()<Decimal256>(65, BoundFlashDecimal256);
+}
+CATCH
+
 } // namespace DB::tests

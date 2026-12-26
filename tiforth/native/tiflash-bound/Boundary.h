@@ -55,9 +55,8 @@ std::shared_ptr<FragmentBoundaryReceipt> fragmentBoundaryReceipt(
 //        columns are in a Block. Gathering the rows a batch carries comes
 //        before it and is TiForth's execution (materialize_ns), as the native
 //        Filter does the same to the columns it hands on.
-// The bridge's DECIMAL conversion repeats the host's packing, and a crossing
-// between two adjacent TiForth operators of one pipeline lane is a host round
-// trip inside what will be one fragment: both are TiForth's loss, recorded
+// A crossing between two adjacent TiForth operators of one pipeline lane is a
+// host round trip inside what will be one fragment: TiForth's loss, recorded
 // apart from the boundary and left in tiforth_exec_ns.
 class BoundaryLane
 {

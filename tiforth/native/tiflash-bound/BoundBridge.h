@@ -96,6 +96,16 @@ enum BoundFlashInteger : uint32_t
     // bridge reads the same bytes as TiForth's UInt16 ordinal.
     BoundFlashEnum16,
 };
+// The native carrier of a DECIMAL column. The first three are two's
+// complement integers, which the bridge reads in place.
+enum BoundFlashDecimal : uint32_t
+{
+    BoundFlashNotDecimal = 0,
+    BoundFlashDecimal32,
+    BoundFlashDecimal64,
+    BoundFlashDecimal128,
+    BoundFlashDecimal256,
+};
 struct BoundFlashArray
 {
     const void * values; // primitive, civil, binary, or vector element values
@@ -103,6 +113,10 @@ struct BoundFlashArray
     const uint8_t * nulls; // TiFlash null map, one byte per row
     size_t bytes;
     uint32_t integer; // BoundFlashInteger carrier of an integer column
+    uint32_t decimal; // BoundFlashDecimal carrier of a DECIMAL column
+    // Decimal256 is a signed magnitude only the host can read: write `rows`
+    // of its coefficients from `first` as 32-byte two's complement words.
+    void (*coefficients)(const void * values, size_t first, size_t rows, uint8_t * words);
 };
 // The boundary conversion receipt of one TiForth operator lane (plan #190
 // section 10, bridge/src/boundary.rs). The host passes it only with the route
@@ -115,7 +129,7 @@ struct BoundFlashBoundary
     uint64_t (*clock)();
     const BoundFlashLive * live;
     uint64_t imported_at, output_at;
-    uint64_t import_ns, output_ns, borrowed_bytes, converted_bytes, repeat_ns, repeat_bytes;
+    uint64_t import_ns, output_ns, borrowed_bytes, converted_bytes;
     // The bridge's gathering of carried rows before output: TiForth's execution.
     uint64_t materialize_ns;
 };

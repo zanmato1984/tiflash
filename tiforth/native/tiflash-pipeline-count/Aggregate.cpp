@@ -600,7 +600,8 @@ ColumnPtr materialize(const BoundFlashOutput & input, const DataTypePtr & type, 
     auto result = type->createColumn();
     // Grouping keys arrive at their declared width and COUNT values as 64-bit
     // words. Both are copied into the native ColumnVector in bulk, nulls included.
-    if (TiForthBound::appendIntegers(input, *result, rows))
+    if (TiForthBound::appendIntegers(input, *result, rows)
+        || TiForthBound::appendDecimals(input, type, *result, rows))
         return result;
     const bool unsigned_type = removeNullable(type)->isUnsignedInteger();
     const auto valid = [&](size_t row) {
@@ -617,11 +618,6 @@ ColumnPtr materialize(const BoundFlashOutput & input, const DataTypePtr & type, 
         {
             if (unsigned_type && value->getType() == Field::Types::Int64)
                 value = Field(static_cast<UInt64>(value->get<Int64>()));
-            result->insert(*value);
-            continue;
-        }
-        if (auto value = TiForthBound::decimalField(input, type, row))
-        {
             result->insert(*value);
             continue;
         }

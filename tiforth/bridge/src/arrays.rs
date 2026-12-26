@@ -44,7 +44,16 @@ pub struct Column {
     bytes: usize,
     /// `BoundFlashInteger` in BoundBridge.h; zero for a non-integer column.
     integer: u32,
+    /// `BoundFlashDecimal` in BoundBridge.h; zero for a non-DECIMAL column.
+    decimal: u32,
+    /// Reads the coefficients of a Decimal256 column, whose layout only the
+    /// host knows; null for any other column.
+    coefficients: Option<ReadCoefficients>,
 }
+/// Write `rows` coefficients of `values` from `first` as little-endian two's
+/// complement words.
+type ReadCoefficients =
+    unsafe extern "C" fn(values: *const c_void, first: usize, rows: usize, words: *mut u8);
 /// The storage of a native integer carrier.
 fn native_storage(code: u32) -> Option<IntegerStorage> {
     use IntegerStorage as S;
@@ -182,16 +191,122 @@ fn convert<N: IntegerWord, D: IntegerWord>(
     Ok(Arc::new(PrimitiveArray::<D>::new(stored.freeze(), nulls)))
 }
 const DECIMAL_IMPORT_SITE: SiteId = SiteId::host(0x5184);
-const DECIMAL_COEFFICIENT_BYTES: usize = 32;
 
-fn decimal_coefficients(
+/// The native carrier of a DECIMAL column.
+enum NativeDecimal<'a> {
+    Decimal32(&'a [i32]),
+    Decimal64(&'a [i64]),
+    Decimal128(&'a [i128]),
+    /// The host reads its own signed magnitude words.
+    Decimal256(ReadCoefficients, *const c_void),
+}
+
+/// Coefficients the host unpacks at a time when each is converted further.
+const COEFFICIENT_RUN: usize = 64;
+
+impl<'a> NativeDecimal<'a> {
+    fn new(col: &'a Column, rows: usize) -> Result<Self, NativeError> {
+        Ok(match (col.decimal, col.coefficients) {
+            (1, _) => Self::Decimal32(unsafe { slice(col.values.cast(), rows)? }),
+            (2, _) => Self::Decimal64(unsafe { slice(col.values.cast(), rows)? }),
+            (3, _) => Self::Decimal128(unsafe { slice(col.values.cast(), rows)? }),
+            (4, Some(read)) => Self::Decimal256(read, col.values),
+            _ => return Err(NativeError::transport("missing native DECIMAL carrier")),
+        })
+    }
+
+    /// Every coefficient in row order, each read once.
+    fn coefficients(&self, rows: usize) -> impl ExactSizeIterator<Item = i256> + '_ {
+        let mut run = [[0u8; 32]; COEFFICIENT_RUN];
+        (0..rows).map(move |row| match *self {
+            Self::Decimal32(values) => i256::from_i128(values[row].into()),
+            Self::Decimal64(values) => i256::from_i128(values[row].into()),
+            Self::Decimal128(values) => i256::from_i128(values[row]),
+            Self::Decimal256(read, values) => {
+                let slot = row % COEFFICIENT_RUN;
+                if slot == 0 {
+                    let count = (rows - row).min(COEFFICIENT_RUN);
+                    unsafe { read(values, row, count, run.as_mut_ptr().cast()) };
+                }
+                i256::from_le_bytes(run[slot])
+            }
+        })
+    }
+}
+
+fn stored<T>(
+    rows: usize,
+    memory: &HostMemory,
+    values: impl Iterator<Item = Result<T, usize>>,
+) -> Result<ScalarBuffer<T>, NativeError>
+where
+    T: Copy + arrow_buffer::ArrowNativeType,
+{
+    let (stored, overflow) = ScalarLayout::<T>::try_new(rows, 0)
+        .and_then(|layout| layout.try_collect(memory, DECIMAL_IMPORT_SITE, values))
+        .map_err(NativeError::memory)?;
+    match overflow {
+        Some((_, row)) => Err(NativeError::transport(format!(
+            "DECIMAL128 carrier overflow at row {row}"
+        ))),
+        None => Ok(stored.freeze()),
+    }
+}
+
+/// A native DECIMAL column as Arrow's 128-bit words: borrowed when TiFlash
+/// stores the same words, otherwise converted once.
+fn decimal128(
     col: &Column,
     rows: usize,
-) -> Result<&[[u8; DECIMAL_COEFFICIENT_BYTES]], NativeError> {
-    if rows.checked_mul(DECIMAL_COEFFICIENT_BYTES) != Some(col.bytes) {
-        return Err(NativeError::transport("wrong native DECIMAL payload width"));
+    nulls: Option<&NullBuffer>,
+    page: &Arc<Page>,
+    memory: &HostMemory,
+) -> Result<ScalarBuffer<i128>, NativeError> {
+    let native = NativeDecimal::new(col, rows)?;
+    match native {
+        NativeDecimal::Decimal128(_) => Ok(buffer(col.values.cast::<i128>(), rows, page)?.into()),
+        NativeDecimal::Decimal32(values) => {
+            stored(rows, memory, values.iter().map(|&value| Ok(value.into())))
+        }
+        NativeDecimal::Decimal64(values) => {
+            stored(rows, memory, values.iter().map(|&value| Ok(value.into())))
+        }
+        NativeDecimal::Decimal256(..) => stored(
+            rows,
+            memory,
+            native.coefficients(rows).enumerate().map(|(row, value)| {
+                if nulls.is_some_and(|valid| !valid.is_valid(row)) {
+                    return Ok(0);
+                }
+                value.to_i128().ok_or(row)
+            }),
+        ),
     }
-    unsafe { slice(col.values.cast::<[u8; DECIMAL_COEFFICIENT_BYTES]>(), rows) }
+}
+
+/// A native DECIMAL column as Arrow's 256-bit words, converted once.
+fn decimal256(
+    col: &Column,
+    rows: usize,
+    memory: &HostMemory,
+) -> Result<ScalarBuffer<i256>, NativeError> {
+    let native = NativeDecimal::new(col, rows)?;
+    let NativeDecimal::Decimal256(read, values) = native else {
+        return stored(rows, memory, native.coefficients(rows).map(Ok));
+    };
+    let bytes = rows
+        .checked_mul(size_of::<i256>())
+        .ok_or_else(|| NativeError::transport("oversized DECIMAL column"))?;
+    let layout = RetainedLayout::new(bytes, align_of::<i256>(), 0).map_err(NativeError::memory)?;
+    let mut words = memory
+        .try_allocate(layout, DECIMAL_IMPORT_SITE)
+        .map_err(NativeError::memory)?;
+    if rows != 0 {
+        unsafe { read(values, 0, rows, words.as_mut_slice().as_mut_ptr()) };
+    }
+    // Arrow keeps an i256 as its little-endian words, as the host wrote them.
+    const _: () = assert!(cfg!(target_endian = "little"));
+    Ok(ScalarBuffer::new(freeze_allocation(words), 0, rows))
 }
 
 fn import_decimal_intermediate(
@@ -213,11 +328,8 @@ fn import_decimal_intermediate(
             "non-DECIMAL intermediate declaration",
         ));
     };
-    let coefficients = decimal_coefficients(column, rows)?
-        .iter()
-        .map(|word| i256::from_le_bytes(*word));
     pack_decimal_intermediate(
-        coefficients,
+        NativeDecimal::new(column, rows)?.coefficients(rows),
         nulls,
         scale,
         layout,
@@ -261,14 +373,15 @@ pub(crate) fn pack_decimal_intermediate(
 }
 
 /// The native bytes `import` takes in place for one column: the receipt's
-/// borrowed bytes. Strings, DECIMAL words and vector offsets arrive in the
-/// host's conversion buffers, which the host counts as converted.
+/// borrowed bytes. Strings and vector offsets arrive in the host's conversion
+/// buffers, which the host counts as converted.
 fn borrowed_bytes(dtype: &DataType, col: &Column, n: usize) -> u64 {
     let bytes = match dtype {
         DataType::Float32 => n * 4,
         DataType::Float64 | DataType::Duration(_) | DataType::Struct(_) => n * 8,
         DataType::List(_) => col.bytes,
         DataType::Boolean => n.div_ceil(8),
+        DataType::Decimal128(..) if col.decimal == 3 => n * size_of::<i128>(),
         _ => {
             let declared = IntegerStorage::from_data_type(dtype);
             if declared.is_some() && declared == native_storage(col.integer) {
@@ -292,7 +405,7 @@ pub fn import(
     let Some(metered) = (unsafe { metered.as_mut() }) else {
         return convert_page(page, schema, memory, fsp, None);
     };
-    boundary::import(metered, memory, DECIMAL_IMPORT_SITE, |memory, metered| {
+    boundary::import(metered, memory, |memory, metered| {
         convert_page(page, schema, memory, fsp, Some(metered))
     })
 }
@@ -343,56 +456,19 @@ fn convert_page(
             result.push(integer(col, declared, n, nulls, &page, memory)?);
             continue;
         }
-        // The host already packed DECIMAL words: converting them again here
-        // is a repeat, timed apart from the boundary.
-        let decimal = matches!(
-            dtype,
-            DataType::Decimal128(..) | DataType::Decimal256(..) | DataType::FixedSizeBinary(_)
-        );
-        let repeat_from = metered.as_deref().filter(|_| decimal).map(Boundary::now);
         let array: ArrayRef = match dtype {
             DataType::Decimal128(precision, scale) => {
-                let words = decimal_coefficients(col, n)?;
-                let (stored, overflow) = ScalarLayout::<i128>::try_new(n, 0)
-                    .and_then(|layout| {
-                        layout.try_collect(
-                            memory,
-                            DECIMAL_IMPORT_SITE,
-                            words.iter().enumerate().map(|(row, word)| {
-                                if nulls.as_ref().is_some_and(|valid| !valid.is_valid(row)) {
-                                    return Ok(0);
-                                }
-                                i256::from_le_bytes(*word).to_i128().ok_or(())
-                            }),
-                        )
-                    })
-                    .map_err(NativeError::memory)?;
-                if let Some((row, ())) = overflow {
-                    return Err(NativeError::transport(format!(
-                        "DECIMAL128 carrier overflow at row {row}"
-                    )));
-                }
+                let values = decimal128(col, n, nulls.as_ref(), &page, memory)?;
                 Arc::new(
-                    PrimitiveArray::<Decimal128Type>::new(stored.freeze(), nulls)
+                    PrimitiveArray::<Decimal128Type>::new(values, nulls)
                         .with_precision_and_scale(*precision, *scale)
                         .map_err(NativeError::transport)?,
                 )
             }
             DataType::Decimal256(precision, scale) => {
-                let words = decimal_coefficients(col, n)?;
-                let (stored, _) = ScalarLayout::<i256>::try_new(n, 0)
-                    .and_then(|layout| {
-                        layout.try_collect(
-                            memory,
-                            DECIMAL_IMPORT_SITE,
-                            words.iter().map(|word| {
-                                Ok::<_, std::convert::Infallible>(i256::from_le_bytes(*word))
-                            }),
-                        )
-                    })
-                    .map_err(NativeError::memory)?;
+                let values = decimal256(col, n, memory)?;
                 Arc::new(
-                    PrimitiveArray::<Decimal256Type>::new(stored.freeze(), nulls)
+                    PrimitiveArray::<Decimal256Type>::new(values, nulls)
                         .with_precision_and_scale(*precision, *scale)
                         .map_err(NativeError::transport)?,
                 )
@@ -484,9 +560,6 @@ fn convert_page(
             }
             _ => return Err(NativeError::transport("unsupported native column encoding")),
         };
-        if let (Some(metered), Some(from)) = (metered.as_deref_mut(), repeat_from) {
-            metered.repeat_ns += metered.now().saturating_sub(from);
-        }
         result.push(array);
     }
     record_batch_with_source_validity(schema, result, n).map_err(NativeError::transport)
@@ -805,18 +878,27 @@ pub(crate) mod testing {
             nulls: nulls.map_or(ptr::null(), <[u8]>::as_ptr),
             bytes: 0,
             integer: 4,
+            decimal: 0,
+            coefficients: None,
         }
     }
 
-    /// A native DECIMAL column of any width: TiFlash's 32-byte two's
-    /// complement coefficients (NativeBlock.h, packDecimalColumn).
+    unsafe extern "C" fn words(values: *const c_void, first: usize, rows: usize, words: *mut u8) {
+        let values = unsafe { values.cast::<[u8; 32]>().add(first) };
+        unsafe { ptr::copy_nonoverlapping(values, words.cast(), rows) }
+    }
+
+    /// A native Decimal256 column of a host that keeps its coefficients as
+    /// two's complement words.
     pub(crate) fn decimals(coefficients: &[[u8; 32]], nulls: Option<&[u8]>) -> Column {
         Column {
             values: coefficients.as_ptr().cast(),
             offsets: ptr::null(),
             nulls: nulls.map_or(ptr::null(), <[u8]>::as_ptr),
-            bytes: size_of_val(coefficients),
+            bytes: 0,
             integer: 0,
+            decimal: 4,
+            coefficients: Some(words),
         }
     }
 
@@ -829,6 +911,8 @@ pub(crate) mod testing {
             nulls: nulls.map_or(ptr::null(), <[u8]>::as_ptr),
             bytes: 0,
             integer: 0,
+            decimal: 0,
+            coefficients: None,
         }
     }
 
@@ -841,6 +925,8 @@ pub(crate) mod testing {
             nulls: nulls.map_or(ptr::null(), <[u8]>::as_ptr),
             bytes: 0,
             integer: 8,
+            decimal: 0,
+            coefficients: None,
         }
     }
 
@@ -881,6 +967,8 @@ pub(crate) mod native {
             nulls: nulls.map_or(std::ptr::null(), <[u8]>::as_ptr),
             bytes,
             integer,
+            decimal: 0,
+            coefficients: None,
         }
     }
 
@@ -943,6 +1031,8 @@ mod tests {
             nulls: nulls.map_or(ptr::null(), <[u8]>::as_ptr),
             bytes: 0,
             integer,
+            decimal: 0,
+            coefficients: None,
         }
     }
 
@@ -981,29 +1071,31 @@ mod tests {
     }
 
     /// With the receipt (plan #190 §10), an import counts the native bytes it
-    /// borrows, the bytes it converts and the DECIMAL words it converts a
-    /// second time, and times its own part on the host's clock. Its
-    /// conversions are live until their arrays drop; the repeat is not.
+    /// borrows and the bytes it converts, and times its own part on the host's
+    /// clock. Its conversions are live until their arrays drop.
     #[test]
-    fn a_metered_import_counts_borrowed_converted_and_repeated_bytes() {
+    fn a_metered_import_counts_borrowed_and_converted_bytes() {
         let host = TestHost::new(1 << 20);
         let live = Arc::new(boundary::Live::default());
         let mut metered = Boundary::new(boundary::testing::tick, &live);
         let bigint = [1i64, 2, 3, 4];
         let int = [1i32, 2, 3, 4];
         let null_map = [0u8, 1, 0, 0];
-        let words: Vec<[u8; 32]> = (1..=4).map(|v| i256::from_i128(v).to_le_bytes()).collect();
+        let small = [1i64, 2, 3, 4];
+        let wide = [1i128, 2, 3, 4];
         let columns = [
             column(&bigint, 4, None),
             column(&bigint, 4, Some(&null_map)),
             column(&int, 3, None),
-            testing::decimals(&words, None),
+            decimal(&small, 2, None),
+            decimal(&wide, 3, None),
         ];
         let types = [
             DataType::Int64,
             DataType::Int64,
             DataType::Int64,
-            DataType::Decimal128(10, 0),
+            DataType::Decimal128(18, 0),
+            DataType::Decimal128(19, 0),
         ];
         let batch = import_page(&columns, &types, 4, &host.memory(), &raw mut metered).unwrap();
         let size = |layout: RetainedLayout| layout.layout().size() as u64;
@@ -1013,22 +1105,23 @@ mod tests {
                 .unwrap()
                 .retained_layout(),
         );
-        let repeated = size(
+        let decimals = size(
             ScalarLayout::<i128>::try_new(4, 0)
                 .unwrap()
                 .retained_layout(),
         );
-        // Both BIGINT value buffers are borrowed; the INT carrier is widened.
-        assert_eq!(metered.borrowed_bytes, 64);
-        assert_eq!(metered.converted_bytes, bitmap + widened);
-        assert_eq!(metered.repeat_bytes, repeated);
-        assert_eq!(host.stats().live_bytes as u64, bitmap + widened + repeated);
-        assert!(metered.repeat_ns > 0 && metered.import_ns > metered.repeat_ns);
+        // Both BIGINT value buffers and the Decimal128 words are borrowed; the
+        // INT and Decimal64 carriers are widened once.
+        let converted = bitmap + widened + decimals;
+        assert_eq!(metered.borrowed_bytes, 128);
+        assert_eq!(metered.converted_bytes, converted);
+        assert_eq!(host.stats().live_bytes as u64, converted);
+        assert!(metered.import_ns > 0);
         assert!(metered.imported_at > 0 && metered.output_ns == 0);
-        assert_eq!(live.current(), (bitmap + widened) as i64);
+        assert_eq!(live.current(), converted as i64);
         drop(batch);
         assert_eq!(live.current(), 0);
-        assert_eq!(live.peak(), (bitmap + widened) as i64);
+        assert_eq!(live.peak(), converted as i64);
         assert_eq!(host.stats().live_bytes, 0);
 
         // A second page accumulates on the same lane; the peak holds.
@@ -1041,11 +1134,11 @@ mod tests {
             &raw mut metered,
         )
         .unwrap();
-        assert_eq!(metered.borrowed_bytes, 96);
-        assert_eq!(metered.converted_bytes, bitmap + widened);
+        assert_eq!(metered.borrowed_bytes, 160);
+        assert_eq!(metered.converted_bytes, converted);
         assert!(metered.import_ns > before);
         drop(batch);
-        assert_eq!(live.peak(), (bitmap + widened) as i64);
+        assert_eq!(live.peak(), converted as i64);
     }
 
     fn borrowed<T: ArrowPrimitiveType>(batch: &RecordBatch, slot: usize, source: &[T::Native]) {
@@ -1166,25 +1259,91 @@ mod tests {
         assert_eq!(host.stats().live_bytes, 0);
     }
 
+    fn decimal<T>(values: &[T], carrier: u32, nulls: Option<&[u8]>) -> Column {
+        Column {
+            decimal: carrier,
+            ..column(values, 0, nulls)
+        }
+    }
+
+    /// Each native DECIMAL width reaches each declared layout in one
+    /// conversion, and a Decimal128 column in none.
+    #[test]
+    fn a_native_decimal_is_converted_at_most_once() {
+        let nulls = [0u8, 0, 1];
+        let (d32, d64) = ([-7i32, 9, i32::MIN], [-7i64, 9, i64::MIN]);
+        let d128 = [-7i128, 9, i128::MIN];
+        let d256 = [-7i128, 9, 0].map(|v| i256::from_i128(v).to_le_bytes());
+        let columns = [
+            decimal(&d32, 1, Some(&nulls)),
+            decimal(&d64, 2, Some(&nulls)),
+            decimal(&d128, 3, Some(&nulls)),
+            testing::decimals(&d256, Some(&nulls)),
+        ];
+        let bitmap = 1;
+        for (slot, column) in columns.iter().enumerate() {
+            let host = TestHost::new(1 << 20);
+            let memory = host.memory();
+            for (dtype, conversions) in [
+                (DataType::Decimal128(38, 2), usize::from(slot != 2)),
+                (DataType::Decimal256(65, 2), 1),
+            ] {
+                let before = host.stats().allocations;
+                let batch =
+                    import_columns(std::slice::from_ref(column), &[dtype], 3, &memory).unwrap();
+                assert_eq!(host.stats().allocations - before, bitmap + conversions);
+                let values: Vec<_> = match batch.column(0).data_type() {
+                    DataType::Decimal128(..) => {
+                        let values = batch.column(0).as_primitive::<Decimal128Type>();
+                        if slot == 2 {
+                            assert_eq!(values.values().as_ptr(), d128.as_ptr());
+                        }
+                        values.iter().map(|v| v.map(i256::from_i128)).collect()
+                    }
+                    _ => batch
+                        .column(0)
+                        .as_primitive::<Decimal256Type>()
+                        .iter()
+                        .collect(),
+                };
+                let expected = [Some(-7), Some(9), None].map(|v| v.map(i256::from_i128));
+                assert_eq!(values, expected);
+            }
+            assert_eq!(host.stats().live_bytes, 0);
+        }
+    }
+
+    /// More rows than the host unpacks at a time.
+    #[test]
+    fn every_run_of_decimal256_coefficients_is_read() {
+        let host = TestHost::new(1 << 20);
+        let rows = 2 * COEFFICIENT_RUN + 3;
+        let words: Vec<_> = (0..rows)
+            .map(|row| i256::from_i128(row as i128 - 70).to_le_bytes())
+            .collect();
+        let columns = [testing::decimals(&words, None)];
+        let types = [DataType::Decimal128(38, 0)];
+        let batch = import_columns(&columns, &types, rows, &host.memory()).unwrap();
+        let values = batch.column(0).as_primitive::<Decimal128Type>();
+        assert!(
+            values
+                .values()
+                .iter()
+                .enumerate()
+                .all(|(row, &value)| value == row as i128 - 70)
+        );
+    }
+
     #[test]
     fn decimal_coefficients_keep_sign_precision_and_nulls_across_the_bridge() {
         let host = TestHost::new(1 << 20);
-        let small = [
-            i256::from_i128(-12345).to_le_bytes(),
-            [0; DECIMAL_COEFFICIENT_BYTES],
-        ];
+        let small = [i256::from_i128(-12345).to_le_bytes(), [0; 32]];
         let wide_coeff = i256::from_i128(u64::MAX as i128 + 1);
         let wide = [wide_coeff.to_le_bytes(), (-wide_coeff).to_le_bytes()];
         let nulls = [0, 1];
         let columns = [
-            Column {
-                bytes: size_of_val(&small),
-                ..column(&small, 0, Some(&nulls))
-            },
-            Column {
-                bytes: size_of_val(&wide),
-                ..column(&wide, 0, None)
-            },
+            testing::decimals(&small, Some(&nulls)),
+            testing::decimals(&wide, None),
         ];
         let types = [DataType::Decimal128(20, 2), DataType::Decimal256(41, 0)];
         let batch = import_columns(&columns, &types, 2, &host.memory()).unwrap();
@@ -1209,10 +1368,7 @@ mod tests {
         let coefficient = i256::from_i128(-18_446_744_073_709_551_616_125);
         let coefficients = [coefficient.to_le_bytes(), i256::MIN.to_le_bytes()];
         let null_map = [0, 1];
-        let column = Column {
-            bytes: size_of_val(&coefficients),
-            ..column(&coefficients, 0, Some(&null_map))
-        };
+        let column = testing::decimals(&coefficients, Some(&null_map));
         let layout = DecimalIntermediateLayout::Words;
         let ty = SqlType::new(SqlKind::Decimal {
             precision: 41,

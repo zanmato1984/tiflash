@@ -1088,10 +1088,9 @@ BoundaryLane::BoundaryLane(
 }
 // The lane's receipt record (plan #190 section 10). Times are ns and sizes
 // bytes. A crossing between adjacent TiForth operators is named round_trip_
-// instead of boundary_; repeat_decimal_ is the bridge's second DECIMAL
-// conversion; materialize_ns is the bridge gathering the results of the kept
-// rows and the host filtering its own columns, TiForth's execution like the
-// native Filter's. tiforth_exec_ns is the operator's time less its boundaries
+// instead of boundary_; materialize_ns is the bridge gathering the results of
+// the kept rows and the host filtering its own columns, TiForth's execution
+// like the native Filter's. tiforth_exec_ns is the operator's time less its boundaries
 // and includes both.
 void Metered::recordOpen(const LoggerPtr & log) const
 {
@@ -1166,10 +1165,9 @@ BoundaryLane::~BoundaryLane()
         const auto minus = [](UInt64 a, UInt64 b) {
             return a > b ? a - b : 0;
         };
-        const UInt64 in_ns = minus(in_span, exchange.repeat_ns);
         if (fragment)
             fragment
-                ->addLane(imported_pages, exported_pages, imported_pages ? in_ns : 0, exported_pages ? out_span : 0);
+                ->addLane(imported_pages, exported_pages, imported_pages ? in_span : 0, exported_pages ? out_span : 0);
         const String in = round_trip_in ? "round_trip_in_" : "boundary_in_";
         const String out = round_trip_out ? "round_trip_out_" : "boundary_out_";
         Poco::JSON::Object record;
@@ -1182,8 +1180,8 @@ BoundaryLane::~BoundaryLane()
         record.set("operator", op);
         set("lane", lane);
         set("total_ns", total);
-        set(in + "ns", in_ns);
-        set(in + "bridge_ns", minus(exchange.import_ns, exchange.repeat_ns));
+        set(in + "ns", in_span);
+        set(in + "bridge_ns", exchange.import_ns);
         set(in + "rows", in_rows);
         set(in + "blocks", in_blocks);
         set(in + "borrowed_bytes", exchange.borrowed_bytes);
@@ -1192,12 +1190,10 @@ BoundaryLane::~BoundaryLane()
         set(out + "bridge_ns", exchange.output_ns);
         set(out + "rows", out_rows);
         set(out + "bytes", out_bytes);
-        set("repeat_decimal_ns", exchange.repeat_ns);
-        set("repeat_decimal_bytes", exchange.repeat_bytes);
         set("materialize_ns", exchange.materialize_ns);
         set(round_trip_in && round_trip_out ? "round_trip_peak_overlap_bytes" : "boundary_peak_overlap_bytes",
             tiflash_boundary_peak(live.get()));
-        set("tiforth_exec_ns", minus(total, (round_trip_in ? 0 : in_ns) + (round_trip_out ? 0 : out_span)));
+        set("tiforth_exec_ns", minus(total, (round_trip_in ? 0 : in_span) + (round_trip_out ? 0 : out_span)));
         std::ostringstream json;
         record.stringify(json);
         const auto line = std::move(json).str();
