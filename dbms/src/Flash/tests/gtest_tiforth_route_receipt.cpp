@@ -960,6 +960,49 @@ try
 }
 CATCH
 
+// A native Window describes its columns by type alone. The native Projection
+// above a Filter or LIMIT of TiForth still finds a column to run its function on.
+TEST_F(TiForthRouteReceiptTest, ANativeFunctionReadsAWindowThroughAFragment)
+try
+{
+    enablePipeline(true);
+    const UInt64 was_enabled = context.context->getSettingsRef().tiforth_enabled;
+    const UInt64 was_receipt = context.context->getSettingsRef().tiforth_route_receipt;
+    SCOPE_EXIT({
+        context.context->setSetting("tiforth_enabled", Field(was_enabled));
+        context.context->setSetting("tiforth_route_receipt", Field(was_receipt));
+    });
+    const auto number = col("RowNumber()");
+    for (const bool limit : {false, true})
+    {
+        SCOPED_TRACE(limit ? "LIMIT" : "Filter");
+        auto input = context.scan("test_db", "boundary")
+                         .sort(MockOrderByItem{"a", false}, true)
+                         .window(
+                             RowNumber(),
+                             MockOrderByItemVec{{"a", false}},
+                             MockPartitionByItemVec{},
+                             buildDefaultRowsFrame());
+        if (limit)
+            input.limit(3);
+        else
+            input.filter(gt(number, lit(Field(Int64{1}))));
+        // TiForth's catalog has no bitwise AND, so the Projection stays native.
+        const auto request = input.project({makeASTFunction("bitand", number, lit(Field(Int64{1})))}).build(context);
+        auto & fragment = *request->mutable_root_executor()->mutable_projection()->mutable_child();
+        if (!limit)
+            signedCalls(*fragment.mutable_selection()->mutable_conditions(0));
+        const auto off = runArm(request, false, true);
+        const auto on = runArm(request, true, true);
+        ASSERT_COLUMNS_EQ_R(off.result, on.result);
+        EXPECT_EQ(on.result.at(0).column->size(), 3U);
+        const auto records = byPlan(on.records);
+        EXPECT_EQ(records.at(fragment.executor_id())->getValue<String>("engine"), "tiforth");
+        EXPECT_EQ(records.at(request->root_executor().executor_id())->getValue<String>("engine"), "native");
+    }
+}
+CATCH
+
 // The build tasks of an aggregation reach a LIMIT in no order, so it runs in
 // a fragment of its own, and the aggregation's record says so.
 TEST_F(TiForthRouteReceiptTest, AggregationEndsTheFragmentAtALimit)
