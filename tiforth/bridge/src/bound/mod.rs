@@ -1,13 +1,14 @@
 //! TiFlash host adapter for complete, already bound expression programs.
 
 use super::{
-    arrays, memory,
+    arrays, host_rows, memory,
     native_error::{NativeError, slice},
     native_type,
 };
 mod columns;
 mod plan;
 mod stream;
+use arrow_schema::ArrowError;
 pub(crate) use columns::{ColumnSource, Composition, HostField};
 use std::{
     ffi::{c_char, c_void},
@@ -37,12 +38,23 @@ impl Failure {
             text,
         }
     }
-    fn protocol(text: &str) -> Self {
+    pub(crate) fn protocol(text: &str) -> Self {
         Self {
             code: 0,
             state: "HY000",
             origin: b"tiforth_protocol\0",
             text: text.into(),
+        }
+    }
+
+    /// Why a run ended: TiFlash's own failure as it was, or the core's error.
+    fn run(error: ArrowError) -> Self {
+        match error {
+            ArrowError::ExternalError(error) => match error.downcast() {
+                Ok(failure) => *failure,
+                Err(error) => Self::transport(ArrowError::ExternalError(error)),
+            },
+            error => Self::transport(error),
         }
     }
 
@@ -102,6 +114,15 @@ impl std::fmt::Display for Failure {
     }
 }
 
+impl std::error::Error for Failure {}
+
+/// For a failure of TiFlash that passes through an operator.
+impl From<Failure> for ArrowError {
+    fn from(failure: Failure) -> Self {
+        Self::ExternalError(Box::new(failure))
+    }
+}
+
 impl From<NativeError> for Failure {
     fn from(error: NativeError) -> Self {
         match error {
@@ -119,6 +140,31 @@ pub struct Message {
         unsafe extern "C" fn(*mut c_void, u16, *const c_char, *const c_char, *const c_char, usize),
 }
 impl Message {
+    /// Puts what TiFlash writes into `failure`.
+    pub(crate) fn receiver(failure: &mut Option<Failure>) -> Self {
+        unsafe extern "C" fn receive(
+            state: *mut c_void,
+            code: u16,
+            _sqlstate: *const c_char,
+            _origin: *const c_char,
+            text: *const c_char,
+            len: usize,
+        ) {
+            let text = unsafe { std::slice::from_raw_parts(text.cast::<u8>(), len) };
+            let failure = Failure {
+                code,
+                state: "HY000",
+                origin: b"tiflash_host_columns\0",
+                text: String::from_utf8_lossy(text).into_owned(),
+            };
+            unsafe { *state.cast::<Option<Failure>>() = Some(failure) };
+        }
+        Self {
+            state: ptr::from_mut(failure).cast(),
+            write: receive,
+        }
+    }
+
     pub(crate) fn run_settings<T>(&self, f: impl FnOnce() -> Result<T, Decline>) -> Option<T> {
         self.run(|| f().map_err(Failure::settings))
     }
@@ -149,7 +195,7 @@ impl Message {
         }
     }
 
-    fn run<T>(&self, f: impl FnOnce() -> Result<T, Failure>) -> Option<T> {
+    pub(crate) fn run<T>(&self, f: impl FnOnce() -> Result<T, Failure>) -> Option<T> {
         match catch_unwind(AssertUnwindSafe(f))
             .unwrap_or_else(|_| Err(Failure::transport("Rust panic at TiFlash boundary")))
         {
@@ -235,13 +281,15 @@ pub struct FragmentPipe {
     limit: *const u64,
 }
 
-/// `BoundFlashFragmentColumns`: the width of the host's pages, and the columns
-/// of the last page the host receives.
+/// `BoundFlashFragmentColumns`: the width of the host's pages, the columns of
+/// the last page the host receives, and the sources of those it keeps.
 #[repr(C)]
 pub struct FragmentColumns {
     input_width: usize,
     exports: *const usize,
     export_count: usize,
+    sources: *const host_rows::Source,
+    source_count: usize,
 }
 
 impl FragmentPipe {
@@ -332,12 +380,14 @@ pub unsafe extern "C" fn tiflash_start_expression_fragment(
     msg: Message,
 ) -> *mut stream::Run {
     msg.run(|| {
+        // The host transfers the sources and every memory lease even if opening
+        // fails.
+        let sources = unsafe { host_rows::Sources::take(columns.sources, columns.source_count) };
         if lanes.is_null() || lane_count == 0 {
             return Err(Failure::transport_text(
                 "missing TiFlash expression lanes".into(),
             ));
         }
-        // The host transfers every memory lease even if opening fails.
         let lanes = (0..lane_count)
             .map(|index| unsafe { ptr::read(lanes.add(index)) })
             .collect();
@@ -346,7 +396,7 @@ pub unsafe extern "C" fn tiflash_start_expression_fragment(
             .map(|pipe| unsafe { pipe.member() })
             .collect::<Result<Vec<_>, Failure>>()?;
         let exports = unsafe { slice(columns.exports, columns.export_count) }?;
-        stream::Run::start_fragment(&members, columns.input_width, exports, lanes)
+        stream::Run::start_fragment(&members, columns.input_width, exports, sources, lanes)
     })
     .map_or(ptr::null_mut(), |r| Box::into_raw(Box::new(r)))
 }
@@ -355,13 +405,20 @@ pub unsafe extern "C" fn tiflash_push_plan(
     p: *const stream::Run,
     task: usize,
     page: *const arrays::Page,
+    chunks: *const host_rows::Chunks,
     msg: Message,
 ) -> i32 {
     let page = (!page.is_null()).then(|| unsafe { ptr::read(page) });
     msg.run(|| {
-        unsafe { p.as_ref() }
-            .ok_or_else(|| Failure::transport_text("missing TiFlash expression run".into()))?
-            .push(task, page)
+        let run = unsafe { p.as_ref() }
+            .ok_or_else(|| Failure::transport_text("missing TiFlash expression run".into()))?;
+        let input = page
+            .map(|page| {
+                let host = unsafe { run.sources().take_page(chunks, page.rows()) }?;
+                Ok::<_, Failure>((page, host))
+            })
+            .transpose()?;
+        run.offer(task, input)
     })
     .map_or(1, |status| status as i32)
 }

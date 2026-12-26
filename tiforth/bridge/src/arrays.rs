@@ -98,6 +98,10 @@ impl Page {
     pub(crate) fn boundary(&self) -> *mut Boundary {
         self.boundary
     }
+
+    pub(crate) fn rows(&self) -> usize {
+        self.rows
+    }
 }
 fn buffer<T>(ptr: *const T, count: usize, owner: &Arc<Page>) -> Result<Buffer, NativeError> {
     let bytes = count

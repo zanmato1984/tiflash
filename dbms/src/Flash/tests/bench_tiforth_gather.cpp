@@ -108,20 +108,26 @@ struct BlockStore
 {
     Block header;
     std::vector<Block> blocks;
-    std::shared_ptr<const HostChunks> list;
+    std::unique_ptr<const HostChunks> list;
     std::vector<UInt32> chunk;
     std::vector<UInt32> row;
 
     explicit BlockStore(const Shape & shape)
         : header(makeHeader(shape))
     {
-        std::vector<std::shared_ptr<const HostChunks>> parts;
+        auto types = std::make_shared<DataTypes>();
+        for (const auto & column : header)
+            types->push_back(column.type);
+        std::vector<std::unique_ptr<const HostChunks>> kept;
+        std::vector<const HostChunks *> parts;
         for (size_t first = 0; first < shape.rows; first += CHUNK_ROWS)
         {
             blocks.push_back(makeBlock(header, first, std::min(CHUNK_ROWS, shape.rows - first)));
-            parts.push_back(std::make_shared<HostChunks>(header, blocks.back()));
+            const auto & block = blocks.back();
+            kept.push_back(std::make_unique<const HostChunks>(types, block.getColumns(), block.rows()));
+            parts.push_back(kept.back().get());
         }
-        list = std::make_shared<HostChunks>(header, parts);
+        list = std::make_unique<const HostChunks>(types, parts);
         for (const auto position : shuffled(shape.rows))
         {
             chunk.push_back(position / CHUNK_ROWS);

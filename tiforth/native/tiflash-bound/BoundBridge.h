@@ -3,6 +3,7 @@
 #include "../projection/tiflash/ProjectionBridge.h"
 
 #include <cstddef>
+#include <limits>
 
 extern "C" {
 // The TiFlash physical planner supplies the resolved tipb FieldType and
@@ -165,18 +166,56 @@ struct BoundFlashPipeCall
     size_t member, rows;
     uint64_t nanoseconds;
 };
-// The rows of the host's page that an output kept, ascending: `rows` positions
-// at `indices`, or when that is null the rows from `first` on. The host applies
-// them to the columns it did not hand over.
-struct BoundFlashKeptRows
+// The columns of a result that no expression computes stay with the host. Those
+// that always take the same rows are one source: here the block a scan or a
+// native operator hands in, later also each build side of a join. A chunk is
+// one block's part of a source. TiForth names the rows of a source and never
+// looks into a chunk (tiforth-types/src/host_rows.rs).
+//
+// Consecutive rows of one chunk, or as many that are NULL in every column.
+struct BoundFlashHostRun
 {
-    const uint32_t * indices;
-    size_t first, rows;
+    static constexpr uint32_t NO_CHUNK = std::numeric_limits<uint32_t>::max();
+    uint32_t chunk, first, rows;
+};
+// The rows of a source that belong to the rows of a page: runs, or if `row` is
+// not null a row number for each.
+struct BoundFlashHostRows
+{
+    const void * chunks; // null when no row of the page has one
+    const BoundFlashHostRun * runs;
+    size_t run_count;
+    const uint32_t * chunk; // null when every row is in the first chunk
+    const uint32_t * row; // UINT32_MAX for a row that is NULL in every column
+    size_t rows;
+};
+// One or more chunks. Whoever holds this releases it.
+struct BoundFlashChunks
+{
+    const void * chunks;
+    size_t bytes; // held memory, without the buffers a BoundFlashPage lends
+    void (*release)(const void *);
+};
+// What TiForth calls for the chunks of one source, from any lane at any time.
+struct BoundFlashSource
+{
+    void * columns;
+    // The result declares its columns Nullable, since TiForth can leave rows of
+    // the source out.
+    bool nullable;
+    void (*drop)(void * columns);
+    // Each returns 0 with new chunks, 2 when the memory limit refused them, and
+    // otherwise 1 with a message. `list` puts all chunks of `parts` in one list
+    // and copies no value; its `bytes` are without those of the parts.
+    int (*list)(const void * columns, const void * const * parts, size_t count, BoundFlashChunks *, BoundFlashMessage);
+    int (*gather)(const void * columns, BoundFlashHostRows, BoundFlashChunks *, BoundFlashMessage);
 };
 struct BoundFlashSink
 {
     void * state;
-    int (*write)(void *, const BoundFlashOutput *, size_t width, BoundFlashKeptRows);
+    // Takes one page of output: the columns the host asked for, and the rows of
+    // each source. All of it is borrowed for the call.
+    int (*write)(void *, const BoundFlashOutput *, size_t width, size_t rows, const BoundFlashHostRows * sources);
     void (*pipe)(void *, BoundFlashPipeCall);
     void (*condition)(void *, bool warning, uint16_t code, const char * state, const char * message, size_t bytes);
 };
@@ -203,17 +242,21 @@ struct BoundFlashFragmentPipe
     // A LIMIT in place of a plan: the rows it passes over all lanes.
     const uint64_t * limit;
 };
-// The width of the host's pages, every column of which some pipe reads, and
-// the columns of the last pipe's page that the host receives.
+// The width of the host's pages, every column of which some pipe reads, the
+// columns of the last pipe's page that the host receives, and the sources of
+// the columns that it keeps.
 struct BoundFlashFragmentColumns
 {
     size_t input_width;
     const size_t * exports;
     size_t export_count;
+    const BoundFlashSource * sources;
+    size_t source_count;
 };
 struct BoundFlashRun;
-// The pipe descriptors are borrowed for compilation. Lane memory leases transfer;
-// the host keeps each sink live while it drives its lane.
+// The pipe descriptors are borrowed for compilation. Lane memory leases and the
+// sources transfer regardless of outcome; the host keeps each sink live while it
+// drives its lane.
 BoundFlashRun * tiflash_start_expression_fragment(
     const BoundFlashFragmentPipe *,
     size_t pipe_count,
@@ -221,14 +264,20 @@ BoundFlashRun * tiflash_start_expression_fragment(
     const BoundFlashLane *,
     size_t lane_count,
     BoundFlashMessage);
-// Non-null page transfers its owner regardless of outcome. A null page signals EOF.
+// A non-null page comes with one chunk for each source, all its rows. The page's
+// owner and the chunks transfer regardless of outcome. A null page signals EOF.
 // A fragment that reads no column takes pages of none.
 // A call writes at most one page of output. Returns 0 when the lane is ready for
 // the next page of input, 1 for a new error, 2 when a sibling has already failed,
 // 3 when the call wrote a page and the lane must be resumed before the next push.
 inline constexpr int bound_flash_cancelled = 2;
 inline constexpr int bound_flash_more = 3;
-int tiflash_push_plan(const BoundFlashRun *, size_t task, const BoundFlashPage *, BoundFlashMessage);
+int tiflash_push_plan(
+    const BoundFlashRun *,
+    size_t task,
+    const BoundFlashPage *,
+    const BoundFlashChunks *,
+    BoundFlashMessage);
 // Continue after bound_flash_more, with the same results as a push. The last call
 // may write no page.
 int tiflash_resume_plan(const BoundFlashRun *, size_t task, BoundFlashMessage);

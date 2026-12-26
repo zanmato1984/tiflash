@@ -7,6 +7,9 @@ use super::{
     plan::Plan,
 };
 use crate::boundary::Boundary;
+#[cfg(test)]
+use crate::host_rows::testing;
+use crate::host_rows::{PageRows, Rows, Sources};
 use arrow_schema::{ArrowError, Field, Schema, SchemaRef};
 use broken_pipeline::{
     OpOutput, PipeOperator, Pipeline, PipelineChannel, PipelineTypes, SharedPipeOp, SinkOperator,
@@ -31,14 +34,14 @@ use tiforth_functions::{
 use tiforth_memory::{HostAllocator, HostBlock, HostMemory, MemoryError, RetainedLayout, SiteId};
 use tiforth_operator::{
     Batch, TiForthTypes,
-    batch_rows::{input_rows, materialize},
+    batch_rows::{host_rows, materialize},
     expression_program::{ExpressionConfig, ProgramError},
     limit::Limit,
     projection::Projection,
     selection::{SelectionPipe, SelectionPlan},
 };
 use tiforth_types::{
-    DeferredError, LogicalField, LogicalSchema, RecordBatchLayout, RecordBatchRows, SqlKind,
+    DeferredError, HostPage, LogicalField, LogicalSchema, RecordBatchLayout, SqlKind,
     statement::RenderedCondition,
 };
 
@@ -69,39 +72,15 @@ impl PipeCall {
     }
 }
 
-/// The rows of the host's block that an output kept, in their order there.
-/// The host applies them to the columns it did not hand over.
-#[repr(C)]
-#[derive(Clone, Copy)]
-pub struct KeptRows {
-    /// Their positions in the block; null for `rows` rows from `first` on.
-    indices: *const u32,
-    first: usize,
-    rows: usize,
-}
-impl KeptRows {
-    /// Borrows `rows`, the kept rows of a block of `len` rows.
-    fn new(rows: &RecordBatchRows, len: usize) -> Self {
-        let (indices, first) = match rows {
-            RecordBatchRows::All => (std::ptr::null(), 0),
-            RecordBatchRows::Slice { offset, .. } => (std::ptr::null(), *offset),
-            RecordBatchRows::Gather(indices) => (indices.values().as_ptr(), 0),
-        };
-        Self {
-            indices,
-            first,
-            rows: rows.len(len),
-        }
-    }
-}
-
-type Write = unsafe extern "C" fn(*mut c_void, *const arrays::Output, usize, KeptRows) -> i32;
+type Write =
+    unsafe extern "C" fn(*mut c_void, *const arrays::Output, usize, usize, *const Rows) -> i32;
 
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub struct Sink {
     state: *mut c_void,
-    /// Receives the results the host asked for, and the rows they belong to.
+    /// Receives one page: the results the host asked for, and the rows of each
+    /// source.
     write: Write,
     /// Receives what each call of a member's pipe did.
     pipe: unsafe extern "C" fn(*mut c_void, PipeCall),
@@ -114,7 +93,8 @@ unsafe extern "C" fn refuse_write(
     _: *mut c_void,
     _: *const arrays::Output,
     _: usize,
-    _: KeptRows,
+    _: usize,
+    _: *const Rows,
 ) -> i32 {
     1
 }
@@ -330,8 +310,11 @@ struct End {
     /// native default. See
     /// docs/requirements.md#declared-not-null-at-host-receipt.
     declared: arrays::DeclaredOutput,
-    /// Charged for gathering the results of the kept rows, and for narrowing
-    /// working DECIMAL results (`arrays::narrow_output_decimals`).
+    /// The host columns that the last page names the rows of.
+    sources: Sources,
+    /// Charged for the row numbers of the host's columns, for gathering the
+    /// results of the kept rows, and for narrowing working DECIMAL results
+    /// (`arrays::narrow_output_decimals`).
     memory: HostMemory,
 }
 impl End {
@@ -367,8 +350,10 @@ impl SinkOperator<TiForthTypes> for End {
         if b.is_empty() {
             return Ok(OpOutput::PipeSinkNeedsMore);
         }
-        let kept = input_rows(&b, &self.memory)?
-            .ok_or_else(|| invalid("a TiFlash result block without its input rows"))?;
+        let host = host_rows(&b, &self.memory)?;
+        if host.sources().len() != self.sources.len() {
+            return Err(invalid("a TiFlash result block without its host rows"));
+        }
         // Gathering the results of the kept rows is TiForth's execution, timed
         // apart; the output boundary starts after it.
         let boundary = lane.boundary.load(Ordering::Relaxed);
@@ -394,8 +379,17 @@ impl SinkOperator<TiForthTypes> for End {
             .collect::<Result<Vec<_>, _>>()
             .map_err(|error| invalid(Failure::from(error)))?;
         unsafe { Boundary::leave_output(boundary) };
-        let kept = KeptRows::new(&kept, b.len());
-        if unsafe { (lane.sink.write)(lane.sink.state, cols.as_ptr(), cols.len(), kept) } != 0 {
+        let host = PageRows::new(host.sources());
+        let written = unsafe {
+            (lane.sink.write)(
+                lane.sink.state,
+                cols.as_ptr(),
+                cols.len(),
+                b.len(),
+                host.as_ptr(),
+            )
+        };
+        if written != 0 {
             return Err(invalid("native output failed"));
         }
         lane.written.store(true, Ordering::Relaxed);
@@ -636,14 +630,16 @@ pub(super) enum PushStatus {
 /// A LIMIT and its position in the fragment, counted from the source.
 struct PlacedLimit(usize, Arc<Limit>);
 
-/// The columns a fragment takes from the host and hands back.
-struct HostColumns {
+/// The columns a fragment takes from the host and hands back, and those that
+/// stay there.
+struct Exchange {
     schema: SchemaRef,
     fsp: Vec<u8>,
     /// The columns of the last page that the host receives, and whether it
     /// declares each nullable.
     exports: Box<[usize]>,
     nullable: Vec<bool>,
+    sources: Sources,
 }
 
 pub struct Run {
@@ -782,11 +778,12 @@ where
 impl Run {
     /// The host offers blocks of the `width` columns the members read, which
     /// may be none, and receives the columns `exports` of the last page with
-    /// the rows of its block they belong to.
+    /// the rows of each of the `sources`.
     pub(super) fn start_fragment(
         members: &[Member<'_>],
         width: usize,
         exports: &[usize],
+        sources: Sources,
         host_lanes: Vec<HostLane>,
     ) -> Result<Self, Failure> {
         if members.is_empty() {
@@ -794,7 +791,7 @@ impl Run {
         }
         let composition = Composition::new(width, members)?;
         let (schema, fsp) = composition.import()?;
-        let columns = HostColumns {
+        let columns = Exchange {
             schema,
             fsp,
             exports: exports.into(),
@@ -802,6 +799,7 @@ impl Run {
                 .iter()
                 .map(|&exported| composition.nullable(exported))
                 .collect::<Result<_, _>>()?,
+            sources,
         };
         let lane_memory = Arc::new(LaneMemory::default());
         let memory = HostMemory::new(lane_memory.clone());
@@ -880,15 +878,16 @@ impl Run {
     fn assemble(
         pipes: Vec<SharedPipeOp<TiForthTypes>>,
         limits: Vec<PlacedLimit>,
-        columns: HostColumns,
+        columns: Exchange,
         memory: HostMemory,
         host_lanes: Vec<HostLane>,
     ) -> Result<Self, Failure> {
-        let HostColumns {
+        let Exchange {
             schema,
             fsp,
             exports,
             nullable,
+            sources,
         } = columns;
         let input = Arc::new(End {
             lanes: host_lanes
@@ -897,6 +896,7 @@ impl Run {
                 .collect(),
             exports,
             declared: arrays::DeclaredOutput::new(nullable),
+            sources,
             memory: memory.clone(),
         });
         // TiFlash evaluates a native block through one whole operator before
@@ -933,13 +933,27 @@ impl Run {
             fsp,
         })
     }
-    /// Offer a native block, or the end of the lane's input, and run to the
-    /// first page of output. The host's own columns belong to one block, so
-    /// it takes all pages of a block before it offers the next.
+    pub(super) fn sources(&self) -> &Sources {
+        &self.input.sources
+    }
+
+    /// As [`Self::offer`], for a host that keeps no column.
+    #[cfg(test)]
     pub(super) fn push(
         &self,
         task: usize,
         input: Option<arrays::Page>,
+    ) -> Result<PushStatus, Failure> {
+        self.offer(task, input.map(|page| (page, HostPage::default())))
+    }
+
+    /// Offer a native block with the rows of its host columns, or the end of
+    /// the lane's input, and run to the first page of output. The host takes
+    /// all pages of a block before it offers the next.
+    pub(super) fn offer(
+        &self,
+        task: usize,
+        input: Option<(arrays::Page, HostPage)>,
     ) -> Result<PushStatus, Failure> {
         self.enter(task, |lane| {
             if lane.more.load(Ordering::Relaxed) {
@@ -948,13 +962,16 @@ impl Run {
                 ));
             }
             self.settle_beyond_limit(lane);
-            if let Some(page) = &input {
+            if let Some((page, _)) = &input {
                 lane.boundary.store(page.boundary(), Ordering::Relaxed);
             }
             let batch = input
-                .map(|p| {
-                    arrays::import(Arc::new(p), &self.schema, &self.memory, &self.fsp)
-                        .map(Batch::input)
+                .map(|(page, host)| {
+                    let page =
+                        arrays::import(Arc::new(page), &self.schema, &self.memory, &self.fsp)?;
+                    Batch::from(page)
+                        .with_host(host)
+                        .map_err(Failure::transport)
                 })
                 .transpose()?;
             lane.ended.store(batch.is_none(), Ordering::Relaxed);
@@ -975,10 +992,14 @@ impl Run {
         })
     }
 
-    /// Push, and resume the lane until it takes the next block.
+    /// Offer, and resume the lane until it takes the next block.
     #[cfg(test)]
-    fn push_all_pages(&self, task: usize, input: Option<arrays::Page>) -> Result<(), Failure> {
-        let mut status = self.push(task, input)?;
+    fn offer_all_pages(
+        &self,
+        task: usize,
+        input: Option<(arrays::Page, HostPage)>,
+    ) -> Result<(), Failure> {
+        let mut status = self.offer(task, input)?;
         while status == PushStatus::More {
             status = self.resume(task)?;
         }
@@ -1011,11 +1032,7 @@ impl Run {
         let eof = lane.ended.load(Ordering::Relaxed);
         lane.written.store(false, Ordering::Relaxed);
         loop {
-            match self
-                .task
-                .run(&self.context, task)
-                .map_err(Failure::transport)?
-            {
+            match self.task.run(&self.context, task).map_err(Failure::run)? {
                 TaskStatus::Finished if eof => return Ok(PushStatus::Complete),
                 TaskStatus::Continue if !eof && lane.done.load(Ordering::Relaxed) => {
                     return Ok(PushStatus::Complete);
@@ -1100,7 +1117,8 @@ pub(super) fn execute_fragment_written(
         state: *mut c_void,
         outputs: *const arrays::Output,
         width: usize,
-        KeptRows { rows, .. }: KeptRows,
+        rows: usize,
+        _: *const Rows,
     ) -> i32 {
         let received = unsafe { &mut *state.cast::<Received>() };
         for output in unsafe { std::slice::from_raw_parts(outputs, width) } {
@@ -1139,13 +1157,15 @@ pub(super) fn execute_fragment_written(
             members,
             columns.len(),
             &(0..exports).collect::<Vec<_>>(),
+            Sources::default(),
             vec![HostLane {
                 memory: FlashMemory::system(),
                 sink,
             }],
         )?;
-        run.push_all_pages(0, Some(arrays::native::page(columns, rows)))?;
-        run.push_all_pages(0, None)?;
+        let page = arrays::native::page(columns, rows);
+        run.offer_all_pages(0, Some((page, HostPage::default())))?;
+        run.offer_all_pages(0, None)?;
         drop(run);
         Ok::<_, Failure>(())
     })()
@@ -1165,16 +1185,13 @@ pub(super) fn kept_rows(
         state: *mut c_void,
         _: *const arrays::Output,
         width: usize,
-        kept: KeptRows,
+        rows: usize,
+        sources: *const Rows,
     ) -> i32 {
-        assert_eq!(width, 0);
+        let kept = unsafe { testing::numbers(&*sources) };
+        assert_eq!((width, kept.len()), (0, rows));
         let received = unsafe { &mut *state.cast::<Vec<usize>>() };
-        if kept.indices.is_null() {
-            received.extend(kept.first..kept.first + kept.rows);
-        } else {
-            let indices = unsafe { std::slice::from_raw_parts(kept.indices, kept.rows) };
-            received.extend(indices.iter().map(|&row| row as usize));
-        }
+        received.extend(kept.iter().map(|row| row.unwrap() as usize));
         0
     }
     let mut received = Vec::new();
@@ -1187,16 +1204,22 @@ pub(super) fn kept_rows(
         memory: FlashMemory::system(),
         sink,
     };
-    let run = Run::start_fragment(members, columns.len(), &[], vec![lane])?;
-    run.push_all_pages(0, Some(arrays::native::page(columns, rows)))?;
-    run.push_all_pages(0, None)?;
+    let host = testing::Host::default();
+    let run = Run::start_fragment(members, columns.len(), &[], host.sources(false), vec![lane])?;
+    let positions = host.page(run.sources(), (0..rows as i64).map(Some).collect());
+    run.offer_all_pages(0, Some((arrays::native::page(columns, rows), positions)))?;
+    // The chunk goes with the last rows of its block.
+    assert_eq!(host.held(), run.sources().len());
+    run.offer_all_pages(0, None)?;
     drop(run);
+    assert_eq!(host.held(), 0);
     Ok(received)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::host_rows;
     use arrow_array::{Int64Array, RecordBatch};
     use arrow_schema::DataType;
     use tiforth_expression::BoundExpression;
@@ -1323,7 +1346,8 @@ mod tests {
         state: *mut c_void,
         outputs: *const arrays::Output,
         width: usize,
-        KeptRows { rows, .. }: KeptRows,
+        rows: usize,
+        _: *const host_rows::Rows,
     ) -> i32 {
         let written = unsafe { &mut *state.cast::<Rows>() };
         for output in unsafe { std::slice::from_raw_parts(outputs, width) } {
@@ -1332,12 +1356,13 @@ mod tests {
         0
     }
 
-    fn one_column(schema: SchemaRef) -> HostColumns {
-        HostColumns {
+    fn one_column(schema: SchemaRef) -> Exchange {
+        Exchange {
             nullable: vec![schema.field(0).is_nullable()],
             schema,
             fsp: vec![0],
             exports: [0].into(),
+            sources: Sources::default(),
         }
     }
 
@@ -1787,47 +1812,61 @@ mod tests {
         }
     }
 
+    unsafe extern "C" fn record_host(
+        state: *mut c_void,
+        _: *const arrays::Output,
+        _: usize,
+        rows: usize,
+        sources: *const host_rows::Rows,
+    ) -> i32 {
+        let page = unsafe { testing::numbers(&*sources) };
+        assert_eq!(page.len(), rows);
+        unsafe { &mut *state.cast::<Vec<testing::Numbers>>() }.push(page);
+        0
+    }
+
+    fn numbers(values: impl IntoIterator<Item = i64>) -> testing::Numbers {
+        values.into_iter().map(Some).collect()
+    }
+
     /// A fragment of LIMITs reads no column: a page is its row count, and the
     /// host cuts its own block to the rows that pass.
     #[test]
     fn a_limit_only_fragment_counts_rows_without_columns() {
-        unsafe extern "C" fn count(
-            state: *mut c_void,
-            _: *const arrays::Output,
-            width: usize,
-            kept: KeptRows,
-        ) -> i32 {
-            assert_eq!((width, kept.first), (0, 0));
-            assert!(kept.indices.is_null());
-            unsafe { &mut *state.cast::<Vec<usize>>() }.push(kept.rows);
-            0
-        }
-        let mut lanes = [Vec::<usize>::new(), Vec::new()];
+        let mut lanes = [Vec::<testing::Numbers>::new(), Vec::new()];
+        let host = testing::Host::default();
         let run = Run::start_fragment(
             &[Member::Limit(7), Member::Limit(9)],
             0,
             &[],
+            host.sources(false),
             lanes
                 .iter_mut()
                 .map(|passed| HostLane {
                     memory: FlashMemory::system(),
                     sink: Sink {
                         state: std::ptr::from_mut(passed).cast(),
-                        write: count,
+                        write: record_host,
                         ..Sink::DETACHED
                     },
                 })
                 .collect(),
         )
         .unwrap();
-        run.push(0, Some(arrays::native::page(&[], 4))).unwrap();
-        run.push(1, Some(arrays::native::page(&[], 5))).unwrap();
+        let offer = |lane, values: std::ops::Range<i64>| {
+            let page = arrays::native::page(&[], values.clone().count());
+            let kept = host.page(run.sources(), numbers(values));
+            run.offer(lane, Some((page, kept))).unwrap();
+        };
+        offer(0, 10..14);
+        offer(1, 20..25);
         assert!(run.limit_satisfied());
         // Another lane took the rest between the host's check and its push.
-        run.push(0, Some(arrays::native::page(&[], 5))).unwrap();
+        offer(0, 30..35);
         drop(run);
-        assert_eq!(lanes, [vec![4], vec![3]]);
-        let run = Run::start_fragment(&[], 0, &[], Vec::new());
+        assert_eq!(lanes, [vec![numbers(10..14)], vec![numbers(20..23)]]);
+        assert_eq!(host.held(), 0);
+        let run = Run::start_fragment(&[], 0, &[], Sources::default(), Vec::new());
         assert_eq!(run.err().unwrap().origin, b"tiforth_protocol\0");
     }
 
@@ -1844,10 +1883,11 @@ mod tests {
             state: *mut c_void,
             outputs: *const arrays::Output,
             width: usize,
-            kept: KeptRows,
+            rows: usize,
+            sources: *const host_rows::Rows,
         ) -> i32 {
             let written = std::ptr::from_mut(&mut unsafe { &mut *state.cast::<Host>() }.written);
-            unsafe { record(written.cast(), outputs, width, kept) }
+            unsafe { record(written.cast(), outputs, width, rows, sources) }
         }
         unsafe extern "C" fn called(state: *mut c_void, call: PipeCall) {
             unsafe { &mut *state.cast::<Host>() }
@@ -1883,5 +1923,117 @@ mod tests {
         drop(run);
         assert_eq!(host.written, [values(&[1, 2, 3])]);
         assert_eq!(host.calls, [(0, 4), (1, 3)]);
+    }
+
+    /// Passes one BIGINT column and a column of `host` through `pipe`, on one
+    /// lane.
+    fn host_run(
+        host: &testing::Host,
+        pipe: SharedPipeOp<TiForthTypes>,
+        written: &mut Vec<testing::Numbers>,
+    ) -> Run {
+        let schema = Arc::new(Schema::new(vec![Field::new("0", DataType::Int64, true)]));
+        let columns = Exchange {
+            sources: host.sources(false),
+            ..one_column(schema)
+        };
+        let lane = HostLane {
+            memory: FlashMemory::system(),
+            sink: Sink {
+                state: std::ptr::from_mut(written).cast(),
+                write: record_host,
+                ..Sink::DETACHED
+            },
+        };
+        let memory = HostMemory::new(Arc::new(LaneMemory::default()));
+        Run::assemble(vec![pipe], Vec::new(), columns, memory, vec![lane]).unwrap()
+    }
+
+    fn offer(run: &Run, host: &testing::Host, kept: &[i64]) -> Result<PushStatus, Failure> {
+        let values = vec![0; kept.len()];
+        let columns = [arrays::testing::bigints(&values, None)];
+        let page = arrays::testing::page(&columns, kept.len());
+        let kept = host.page(run.sources(), numbers(kept.iter().copied()));
+        run.offer(0, Some((page, kept)))
+    }
+
+    /// Each page names the rows of its own block, also a page that comes after
+    /// the lane has no more input. The chunk goes with the last one.
+    #[test]
+    fn a_page_names_the_hosts_rows_whenever_it_comes() {
+        for at_end in [false, true] {
+            let host = testing::Host::default();
+            let mut written = Vec::new();
+            let run = host_run(&host, Pairs::new(at_end, 1), &mut written);
+            let mut status = offer(&run, &host, &[10, 11, 12]).unwrap();
+            if at_end {
+                assert_eq!(status, PushStatus::Complete);
+                status = run.offer(0, None).unwrap();
+            }
+            while status == PushStatus::More {
+                status = run.resume(0).unwrap();
+            }
+            assert_eq!(host.held(), run.sources().len());
+            drop(run);
+            assert_eq!(written, [numbers([10, 11]), numbers([12])]);
+            assert_eq!(host.held(), 0);
+        }
+    }
+
+    /// A page of no rows only carries the error of a row on. It reaches no
+    /// host and holds none of its chunks.
+    #[test]
+    fn an_error_without_rows_holds_nothing_of_the_host() {
+        let host = testing::Host::default();
+        let mut written = Vec::new();
+        let run = host_run(&host, fails_after(0, 1), &mut written);
+        assert_eq!(offer(&run, &host, &[10, 11]).unwrap(), PushStatus::Complete);
+        assert_eq!(host.held(), run.sources().len());
+        assert_row_error(run.offer(0, None));
+        drop(run);
+        assert!(written.is_empty());
+        assert_eq!(host.held(), 0);
+    }
+
+    /// The host reads what stopped it in its own words. An operator that loses
+    /// the host's rows is an error, not a result.
+    #[test]
+    fn a_run_ends_with_the_reason_of_the_host() {
+        enum Act {
+            Gather,
+            Lose,
+        }
+        impl PipeOperator<TiForthTypes> for Act {
+            fn name(&self) -> &str {
+                "act"
+            }
+            fn pipe(&self, _: &Ctx, _: usize, input: Option<Batch>) -> Step {
+                let batch = input.unwrap();
+                Ok(OpOutput::PipeEven(match self {
+                    Self::Gather => {
+                        let rows = &batch.host().sources()[0];
+                        match rows.columns().gather(rows) {
+                            Err(tiforth_types::HostError::Failed(error)) => return Err(error),
+                            other => panic!("{:?}", other.err()),
+                        }
+                    }
+                    Self::Lose => batch.with_host(HostPage::default()).map_err(invalid)?,
+                }))
+            }
+        }
+        for (act, reason) in [
+            (Act::Gather, "a broken block"),
+            (Act::Lose, "a TiFlash result block without its host rows"),
+        ] {
+            let host = testing::Host::default();
+            let mut written = Vec::new();
+            let run = host_run(&host, Arc::new(act), &mut written);
+            let failure = offer(&run, &host, &[7, testing::BROKEN]).unwrap_err();
+            assert!(failure.text.contains(reason), "{failure:?}");
+            assert_eq!(failure.text == reason, failure.origin != b"host_adapter\0");
+            drop(run);
+            assert!(written.is_empty());
+            assert_eq!(host.held(), 0);
+        }
     }
 }

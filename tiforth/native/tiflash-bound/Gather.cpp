@@ -1,11 +1,13 @@
 #include "Gather.h"
 
+#include <Columns/ColumnConst.h>
 #include <Columns/ColumnDecimal.h>
 #include <Columns/ColumnNullable.h>
 #include <Columns/ColumnString.h>
 #include <Columns/ColumnsNumber.h>
 #include <Common/Decimal.h>
 #include <Common/Exception.h>
+#include <Common/TiFlashException.h>
 #include <Common/memcpySmall.h>
 #include <Common/typeid_cast.h>
 #include <DataTypes/DataTypeNullable.h>
@@ -13,6 +15,7 @@
 #include <cassert>
 #include <cstring>
 #include <type_traits>
+#include <utility>
 
 namespace DB::TiForthBound
 {
@@ -37,29 +40,29 @@ ALWAYS_INLINE void forEachRow(size_t rows, Prefetch && prefetch, Copy && copy)
         copy(row);
 }
 
-/// The rows of an index in one column. `many`: they name their chunk. `missing`:
-/// some are in no chunk.
-template <bool many, bool missing>
+/// The rows of an index in one column. `many`: they name their chunk. `special`:
+/// some are in no chunk, or in one with a single value for all its rows.
+template <bool many, bool special>
 struct Rows
 {
-    static constexpr bool has_missing = missing;
+    static constexpr bool is_special = special;
 
     const HostColumnChunk * chunks;
     HostIndex index;
 
-    ALWAYS_INLINE bool isMissing(size_t i) const { return missing && index.row[i] == HostIndex::NO_ROW; }
+    ALWAYS_INLINE bool isMissing(size_t i) const { return special && index.row[i] == HostIndex::NO_ROW; }
     ALWAYS_INLINE const HostColumnChunk & chunk(size_t i) const { return chunks[many ? index.chunk[i] : 0]; }
-    ALWAYS_INLINE size_t row(size_t i) const { return index.row[i]; }
+    ALWAYS_INLINE size_t row(size_t i) const { return special && chunk(i).constant ? 0 : index.row[i]; }
 };
 
 template <typename F>
-void withRows(const HostColumnChunk * chunks, const HostIndex & index, bool missing, F && f)
+void withRows(const HostColumnChunk * chunks, const HostIndex & index, bool special, F && f)
 {
-    if (index.chunk && missing)
+    if (index.chunk && special)
         f(Rows<true, true>{chunks, index});
     else if (index.chunk)
         f(Rows<true, false>{chunks, index});
-    else if (missing)
+    else if (special)
         f(Rows<false, true>{chunks, index});
     else
         f(Rows<false, false>{chunks, index});
@@ -167,7 +170,7 @@ void gatherNulls(const auto & from, bool nulls, NullMap & to)
     if (!nulls)
     {
         to.resize_fill_zero(rows);
-        if constexpr (std::decay_t<decltype(from)>::has_missing)
+        if constexpr (std::decay_t<decltype(from)>::is_special)
         {
             for (size_t i = 0; i < rows; ++i)
                 to[i] = from.isMissing(i);
@@ -194,69 +197,89 @@ void gatherNulls(const auto & from, bool nulls, NullMap & to)
         });
 }
 
-/// The values of a column, without its null map.
-const IColumn & valuesOf(const IColumn & column)
+/// A column of a block without what wraps its values.
+struct Stored
 {
-    const auto * nullable = typeid_cast<const ColumnNullable *>(&column);
-    return nullable ? nullable->getNestedColumn() : column;
+    const IColumn & values;
+    /// Null if no row can be NULL.
+    const UInt8 * nulls;
+    /// Every row has the value of row 0, the only one stored.
+    bool constant;
+};
+
+Stored stored(const IColumn & column)
+{
+    const auto * constant = typeid_cast<const ColumnConst *>(&column);
+    const auto & data = constant ? constant->getDataColumn() : column;
+    const auto * nullable = typeid_cast<const ColumnNullable *>(&data);
+    return {
+        nullable ? nullable->getNestedColumn() : data,
+        nullable ? nullable->getNullMapData().data() : nullptr,
+        constant != nullptr};
 }
 } // namespace
 
-HostChunks::HostChunks(const Block & header_, Block block)
-    : header(header_.cloneEmpty())
+void HostChunks::Column::add(const IColumn & column)
 {
-    Block ordered;
-    for (const auto & wanted : header)
+    const auto from = stored(column);
+    auto & chunk = chunks.emplace_back();
+    chunk.nulls = from.nulls;
+    chunk.constant = from.constant;
+    if (const auto * strings = typeid_cast<const ColumnString *>(&from.values))
     {
-        auto column = block.getByName(wanted.name);
-        RUNTIME_CHECK(removeNullable(column.type)->equals(*removeNullable(wanted.type)), column.type->getName());
-        RUNTIME_CHECK(wanted.type->isNullable() || !column.type->isNullable(), column.name);
-        // As the native join does with the blocks it keeps.
-        if (ColumnPtr full = column.column->convertToFullColumnIfConst())
-            column.column = full;
-
-        HostColumnChunk chunk;
-        const auto & values = valuesOf(*column.column);
-        if (const auto * nullable = typeid_cast<const ColumnNullable *>(column.column.get()))
-            chunk.nulls = nullable->getNullMapData().data();
-        if (const auto * string = typeid_cast<const ColumnString *>(&values))
-        {
-            chunk.values = string->getChars().data();
-            chunk.offsets = string->getOffsets().data();
-        }
-        else
-            FixedColumns::visit(values, [&](const auto & data) { chunk.values = data.data(); });
-        columns.push_back({{chunk}, chunk.nulls != nullptr});
-        ordered.insert(std::move(column));
+        chunk.values = strings->getChars().data();
+        chunk.offsets = strings->getOffsets().data();
     }
-    blocks.push_back(std::move(ordered));
+    else
+        FixedColumns::visit(from.values, [&](const auto & data) { chunk.values = data.data(); });
+    nulls |= chunk.nulls != nullptr;
+    constant |= chunk.constant;
 }
 
-HostChunks::HostChunks(const Block & header_, const std::vector<std::shared_ptr<const HostChunks>> & parts)
-    : header(header_.cloneEmpty())
-    , columns(header.columns())
+HostChunks::HostChunks(HostTypes types_, Columns columns_, size_t rows)
+    : types(std::move(types_))
 {
-    for (const auto & part : parts)
+    RUNTIME_CHECK(columns_.size() == types->size());
+    for (size_t position = 0; position < columns_.size(); ++position)
     {
-        assertBlocksHaveEqualStructure(part->header, header, "TiForth host rows");
+        const auto & column = *columns_[position];
+        RUNTIME_CHECK(column.size() == rows);
+        RUNTIME_CHECK_MSG(
+            (*types)[position]->isNullable() || !stored(column).nulls,
+            "TiForth host column {} is NOT NULL but its block has a null map",
+            position);
+    }
+    blocks.push_back({std::move(columns_), rows});
+}
+
+HostChunks::HostChunks(HostTypes types_, std::span<const HostChunks * const> parts)
+    : types(std::move(types_))
+    , columns(types->size())
+{
+    for (const auto * part : parts)
+    {
+        RUNTIME_CHECK(part->types->size() == types->size());
         blocks.insert(blocks.end(), part->blocks.begin(), part->blocks.end());
-        for (size_t i = 0; i < columns.size(); ++i)
-        {
-            const auto & column = part->columns[i];
-            columns[i].chunks.insert(columns[i].chunks.end(), column.chunks.begin(), column.chunks.end());
-            columns[i].nulls |= column.nulls;
-        }
+        for (size_t position = 0; position < columns.size(); ++position)
+            for (const auto & block : part->blocks)
+                columns[position].add(*block.columns[position]);
     }
 }
+
+ColumnPtr HostChunks::typed(size_t position, const ColumnPtr & column) const
+{ return (*types)[position]->isNullable() ? makeNullable(column) : column; }
 
 /// A page may leave rows of this source out.
 void HostChunks::checkMissing() const
 {
-    for (const auto & column : header)
-        RUNTIME_CHECK_MSG(column.type->isNullable(), "TiForth left out a row of {}, which is NOT NULL", column.name);
+    for (size_t position = 0; position < types->size(); ++position)
+        RUNTIME_CHECK_MSG(
+            (*types)[position]->isNullable(),
+            "TiForth left out a row of host column {}, which is NOT NULL",
+            position);
 }
 
-Block HostChunks::gather(const HostIndex & index) const
+Columns HostChunks::gather(const HostIndex & index) const
 {
     UInt8 missing = 0;
     for (size_t i = 0; i < index.rows; ++i)
@@ -267,45 +290,92 @@ Block HostChunks::gather(const HostIndex & index) const
     for (size_t i = 0; i < index.rows; ++i)
     {
         const size_t chunk = index.chunk ? index.chunk[i] : 0;
-        assert(index.row[i] == HostIndex::NO_ROW || (chunk < blocks.size() && index.row[i] < blocks[chunk].rows()));
+        assert(index.row[i] == HostIndex::NO_ROW || (chunk < blocks.size() && index.row[i] < blocks[chunk].rows));
     }
 #endif
-
-    auto result = header.cloneEmptyColumns();
-    for (size_t position = 0; position < result.size(); ++position)
+    if (!index.chunk && !missing && index.rows)
     {
-        const auto & column = columns[position];
-        auto * nullable = typeid_cast<ColumnNullable *>(result[position].get());
-        auto & values = nullable ? nullable->getNestedColumn() : *result[position];
-        withRows(column.chunks.data(), index, missing, [&](const auto & rows) {
-            if (nullable)
-                gatherNulls(rows, column.nulls, nullable->getNullMapData());
-            if (auto * strings = typeid_cast<ColumnString *>(&values))
-                return gatherStrings(rows, *strings);
-            const bool fixed = FixedColumns::visit(values, [&](auto & data) {
-                data.resize(index.rows);
-                gatherFixed(rows, data.data());
-            });
-            if (fixed)
-                return;
-            // A vector: its elements are an array in an array.
-            values.reserve(index.rows);
-            for (size_t i = 0; i < index.rows; ++i)
-            {
-                if (rows.isMissing(i))
-                    values.insertDefault();
-                else
-                {
-                    const auto & block = blocks[index.chunk ? index.chunk[i] : 0];
-                    values.insertFrom(valuesOf(*block.getByPosition(position).column), rows.row(i));
-                }
-            }
-        });
+        RUNTIME_CHECK(!blocks.empty());
+        UInt8 falls = index.row[index.rows - 1] >= blocks.front().rows;
+        for (size_t i = 1; i < index.rows; ++i)
+            falls |= index.row[i] <= index.row[i - 1];
+        if (!falls)
+            return filter(index);
     }
-    return header.cloneWithColumns(std::move(result));
+
+    Columns result;
+    result.reserve(types->size());
+    for (size_t position = 0; position < types->size(); ++position)
+        result.push_back(copy(position, index, missing));
+    return result;
 }
 
-Block HostChunks::gather(std::span<const HostRun> runs) const
+/// Rows of the first block in the order they have there, as the native Filter
+/// copies them.
+Columns HostChunks::filter(const HostIndex & index) const
+{
+    const auto & block = blocks.front();
+    Columns result;
+    result.reserve(types->size());
+    IColumn::Filter mask;
+    if (index.rows < block.rows)
+    {
+        mask.resize_fill(block.rows, 0);
+        for (size_t i = 0; i < index.rows; ++i)
+            mask[index.row[i]] = 1;
+    }
+    for (size_t position = 0; position < types->size(); ++position)
+    {
+        const auto & column = block.columns[position];
+        result.push_back(typed(position, mask.empty() ? column : column->filter(mask, index.rows)));
+    }
+    return result;
+}
+
+ColumnPtr HostChunks::copy(size_t position, const HostIndex & index, bool missing) const
+{
+    Column only;
+    if (columns.empty())
+    {
+        const auto & column = blocks.front().columns[position];
+        const auto * constant = typeid_cast<const ColumnConst *>(column.get());
+        if (constant && !missing)
+            return typed(position, constant->cloneResized(index.rows));
+        only.add(*column);
+    }
+    const auto & from = columns.empty() ? only : columns[position];
+
+    auto result = (*types)[position]->createColumn();
+    auto * nullable = typeid_cast<ColumnNullable *>(result.get());
+    auto & values = nullable ? nullable->getNestedColumn() : *result;
+    withRows(from.chunks.data(), index, missing || from.constant, [&](const auto & rows) {
+        if (nullable)
+            gatherNulls(rows, from.nulls, nullable->getNullMapData());
+        if (auto * strings = typeid_cast<ColumnString *>(&values))
+            return gatherStrings(rows, *strings);
+        const bool fixed = FixedColumns::visit(values, [&](auto & data) {
+            data.resize(index.rows);
+            gatherFixed(rows, data.data());
+        });
+        if (fixed)
+            return;
+        // A vector: its elements are an array in an array.
+        values.reserve(index.rows);
+        for (size_t i = 0; i < index.rows; ++i)
+        {
+            if (rows.isMissing(i))
+                values.insertDefault();
+            else
+            {
+                const auto & block = blocks[index.chunk ? index.chunk[i] : 0];
+                values.insertFrom(stored(*block.columns[position]).values, rows.row(i));
+            }
+        }
+    });
+    return result;
+}
+
+Columns HostChunks::gather(std::span<const HostRun> runs) const
 {
     size_t rows = 0;
     for (const auto & run : runs)
@@ -314,45 +384,133 @@ Block HostChunks::gather(std::span<const HostRun> runs) const
         if (run.chunk == HostRun::NO_CHUNK)
             checkMissing();
         else
-            RUNTIME_CHECK(run.chunk < blocks.size() && size_t(run.first) + run.rows <= blocks[run.chunk].rows());
+            RUNTIME_CHECK(run.chunk < blocks.size() && size_t(run.first) + run.rows <= blocks[run.chunk].rows);
     }
-    if (runs.size() == 1 && runs[0].chunk != HostRun::NO_CHUNK && rows == blocks[runs[0].chunk].rows())
-    {
-        Columns whole;
-        for (size_t position = 0; position < header.columns(); ++position)
-        {
-            const auto & column = blocks[runs[0].chunk].getByPosition(position).column;
-            whole.push_back(header.getByPosition(position).type->isNullable() ? makeNullable(column) : column);
-        }
-        return header.cloneWithColumns(std::move(whole));
-    }
+    Columns result;
+    result.reserve(types->size());
+    for (size_t position = 0; position < types->size(); ++position)
+        result.push_back(copy(position, runs, rows));
+    return result;
+}
 
-    auto result = header.cloneEmptyColumns();
-    for (size_t position = 0; position < result.size(); ++position)
+ColumnPtr HostChunks::copy(size_t position, std::span<const HostRun> runs, size_t rows) const
+{
+    if (runs.size() == 1 && runs[0].chunk != HostRun::NO_CHUNK)
     {
-        auto * nullable = typeid_cast<ColumnNullable *>(result[position].get());
-        auto & values = nullable ? nullable->getNestedColumn() : *result[position];
-        values.reserve(rows);
-        if (nullable)
-            nullable->getNullMapData().reserve(rows);
-        for (const auto & run : runs)
-        {
-            if (run.chunk == HostRun::NO_CHUNK)
-            {
-                result[position]->insertManyDefaults(run.rows);
-                continue;
-            }
-            const auto & column = *blocks[run.chunk].getByPosition(position).column;
-            values.insertRangeFrom(valuesOf(column), run.first, run.rows);
-            if (!nullable)
-                continue;
-            auto & map = nullable->getNullMapData();
-            if (const UInt8 * nulls = columns[position].chunks[run.chunk].nulls)
-                map.insert(nulls + run.first, nulls + run.first + run.rows);
-            else
-                map.resize_fill_zero(map.size() + run.rows);
-        }
+        const auto & block = blocks[runs[0].chunk];
+        const auto & column = block.columns[position];
+        return typed(position, rows == block.rows ? column : column->cut(runs[0].first, rows));
     }
-    return header.cloneWithColumns(std::move(result));
+    auto result = (*types)[position]->createColumn();
+    auto * nullable = typeid_cast<ColumnNullable *>(result.get());
+    auto & values = nullable ? nullable->getNestedColumn() : *result;
+    values.reserve(rows);
+    if (nullable)
+        nullable->getNullMapData().reserve(rows);
+    for (const auto & run : runs)
+    {
+        if (run.chunk == HostRun::NO_CHUNK)
+        {
+            result->insertManyDefaults(run.rows);
+            continue;
+        }
+        const auto from = stored(*blocks[run.chunk].columns[position]);
+        if (from.constant)
+            values.insertManyFrom(from.values, 0, run.rows);
+        else
+            values.insertRangeFrom(from.values, run.first, run.rows);
+        if (!nullable)
+            continue;
+        auto & map = nullable->getNullMapData();
+        if (from.nulls && !from.constant)
+            map.insert(from.nulls + run.first, from.nulls + run.first + run.rows);
+        else
+            map.resize_fill(map.size() + run.rows, from.nulls ? from.nulls[0] : 0);
+    }
+    return result;
+}
+
+Columns gather(const HostTypes & types, const BoundFlashHostRows & rows)
+{
+    const auto from = [&](const HostChunks & chunks) {
+        return rows.row ? chunks.gather(HostIndex{rows.chunk, rows.row, rows.rows})
+                        : chunks.gather(std::span(rows.runs, rows.run_count));
+    };
+    if (rows.chunks)
+        return from(*static_cast<const HostChunks *>(rows.chunks));
+    return from(HostChunks(types, std::span<const HostChunks * const>{}));
+}
+
+BoundFlashChunks shareChunks(std::unique_ptr<const HostChunks> chunks, size_t bytes)
+{
+    return {chunks.release(), bytes, [](const void * raw) { delete static_cast<const HostChunks *>(raw); }};
+}
+
+namespace
+{
+/// The answer to a call of TiForth: the chunks that `make` returns, or why there
+/// are none.
+template <typename Make>
+int answer(BoundFlashChunks * out, BoundFlashMessage message, Make && make) noexcept
+{
+    const auto failed = [&] {
+        const auto text = getCurrentExceptionMessage(false);
+        message.write(message.state, 0, "HY000", "tiflash_host_columns", text.data(), text.size());
+        return 1;
+    };
+    try
+    {
+        *out = make();
+        return 0;
+    }
+    catch (const TiFlashException & error)
+    {
+        return error.getError().is(Errors::Coprocessor::MemoryLimitExceeded) ? 2 : failed();
+    }
+    catch (...)
+    {
+        return failed();
+    }
+}
+
+int list(
+    const void * raw,
+    const void * const * raw_parts,
+    size_t count,
+    BoundFlashChunks * out,
+    BoundFlashMessage message)
+{
+    return answer(out, message, [&] {
+        const auto & types = *static_cast<const HostTypes *>(raw);
+        std::vector<const HostChunks *> parts;
+        for (size_t i = 0; i < count; ++i)
+            parts.push_back(static_cast<const HostChunks *>(raw_parts[i]));
+        auto chunks = std::make_unique<const HostChunks>(types, parts);
+        const size_t bytes = chunks->chunks() * types->size() * sizeof(HostColumnChunk);
+        return shareChunks(std::move(chunks), bytes);
+    });
+}
+
+int gatherSource(const void * raw, BoundFlashHostRows rows, BoundFlashChunks * out, BoundFlashMessage message)
+{
+    return answer(out, message, [&] {
+        const auto & types = *static_cast<const HostTypes *>(raw);
+        auto columns = gather(types, rows);
+        size_t bytes = 0;
+        for (const auto & column : columns)
+            bytes += column->allocatedBytes();
+        return shareChunks(std::make_unique<const HostChunks>(types, std::move(columns), rows.rows), bytes);
+    });
+}
+} // namespace
+
+BoundFlashSource makeSource(HostTypes types, bool nullable)
+{
+    return {
+        new HostTypes(std::move(types)),
+        nullable,
+        [](void * raw) { delete static_cast<HostTypes *>(raw); },
+        list,
+        gatherSource};
 }
 } // namespace DB::TiForthBound

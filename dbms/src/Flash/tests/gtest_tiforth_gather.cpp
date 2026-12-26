@@ -12,12 +12,14 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+#include <Columns/ColumnConst.h>
 #include <Columns/ColumnNullable.h>
 #include <Columns/ColumnString.h>
 #include <DataTypes/DataTypeNullable.h>
 #include <TestUtils/FunctionTestUtils.h>
 #include <TestUtils/TiFlashTestBasic.h>
 
+#include <ext/scope_guard.h>
 #include <functional>
 
 #include "../../../../tiforth/native/tiflash-bound/Gather.h"
@@ -29,6 +31,7 @@ namespace
 using TiForthBound::HostChunks;
 using TiForthBound::HostIndex;
 using TiForthBound::HostRun;
+using TiForthBound::HostTypes;
 
 constexpr UInt32 NO_ROW = HostIndex::NO_ROW;
 constexpr UInt32 NO_CHUNK = HostRun::NO_CHUNK;
@@ -131,12 +134,19 @@ protected:
         return header;
     }
 
-    static std::shared_ptr<const HostChunks> makeList(const Block & header, const std::vector<Block> & blocks)
+    static HostTypes typesOf(const Block & header)
+    { return std::make_shared<const DataTypes>(DataTypes{header.getByPosition(0).type}); }
+
+    static std::unique_ptr<const HostChunks> makeChunk(const Block & header, const Block & block)
+    { return std::make_unique<const HostChunks>(typesOf(header), block.getColumns(), block.rows()); }
+
+    static std::unique_ptr<const HostChunks> makeList(const Block & header, const std::vector<Block> & blocks)
     {
-        std::vector<std::shared_ptr<const HostChunks>> parts;
+        std::vector<std::unique_ptr<const HostChunks>> kept;
+        std::vector<const HostChunks *> parts;
         for (const auto & block : blocks)
-            parts.push_back(std::make_shared<HostChunks>(header, block));
-        return std::make_shared<HostChunks>(header, parts);
+            parts.push_back(kept.emplace_back(makeChunk(header, block)).get());
+        return std::make_unique<const HostChunks>(typesOf(header), parts);
     }
 
     // One field at a time, as slow as it is plain.
@@ -153,7 +163,17 @@ protected:
         return header.cloneWithColumns(std::move(columns));
     }
 
-    static Block gather(const HostChunks & list, const std::vector<Location> & rows, bool names_chunks)
+    // The columns of a page with their types.
+    static Block page(const Block & header, Columns columns)
+    {
+        // `expect` has no constant column.
+        for (auto & column : columns)
+            if (ColumnPtr full = column->convertToFullColumnIfConst())
+                column = full;
+        return header.cloneWithColumns(std::move(columns));
+    }
+
+    static Columns gather(const HostChunks & list, const std::vector<Location> & rows, bool names_chunks)
     {
         std::vector<UInt32> chunk;
         std::vector<UInt32> row;
@@ -180,15 +200,25 @@ protected:
 
                 std::vector<Location> many;
                 std::vector<Location> one;
+                // Rows in the order of their block, as a Filter hands them on.
+                std::vector<Location> ascending;
+                for (size_t i = 1; i < 41; i += i % 3 + 1)
+                    ascending.emplace_back(1, i);
                 for (size_t i = 0; i < PAGE_ROWS; ++i)
                 {
                     many.emplace_back(i * 5 % 3, i * 17 % 40);
                     one.emplace_back(1, i * 17 % 41);
                 }
-                ASSERT_BLOCK_EQ(expect(header, blocks, many), gather(*list, many, true));
-                const HostChunks single(header, blocks[1]);
-                ASSERT_BLOCK_EQ(expect(header, blocks, one), gather(single, one, false));
-                ASSERT_BLOCK_EQ(header, gather(*list, {}, true));
+                const auto single = makeChunk(header, blocks[1]);
+                ASSERT_BLOCK_EQ(expect(header, blocks, many), page(header, gather(*list, many, true)));
+                ASSERT_BLOCK_EQ(expect(header, blocks, one), page(header, gather(*single, one, false)));
+                ASSERT_BLOCK_EQ(expect(header, blocks, ascending), page(header, gather(*single, ascending, false)));
+                ASSERT_BLOCK_EQ(header, page(header, gather(*list, {}, true)));
+                const std::vector<HostRun> cut{{0, 3, 17}};
+                std::vector<Location> cut_rows;
+                for (UInt32 i = 3; i < 20; ++i)
+                    cut_rows.emplace_back(1, i);
+                ASSERT_BLOCK_EQ(expect(header, blocks, cut_rows), page(header, single->gather(cut)));
 
                 std::vector<HostRun> runs{{2, 40, 2}, {0, 0, 40}, {1, 7, 1}, {1, 7, 1}, {1, 3, 0}};
                 std::vector<Location> run_rows{{2, 40}, {2, 41}};
@@ -204,12 +234,12 @@ protected:
                         many[i] = {NO_CHUNK, NO_ROW};
                         one[i] = {NO_CHUNK, NO_ROW};
                     }
-                    ASSERT_BLOCK_EQ(expect(header, blocks, many), gather(*list, many, true));
-                    ASSERT_BLOCK_EQ(expect(header, blocks, one), gather(single, one, false));
+                    ASSERT_BLOCK_EQ(expect(header, blocks, many), page(header, gather(*list, many, true)));
+                    ASSERT_BLOCK_EQ(expect(header, blocks, one), page(header, gather(*single, one, false)));
                     runs.push_back({NO_CHUNK, 0, 3});
                     run_rows.insert(run_rows.end(), 3, {NO_CHUNK, NO_ROW});
                 }
-                ASSERT_BLOCK_EQ(expect(header, blocks, run_rows), list->gather(runs));
+                ASSERT_BLOCK_EQ(expect(header, blocks, run_rows), page(header, list->gather(runs)));
             }
         }
     }
@@ -250,15 +280,39 @@ try
     const std::vector<HostRun> whole{{1, 0, 41}};
     {
         const auto list = makeList(makeHeader(blocks[0], false), blocks);
-        const auto result = list->gather(whole);
-        ASSERT_EQ(result.getByPosition(0).column.get(), blocks[1].getByPosition(0).column.get());
+        ASSERT_EQ(list->gather(whole)[0].get(), blocks[1].getByPosition(0).column.get());
     }
     {
         const auto header = makeHeader(blocks[0], true);
         const auto result = makeList(header, blocks)->gather(whole);
-        const auto & column = typeid_cast<const ColumnNullable &>(*result.getByPosition(0).column);
+        const auto & column = typeid_cast<const ColumnNullable &>(*result[0]);
         ASSERT_EQ(column.getNestedColumnPtr().get(), blocks[1].getByPosition(0).column.get());
-        ASSERT_BLOCK_EQ(header, result.cloneEmpty());
+    }
+}
+CATCH
+
+// One value for a whole block is not written out for rows of that block.
+TEST_F(TiForthGatherTest, ConstantStaysConstantInOneBlock)
+try
+{
+    const auto blocks = makeBlocks(constants, 0);
+    for (bool nullable : {false, true})
+    {
+        const auto header = makeHeader(blocks[0], nullable);
+        const auto single = makeChunk(header, blocks[1]);
+        const std::vector<HostRun> whole{{0, 0, 41}};
+        const std::vector<HostRun> cut{{0, 5, 2}};
+        for (const auto & [columns, rows] : std::vector<std::pair<Columns, size_t>>{
+                 {single->gather(whole), 41},
+                 {single->gather(cut), 2},
+                 {gather(*single, {{0, 1}, {0, 7}, {0, 9}}, false), 3},
+                 {gather(*single, {{0, 9}, {0, 1}, {0, 1}, {0, 7}}, false), 4}})
+        {
+            const auto & column = typeid_cast<const ColumnConst &>(*columns[0]);
+            ASSERT_EQ(column.size(), rows);
+            ASSERT_EQ(column.getDataColumn().isColumnNullable(), nullable);
+            ASSERT_EQ(column[0], Field(Int64(1001)));
+        }
     }
 }
 CATCH
@@ -269,10 +323,69 @@ try
 {
     const auto blocks = makeBlocks(strings, 0);
     const auto header = makeHeader(blocks[0], true);
-    const HostChunks empty(header, std::vector<std::shared_ptr<const HostChunks>>{});
+    const auto empty = makeList(header, {});
     const std::vector<Location> rows(PAGE_ROWS, Location{NO_CHUNK, NO_ROW});
-    ASSERT_BLOCK_EQ(expect(header, blocks, rows), gather(empty, rows, true));
-    ASSERT_BLOCK_EQ(expect(header, blocks, rows), empty.gather(std::vector<HostRun>{{NO_CHUNK, 0, PAGE_ROWS}}));
+    const std::vector<HostRun> runs{{NO_CHUNK, 0, PAGE_ROWS}};
+    ASSERT_BLOCK_EQ(expect(header, blocks, rows), page(header, gather(*empty, rows, true)));
+    ASSERT_BLOCK_EQ(expect(header, blocks, rows), page(header, empty->gather(runs)));
+}
+CATCH
+
+// What TiForth calls, as it calls it.
+TEST_F(TiForthGatherTest, SourceAnswersTiForth)
+try
+{
+    const auto blocks = makeBlocks(strings, 0b010);
+    const auto header = makeHeader(blocks[1], true);
+    const auto source = TiForthBound::makeSource(typesOf(header), true);
+    SCOPE_EXIT({ source.drop(source.columns); });
+    ASSERT_TRUE(source.nullable);
+    String error;
+    const BoundFlashMessage message{
+        &error,
+        [](void * state, uint16_t, const char *, const char *, const char * text, size_t size) {
+            static_cast<String *>(state)->assign(text, size);
+        }};
+
+    std::vector<BoundFlashChunks> owned;
+    SCOPE_EXIT({
+        for (const auto & chunks : owned)
+            chunks.release(chunks.chunks);
+    });
+    std::vector<const void *> parts;
+    for (const auto & block : blocks)
+        parts.push_back(owned.emplace_back(TiForthBound::shareChunks(makeChunk(header, block), 7)).chunks);
+    ASSERT_EQ(owned[0].bytes, 7);
+    BoundFlashChunks list{};
+    ASSERT_EQ(source.list(source.columns, parts.data(), parts.size(), &list, message), 0) << error;
+    owned.push_back(list);
+
+    const std::vector<UInt32> chunk{2, 0, 1};
+    const std::vector<UInt32> row{5, NO_ROW, 1};
+    const std::vector<HostRun> runs{{1, 0, 2}, {NO_CHUNK, 0, 1}};
+    const std::vector<HostRun> none{{NO_CHUNK, 0, 2}};
+    const std::vector<std::pair<BoundFlashHostRows, std::vector<Location>>> cases{
+        {{list.chunks, nullptr, 0, chunk.data(), row.data(), 3}, {{2, 5}, {0, NO_ROW}, {1, 1}}},
+        {{list.chunks, runs.data(), 2, nullptr, nullptr, 3}, {{1, 0}, {1, 1}, {0, NO_ROW}}},
+        {{nullptr, none.data(), 1, nullptr, nullptr, 2}, {{0, NO_ROW}, {0, NO_ROW}}}};
+    for (const auto & [rows, locations] : cases)
+    {
+        const auto expected = expect(header, blocks, locations);
+        ASSERT_BLOCK_EQ(expected, page(header, TiForthBound::gather(typesOf(header), rows)));
+        BoundFlashChunks copied{};
+        ASSERT_EQ(source.gather(source.columns, rows, &copied, message), 0) << error;
+        owned.push_back(copied);
+        ASSERT_GT(copied.bytes, 0);
+        const HostRun whole{0, 0, static_cast<UInt32>(rows.rows)};
+        const BoundFlashHostRows all{copied.chunks, &whole, 1, nullptr, nullptr, rows.rows};
+        ASSERT_BLOCK_EQ(expected, page(header, TiForthBound::gather(typesOf(header), all)));
+    }
+
+    const HostRun outside{3, 0, 1};
+    BoundFlashChunks refused{};
+    ASSERT_EQ(source.gather(source.columns, {list.chunks, &outside, 1, nullptr, nullptr, 1}, &refused, message), 1);
+    ASSERT_EQ(refused.chunks, nullptr);
+    ASSERT_FALSE(error.empty());
 }
 CATCH
 
@@ -286,7 +399,7 @@ try
     ASSERT_THROW(list->gather(std::vector<HostRun>{{0, 39, 2}}), DB::Exception);
     ASSERT_THROW(list->gather(std::vector<HostRun>{{3, 0, 1}}), DB::Exception);
     // The header must say that a column has NULLs.
-    ASSERT_THROW(HostChunks(makeHeader(blocks[0], false), makeBlocks(numbers<Int64>(), 1)[0]), DB::Exception);
+    ASSERT_THROW(makeChunk(makeHeader(blocks[0], false), makeBlocks(numbers<Int64>(), 1)[0]), DB::Exception);
 }
 CATCH
 } // namespace DB::tests

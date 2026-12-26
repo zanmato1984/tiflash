@@ -63,6 +63,22 @@ inline Int256 decimal256Coefficient(const UInt8 * word)
     return -Int256((std::numeric_limits<BoostUInt256>::max() ^ bits) + 1);
 }
 
+// Whether TiForth reads the values of this type where a described page has them.
+// It reads the others in a copy that it or the page makes.
+inline bool lendsValues(TypeIndex type)
+{
+    switch (type)
+    {
+    case TypeIndex::String:
+    case TypeIndex::Decimal32:
+    case TypeIndex::Decimal64:
+    case TypeIndex::Decimal256:
+        return false;
+    default:
+        return true;
+    }
+}
+
 struct NativePage
 {
     Block block;
