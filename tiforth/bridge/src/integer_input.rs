@@ -1,13 +1,13 @@
 //! Borrowed Arrow views of TiFlash integer columns.
-use crate::invalid;
+use crate::{arrays::null_buffer, invalid};
 use arrow_array::{ArrayRef, Int64Array, RecordBatch, UInt64Array};
-use arrow_buffer::{Buffer, NullBuffer, ScalarBuffer};
+use arrow_buffer::{Buffer, ScalarBuffer};
 use arrow_schema::{ArrowError, DataType, SchemaRef};
 use broken_pipeline::traits::arrow::Batch;
 use std::ffi::{CStr, c_char, c_void};
 use std::ptr::NonNull;
 use std::sync::Arc;
-use tiforth_memory::{BitmapLayout, HostMemory, SiteId};
+use tiforth_memory::{HostMemory, SiteId};
 
 #[repr(C)]
 pub struct FlashField {
@@ -83,19 +83,7 @@ pub(crate) fn import(
             None
         } else {
             let map = unsafe { std::slice::from_raw_parts(col.null_map, input.rows) };
-            if map.iter().any(|n| *n != 0) {
-                let mut valid = BitmapLayout::try_new(input.rows, 0)
-                    .and_then(|layout| layout.try_allocate(memory, SiteId::host(0x5120)))
-                    .map_err(invalid)?;
-                for (i, &n) in map.iter().enumerate() {
-                    if n == 0 {
-                        valid.as_mut_bytes()[i / 8] |= 1 << (i % 8);
-                    }
-                }
-                Some(NullBuffer::new(valid.freeze()))
-            } else {
-                None
-            }
+            null_buffer(map, memory, SiteId::host(0x5120)).map_err(invalid)?
         };
         // SAFETY: the native lease owns a full block of immutable Int64 columns.
         let buffer =

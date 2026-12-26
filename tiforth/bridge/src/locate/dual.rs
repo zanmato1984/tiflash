@@ -14,13 +14,14 @@ use tiforth_collation::{Collation, CollationMode};
 use tiforth_functions::scalar::{
     BatchResult, BoundFunction, CallArg, CallOptions, ResultType, ScalarFunction,
 };
-use tiforth_memory::{BitmapLayout, HostMemory, ScalarLayout, SiteId};
+use tiforth_memory::{HostMemory, ScalarLayout, SiteId};
 use tiforth_types::{
     BatchView, ColumnArg, LogicalField, LogicalSchema, RowDomain, Selection, SqlKind, SqlType,
 };
 
 use super::memory::FlashMemory;
 use super::pipe::{Page, Positions};
+use crate::arrays::null_buffer;
 
 static GRAPH: LazyLock<Result<PipelineExec<LocateTypes>, CompileError>> =
     LazyLock::new(|| compile_graph(Arc::new(DualPipe)));
@@ -225,19 +226,7 @@ impl DualPage {
         for (dst, &start) in values.as_mut_bytes().chunks_exact_mut(4).zip(starts) {
             dst.copy_from_slice(&start.to_ne_bytes());
         }
-        let validity = if nulls.iter().any(|&n| n != 0) {
-            let mut bitmap = BitmapLayout::try_new(rows, 0)
-                .and_then(|layout| layout.try_allocate(memory, SiteId::host(0x512c)))
-                .map_err(invalid)?;
-            for (i, &is_null) in nulls.iter().enumerate() {
-                if is_null == 0 {
-                    bitmap.as_mut_bytes()[i / 8] |= 1 << (i % 8);
-                }
-            }
-            Some(bitmap.freeze().into())
-        } else {
-            None
-        };
+        let validity = null_buffer(nulls, memory, SiteId::host(0x512c)).map_err(invalid)?;
         Ok(Page::Overloads {
             strings: [unsafe { input::pack(needle, memory)? }, unsafe {
                 input::pack(haystack, memory)?

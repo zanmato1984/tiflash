@@ -20,7 +20,7 @@ use std::{
     sync::{Arc, OnceLock},
 };
 use tiforth_memory::{
-    BitmapLayout, HostMemory, RetainedLayout, ScalarLayout, SiteId, freeze_allocation,
+    BitmapLayout, HostMemory, MemoryError, RetainedLayout, ScalarLayout, SiteId, freeze_allocation,
 };
 use tiforth_types::{
     BatchPage, DateTimeValue, DecimalIntermediate, DecimalIntermediateLayout, IntegerStorage,
@@ -413,6 +413,34 @@ pub fn import(
     })
 }
 
+/// The validity of a native null map, one byte a row and nonzero for NULL.
+/// `None` when no row is NULL.
+pub(crate) fn null_buffer(
+    map: &[u8],
+    memory: &HostMemory,
+    site: SiteId,
+) -> Result<Option<NullBuffer>, MemoryError> {
+    let no_null = |rows: &[u8]| rows.iter().fold(0, |any, row| any | row) == 0;
+    if map.chunks(256).all(no_null) {
+        return Ok(None);
+    }
+    let mut valid = BitmapLayout::try_new(map.len(), 0)?.try_allocate(memory, site)?;
+    let (rows, rest) = map.as_chunks::<8>();
+    let (last, bytes) = (rows.len(), valid.as_mut_bytes());
+    for (byte, rows) in bytes.iter_mut().zip(rows) {
+        // The high bit of each byte that is not zero, then those eight bits
+        // moved next to each other, the first row lowest.
+        const LOW: u64 = u64::from_le_bytes([0x7f; 8]);
+        let rows = u64::from_le_bytes(*rows);
+        let null = ((((rows & LOW) + LOW) | rows) & !LOW) >> 7;
+        *byte = !(null.wrapping_mul(0x0102_0408_1020_4080) >> 56) as u8;
+    }
+    for (row, _) in rest.iter().enumerate().filter(|(_, null)| **null == 0) {
+        bytes[last] |= 1 << row;
+    }
+    Ok(Some(NullBuffer::new(valid.freeze())))
+}
+
 fn convert_page(
     page: Arc<Page>,
     schema: &SchemaRef,
@@ -446,19 +474,7 @@ fn convert_page(
             None
         } else {
             let map = unsafe { slice(col.nulls, n)? };
-            if map.iter().any(|v| *v != 0) {
-                let mut valid = BitmapLayout::try_new(n, 0)
-                    .and_then(|v| v.try_allocate(memory, SiteId::host(0x5180)))
-                    .map_err(NativeError::memory)?;
-                for (j, v) in map.iter().enumerate() {
-                    if *v == 0 {
-                        valid.as_mut_bytes()[j / 8] |= 1 << (j % 8);
-                    }
-                }
-                Some(NullBuffer::new(valid.freeze()))
-            } else {
-                None
-            }
+            null_buffer(map, memory, SiteId::host(0x5180)).map_err(NativeError::memory)?
         };
         if let Some(declared) = IntegerStorage::from_data_type(dtype) {
             result.push(kept(integer(col, declared, n, nulls, &page, memory)?));
@@ -1063,6 +1079,34 @@ mod tests {
     use arrow_schema::{Field, Schema};
     use std::ptr;
     use tiforth_test_host::TestHost;
+
+    #[test]
+    fn null_maps_of_any_length_keep_every_row() {
+        let host = TestHost::new(1 << 16);
+        let site = SiteId::host(0x5180);
+        for len in [0, 1, 7, 8, 9, 64, 255, 256, 257, 1000] {
+            for every in [1, 3, 200, usize::MAX] {
+                // TiFlash writes 1 for NULL; any other nonzero byte counts too.
+                let null = |row: usize| (row + 1).is_multiple_of(every);
+                let map = (0..len)
+                    .map(|row| {
+                        if null(row) {
+                            [1, 2, 0x80, 0xff][row % 4]
+                        } else {
+                            0
+                        }
+                    })
+                    .collect::<Vec<u8>>();
+                let valid = null_buffer(&map, &host.memory(), site).unwrap();
+                assert_eq!(valid.is_some(), (0..len).any(null));
+                if let Some(valid) = valid {
+                    assert_eq!(valid.len(), len);
+                    assert!((0..len).all(|row| valid.is_null(row) == null(row)));
+                }
+            }
+        }
+        assert_eq!(host.stats().live_bytes, 0);
+    }
 
     // The test owns every borrowed buffer and drops its batches first.
     unsafe extern "C" fn keep(_: *mut c_void) {}
