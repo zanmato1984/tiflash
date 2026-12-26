@@ -173,6 +173,7 @@ impl Message {
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn tiflash_bind_plan(
     fields: *const native_type::FieldType,
+    below: *const plan::Below<'_>,
     width: usize,
     exprs: *const plan::Expr,
     nodes: usize,
@@ -183,8 +184,9 @@ pub unsafe extern "C" fn tiflash_bind_plan(
     msg: Message,
 ) -> *mut plan::Plan {
     msg.run(|| unsafe {
-        plan::bind(
+        plan::bind_over(
             slice(fields, width)?,
+            slice(below, width)?,
             slice(exprs, nodes)?,
             slice(roots, outputs)?,
             filter,
