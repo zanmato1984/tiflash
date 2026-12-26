@@ -19,8 +19,6 @@ namespace DB::TiForthBound
 {
 namespace
 {
-bool bit(const uint8_t * p, size_t n)
-{ return p[n / 8] & (1 << (n % 8)); }
 using RunPtr = std::shared_ptr<BoundFlashRun>;
 
 // The rows of one host block that a fragment kept, over the outputs of a push.
@@ -349,48 +347,7 @@ private:
                 // One value of a constant result makes the whole native column.
                 const auto & sample = self.result.getByPosition(self.computed[j]).column;
                 const size_t written = sample && sample->isColumnConst() ? std::min<size_t>(rows, dest.empty()) : rows;
-                // Integer and DECIMAL results are copied into the native column
-                // in bulk.
-                if (appendIntegers(c, dest, written) || appendDecimals(c, type, dest, written))
-                    continue;
-                const bool native_unsigned = removeNullable(type)->isUnsignedInteger();
-                for (size_t i = 0; i < written; ++i)
-                {
-                    if (c.validity && !bit(c.validity, c.valid_offset + i))
-                    {
-                        dest.insertDefault();
-                        continue;
-                    }
-                    if (auto value = integerField(c, i))
-                    {
-                        dest.insert(*value);
-                        continue;
-                    }
-                    switch (c.kind)
-                    {
-                    case 2:
-                    {
-                        const bool v = bit(static_cast<const uint8_t *>(c.values), c.bit_offset + i);
-                        dest.insert(native_unsigned ? Field(UInt64(v)) : Field(Int64(v)));
-                        break;
-                    }
-                    case 3:
-                        dest.insert(Field(static_cast<const Float64 *>(c.values)[i]));
-                        break;
-                    case 12:
-                        dest.insert(Field(static_cast<Float64>(static_cast<const Float32 *>(c.values)[i])));
-                        break;
-                    case 4:
-                    {
-                        const auto first = c.offsets[i], last = c.offsets[i + 1];
-                        const auto * data = static_cast<const char *>(c.values);
-                        dest.insert(Field(String(data + first, last - first)));
-                        break;
-                    }
-                    default:
-                        throw std::logic_error("unknown bound result type");
-                    }
-                }
+                appendResult(c, type, dest, written);
             }
             self.kept.add(kept_rows);
             self.audit.result_rows += rows;

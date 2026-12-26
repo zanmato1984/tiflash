@@ -3,6 +3,7 @@
 #include <DataTypes/DataTypeMyDate.h>
 #include <DataTypes/DataTypeMyDateTime.h>
 #include <DataTypes/DataTypeMyDuration.h>
+#include <DataTypes/DataTypeNothing.h>
 #include <DataTypes/DataTypesNumber.h>
 #include <DataTypes/DataTypeString.h>
 #include <Debug/MockStorage.h>
@@ -930,15 +931,63 @@ TEST_F(TiForthBoundExpressionTest, IntegerResultsWriteBackInBulk)
     auto int_column = ColumnUInt32::create();
     ASSERT_TRUE(TiForthBound::appendIntegers({11, int_unsigned, nullptr, nullptr, 0, 0}, *int_column, 1));
     EXPECT_EQ(int_column->getData()[0], 4294967295U);
-    const auto field = TiForthBound::integerField({11, int_unsigned, nullptr, nullptr, 0, 0}, 0);
-    EXPECT_TRUE(field && *field == Field(UInt64(4294967295U)));
 
-    // Other kinds and non-integer destinations keep the Field path.
+    // Other kinds and non-integer destinations are no integer results.
     const Float64 real[] = {1.5};
     EXPECT_FALSE(TiForthBound::appendIntegers({3, real, nullptr, nullptr, 0, 0}, *int_column, 1));
     auto float_column = ColumnFloat64::create();
     EXPECT_FALSE(TiForthBound::appendIntegers(narrow, *float_column, 4));
-    EXPECT_FALSE(TiForthBound::integerField({3, real, nullptr, nullptr, 0, 0}, 0).has_value());
+}
+
+TEST_F(TiForthBoundExpressionTest, ResultsOfOtherKindsWriteBack)
+{
+    // Three rows, the second NULL, whose bits start at 1.
+    const uint8_t validity[] = {0b1010};
+    const auto append = [&](const DataTypePtr & nested, BoundFlashOutput output) {
+        const auto type = makeNullable(nested);
+        auto column = type->createColumn();
+        output.validity = validity;
+        output.valid_offset = 1;
+        TiForthBound::appendResult(output, type, *column, 3);
+        const auto & nullable = typeid_cast<const ColumnNullable &>(*column);
+        const auto & nulls = nullable.getNullMapData();
+        EXPECT_EQ(std::vector<UInt8>(nulls.begin(), nulls.end()), (std::vector<UInt8>{0, 1, 0}));
+        return column;
+    };
+    const auto at = [](const IColumn & column, size_t row) { return column[row]; };
+
+    const Float32 real[] = {1.5, 2.5, -3.5};
+    const auto wide = append(std::make_shared<DataTypeFloat64>(), {12, real, nullptr, nullptr, 0, 0});
+    EXPECT_EQ(at(*wide, 0), Field(Float64(1.5)));
+    EXPECT_EQ(at(*wide, 2), Field(Float64(-3.5)));
+
+    const uint8_t bits[] = {0b1000};
+    const auto booleans = append(std::make_shared<DataTypeUInt8>(), {2, bits, nullptr, nullptr, 1, 0});
+    EXPECT_EQ(at(*booleans, 0), Field(UInt64(0)));
+    EXPECT_EQ(at(*booleans, 2), Field(UInt64(1)));
+
+    const int32_t offsets[] = {1, 3, 4, 4};
+    const auto strings = append(std::make_shared<DataTypeString>(), {4, "xabc", offsets, nullptr, 0, 0});
+    EXPECT_EQ(at(*strings, 0), Field(String("ab")));
+    EXPECT_EQ(at(*strings, 2), Field(String()));
+
+    const Float32 elements[] = {9, 1, 2, 3};
+    const auto vectors = append(
+        std::make_shared<DataTypeArray>(std::make_shared<DataTypeFloat32>()),
+        {15, elements, offsets, nullptr, 0, 0});
+    EXPECT_EQ(at(*vectors, 0), Field(Array{Field(Float64(1)), Field(Float64(2))}));
+    EXPECT_EQ(at(*vectors, 2), Field(Array{}));
+
+    const auto null = makeNullable(std::make_shared<DataTypeNothing>());
+    auto nothing = null->createColumn();
+    TiForthBound::appendResult({16, nullptr, nullptr, nullptr, 0, 0}, null, *nothing, 2);
+    ASSERT_EQ(nothing->size(), 2);
+    EXPECT_TRUE(nothing->isNullAt(1));
+
+    auto text = ColumnString::create();
+    EXPECT_THROW(
+        TiForthBound::appendResult({3, real, nullptr, nullptr, 0, 0}, std::make_shared<DataTypeString>(), *text, 1),
+        std::logic_error);
 }
 
 TEST_F(TiForthBoundExpressionTest, DeltaMergeScanWithoutRegisteredRangesKeepsHandleId)

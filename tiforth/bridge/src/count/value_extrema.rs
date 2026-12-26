@@ -274,6 +274,7 @@ impl Plan {
                 arguments: argument.as_ptr(),
                 width: 1,
                 output_type: self.carrier.field(),
+                concat: std::ptr::null(),
             })
             .collect();
         let zone = CountZone(CivilTimeZone::UTC);
@@ -342,6 +343,7 @@ impl Plan {
                 arguments: argument.as_ptr(),
                 width: 1,
                 output_type: self.carrier.field(),
+                concat: std::ptr::null(),
             })
             .collect();
         let zone = CountZone(CivilTimeZone::UTC);

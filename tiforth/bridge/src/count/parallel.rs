@@ -455,6 +455,7 @@ mod tests {
                 collate: 63,
                 array: 0,
             },
+            concat: std::ptr::null(),
         }];
         let mut fragment = std::ptr::null_mut();
         let mut outputs = 0;

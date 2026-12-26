@@ -250,12 +250,12 @@ struct NativePage
     }
 };
 
-// Append one TiForth integer result column to a native ColumnVector<To>, or
+// Append one TiForth integer or real result column to a native ColumnVector<To>, or
 // to its Nullable wrapper, in bulk: one copy of the value buffer (a memcpy
 // when the widths match) and one null map pass. A NULL row stores the
 // native default 0, as insertDefault did.
 template <typename From, typename To>
-bool appendIntegersTo(const From * values, const BoundFlashOutput & c, IColumn & nested, NullMap * nulls, size_t rows)
+bool appendWordsTo(const From * values, const BoundFlashOutput & c, IColumn & nested, NullMap * nulls, size_t rows)
 {
     auto * column = typeid_cast<ColumnVector<To> *>(&nested);
     if (!column)
@@ -293,19 +293,19 @@ bool appendIntegersFrom(const BoundFlashOutput & c, IColumn & dest, size_t rows)
     auto * nullable = typeid_cast<ColumnNullable *>(&dest);
     auto & nested = nullable ? nullable->getNestedColumn() : dest;
     auto * nulls = nullable ? &nullable->getNullMapData() : nullptr;
-    return appendIntegersTo<From, Int8>(values, c, nested, nulls, rows)
-        || appendIntegersTo<From, Int16>(values, c, nested, nulls, rows)
-        || appendIntegersTo<From, Int32>(values, c, nested, nulls, rows)
-        || appendIntegersTo<From, Int64>(values, c, nested, nulls, rows)
-        || appendIntegersTo<From, UInt8>(values, c, nested, nulls, rows)
-        || appendIntegersTo<From, UInt16>(values, c, nested, nulls, rows)
-        || appendIntegersTo<From, UInt32>(values, c, nested, nulls, rows)
-        || appendIntegersTo<From, UInt64>(values, c, nested, nulls, rows);
+    return appendWordsTo<From, Int8>(values, c, nested, nulls, rows)
+        || appendWordsTo<From, Int16>(values, c, nested, nulls, rows)
+        || appendWordsTo<From, Int32>(values, c, nested, nulls, rows)
+        || appendWordsTo<From, Int64>(values, c, nested, nulls, rows)
+        || appendWordsTo<From, UInt8>(values, c, nested, nulls, rows)
+        || appendWordsTo<From, UInt16>(values, c, nested, nulls, rows)
+        || appendWordsTo<From, UInt32>(values, c, nested, nulls, rows)
+        || appendWordsTo<From, UInt64>(values, c, nested, nulls, rows);
 }
 
 // Bulk writeback of an integer output kind (BoundFlashOutput 0, 1, 5 and
-// 6..11). False when the column is not an integer result or the native
-// destination is not an integer ColumnVector; the caller then inserts Fields.
+// 6..11), or of a TIME's nanoseconds. False when the column is not an integer
+// result or the native destination is not an integer ColumnVector.
 inline bool appendIntegers(const BoundFlashOutput & c, IColumn & dest, size_t rows)
 {
     switch (c.kind)
@@ -319,23 +319,6 @@ inline bool appendIntegers(const BoundFlashOutput & c, IColumn & dest, size_t ro
     case 10: return appendIntegersFrom<UInt16>(c, dest, rows);
     case 11: return appendIntegersFrom<UInt32>(c, dest, rows);
     default: return false;
-    }
-}
-
-// The value of one row of an integer output kind, or nothing for other kinds.
-inline std::optional<Field> integerField(const BoundFlashOutput & c, size_t row)
-{
-    switch (c.kind)
-    {
-    case 0: return Field(static_cast<const Int64 *>(c.values)[row]);
-    case 1: case 5: return Field(static_cast<const UInt64 *>(c.values)[row]);
-    case 6: return Field(Int64(static_cast<const Int8 *>(c.values)[row]));
-    case 7: return Field(Int64(static_cast<const Int16 *>(c.values)[row]));
-    case 8: return Field(Int64(static_cast<const Int32 *>(c.values)[row]));
-    case 9: return Field(UInt64(static_cast<const UInt8 *>(c.values)[row]));
-    case 10: return Field(UInt64(static_cast<const UInt16 *>(c.values)[row]));
-    case 11: return Field(UInt64(static_cast<const UInt32 *>(c.values)[row]));
-    default: return std::nullopt;
     }
 }
 
@@ -402,5 +385,98 @@ inline bool appendDecimals(const BoundFlashOutput & c, const DataTypePtr & type,
         || appendDecimalsTo<Decimal256>(c, nested, nulls, precision, rows))
         return true;
     throw std::logic_error("a DECIMAL result has a non-DECIMAL native column");
+}
+
+template <typename From>
+bool appendReals(const BoundFlashOutput & c, IColumn & nested, NullMap * nulls, size_t rows)
+{
+    const auto * values = static_cast<const From *>(c.values);
+    return appendWordsTo<From, Float32>(values, c, nested, nulls, rows)
+        || appendWordsTo<From, Float64>(values, c, nested, nulls, rows);
+}
+
+inline bool appendBooleans(const BoundFlashOutput & c, IColumn & dest, size_t rows)
+{
+    const auto * bits = static_cast<const uint8_t *>(c.values);
+    std::vector<UInt8> values(rows);
+    for (size_t i = 0; i < rows; ++i)
+    {
+        const auto bit = c.bit_offset + i;
+        values[i] = (bits[bit / 8] >> (bit % 8)) & 1;
+    }
+    BoundFlashOutput words = c;
+    words.kind = 9;
+    words.values = values.data();
+    return appendIntegers(words, dest, rows);
+}
+
+// `append` one non-NULL row at a time; a NULL row stores the native default.
+template <typename Append>
+void appendRows(const BoundFlashOutput & c, IColumn & nested, NullMap * nulls, size_t rows, Append append)
+{
+    for (size_t i = 0; i < rows; ++i)
+    {
+        const auto bit = c.valid_offset + i;
+        const bool null = c.validity && !(c.validity[bit / 8] & (1 << (bit % 8)));
+        if (null)
+            nested.insertDefault();
+        else
+            append(i);
+        if (nulls)
+            nulls->push_back(null);
+    }
+}
+
+// Append one TiForth result column of any kind (BoundFlashOutput) to the
+// native column of `type`.
+inline void appendResult(const BoundFlashOutput & c, const DataTypePtr & type, IColumn & dest, size_t rows)
+{
+    if (appendIntegers(c, dest, rows) || appendDecimals(c, type, dest, rows))
+        return;
+    auto * nullable = typeid_cast<ColumnNullable *>(&dest);
+    auto & nested = nullable ? nullable->getNestedColumn() : dest;
+    auto * nulls = nullable ? &nullable->getNullMapData() : nullptr;
+    switch (c.kind)
+    {
+    case 2:
+        if (appendBooleans(c, dest, rows))
+            return;
+        break;
+    case 3:
+        if (appendReals<Float64>(c, nested, nulls, rows))
+            return;
+        break;
+    case 12:
+        if (appendReals<Float32>(c, nested, nulls, rows))
+            return;
+        break;
+    case 4:
+        if (auto * strings = typeid_cast<ColumnString *>(&nested))
+        {
+            appendRows(c, nested, nulls, rows, [&, bytes = static_cast<const char *>(c.values)](size_t i) {
+                strings->insertData(bytes + c.offsets[i], c.offsets[i + 1] - c.offsets[i]);
+            });
+            return;
+        }
+        break;
+    case 15:
+        if (auto * array = typeid_cast<ColumnArray *>(&nested))
+        {
+            auto & elements = typeid_cast<ColumnFloat32 &>(array->getData()).getData();
+            auto & ends = array->getOffsets();
+            appendRows(c, nested, nulls, rows, [&, values = static_cast<const Float32 *>(c.values)](size_t i) {
+                elements.insert(values + c.offsets[i], values + c.offsets[i + 1]);
+                ends.push_back(elements.size());
+            });
+            return;
+        }
+        break;
+    case 16:
+        dest.insertManyDefaults(rows);
+        return;
+    default:
+        break;
+    }
+    throw std::logic_error("a TiForth result does not fit its native column " + type->getName());
 }
 } // namespace DB::TiForthBound

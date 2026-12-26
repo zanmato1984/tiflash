@@ -7,8 +7,9 @@ use arrow_array::{
     FixedSizeBinaryArray, Float32Array, ListArray, NullArray, PrimitiveArray, RecordBatch,
     StructArray, UInt8Array, UInt64Array,
     types::{
-        Decimal128Type, Decimal256Type, DecimalType, Float32Type, Float64Type, Int8Type, Int16Type,
-        Int32Type, Int64Type, UInt8Type, UInt16Type, UInt32Type, UInt64Type,
+        Decimal128Type, Decimal256Type, DecimalType, DurationNanosecondType, Float32Type,
+        Float64Type, Int8Type, Int16Type, Int32Type, Int64Type, UInt8Type, UInt16Type, UInt32Type,
+        UInt64Type,
     },
 };
 use arrow_buffer::{BooleanBuffer, Buffer, NullBuffer, OffsetBuffer, ScalarBuffer, i256};
@@ -796,14 +797,20 @@ fn primitive_values<T: ArrowPrimitiveType>(array: &ArrayRef) -> *const c_void {
 }
 /// `BoundFlashOutput::kind`: 0 Int64, 1 UInt64, 2 Boolean, 3 Float64, 4 bytes,
 /// 5 DATETIME; 6..=11 the narrower declared integer storages Int8, Int16,
-/// Int32, UInt8, UInt16, UInt32, which the host copies in bulk, 12 Float32,
-/// and 13/14 for packed Decimal128/Decimal256 coefficients in the native Arrow layout.
+/// Int32, UInt8, UInt16, UInt32, 12 Float32, 13/14 for packed
+/// Decimal128/Decimal256 coefficients in the native Arrow layout, 15 VECTOR as
+/// Float32 elements with their offsets, 16 NULL in every row. TIME crosses as
+/// Int64 nanoseconds.
 pub fn output(array: &ArrayRef) -> Result<Output, NativeError> {
     let word = |kind: u32, values: *const c_void| -> (u32, *const c_void, *const i32, usize) {
         (kind, values, std::ptr::null(), 0)
     };
     let (kind, values, offsets, bit_offset) = match array.data_type() {
         DataType::Int64 => word(0, primitive_values::<Int64Type>(array)),
+        DataType::Duration(TimeUnit::Nanosecond) => {
+            word(0, primitive_values::<DurationNanosecondType>(array))
+        }
+        DataType::Null => word(16, std::ptr::null()),
         DataType::UInt64 => word(1, primitive_values::<UInt64Type>(array)),
         DataType::Int8 => word(6, primitive_values::<Int8Type>(array)),
         DataType::Int16 => word(7, primitive_values::<Int16Type>(array)),
@@ -833,6 +840,15 @@ pub fn output(array: &ArrayRef) -> Result<Output, NativeError> {
             (
                 4,
                 v.value_data().as_ptr().cast(),
+                v.value_offsets().as_ptr(),
+                0,
+            )
+        }
+        DataType::List(item) if item.data_type() == &DataType::Float32 => {
+            let v = array.as_any().downcast_ref::<ListArray>().unwrap();
+            (
+                15,
+                primitive_values::<Float32Type>(v.values()),
                 v.value_offsets().as_ptr(),
                 0,
             )
@@ -919,6 +935,21 @@ pub(crate) mod testing {
             offsets: ptr::null(),
             nulls: nulls.map_or(ptr::null(), <[u8]>::as_ptr),
             bytes: 0,
+            integer: 0,
+            decimal: 0,
+            coefficients: None,
+            constant: false,
+        }
+    }
+
+    /// A string column as NativeBlock.h converts it: Arrow Binary offsets and
+    /// payload.
+    pub(crate) fn strings(bytes: &[u8], offsets: &[i32], nulls: Option<&[u8]>) -> Column {
+        Column {
+            values: bytes.as_ptr().cast(),
+            offsets: offsets.as_ptr(),
+            nulls: nulls.map_or(ptr::null(), <[u8]>::as_ptr),
+            bytes: bytes.len(),
             integer: 0,
             decimal: 0,
             coefficients: None,
@@ -1688,5 +1719,37 @@ mod tests {
             assert_eq!(out.values, array.to_data().buffers()[0].as_ptr().cast());
             assert!(out.offsets.is_null() && out.validity.is_null());
         }
+    }
+
+    #[test]
+    fn time_vector_and_null_results_cross_in_their_own_buffers() {
+        let time = DurationNanosecondArray::from(vec![Some(-1_500_000_000), None]);
+        let out = output(&(Arc::new(time.clone()) as ArrayRef)).unwrap();
+        assert_eq!((out.kind, out.values), (0, time.values().as_ptr().cast()));
+        assert!(!out.validity.is_null());
+
+        // A sliced VECTOR keeps offsets into the whole element buffer.
+        let item = Arc::new(Field::new("item", DataType::Float32, false));
+        let elements = Arc::new(Float32Array::from(vec![1.0, 2.0, 3.0]));
+        let vectors = ListArray::new(
+            item,
+            OffsetBuffer::new(vec![0, 1, 1, 3].into()),
+            elements.clone(),
+            None,
+        );
+        let tail = vectors.slice(1, 2);
+        let out = output(&(Arc::new(tail) as ArrayRef)).unwrap();
+        assert_eq!(
+            (out.kind, out.values),
+            (15, elements.values().as_ptr().cast())
+        );
+        assert_eq!(
+            unsafe { std::slice::from_raw_parts(out.offsets, 3) },
+            [1, 1, 3]
+        );
+
+        let out = output(&(Arc::new(NullArray::new(2)) as ArrayRef)).unwrap();
+        assert_eq!(out.kind, 16);
+        assert!(out.values.is_null() && out.validity.is_null());
     }
 }

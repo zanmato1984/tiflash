@@ -606,46 +606,7 @@ bool isProjection(const ExpressionActionsPtr & actions)
 ColumnPtr materialize(const BoundFlashOutput & input, const DataTypePtr & type, size_t rows)
 {
     auto result = type->createColumn();
-    // Grouping keys arrive at their declared width and COUNT values as 64-bit
-    // words. Both are copied into the native ColumnVector in bulk, nulls included.
-    if (TiForthBound::appendIntegers(input, *result, rows)
-        || TiForthBound::appendDecimals(input, type, *result, rows))
-        return result;
-    const bool unsigned_type = removeNullable(type)->isUnsignedInteger();
-    const auto valid = [&](size_t row) {
-        return !input.validity || (input.validity[row / 8] & (1 << (row % 8)));
-    };
-    for (size_t row = 0; row < rows; ++row)
-    {
-        if (!valid(row + input.valid_offset))
-        {
-            result->insertDefault();
-            continue;
-        }
-        if (auto value = TiForthBound::integerField(input, row))
-        {
-            if (unsigned_type && value->getType() == Field::Types::Int64)
-                value = Field(static_cast<UInt64>(value->get<Int64>()));
-            result->insert(*value);
-            continue;
-        }
-        switch (input.kind)
-        {
-            case 3:
-                result->insert(Field(static_cast<const Float64 *>(input.values)[row]));
-                break;
-            case 12:
-                result->insert(Field(static_cast<Float64>(static_cast<const Float32 *>(input.values)[row])));
-                break;
-            case 4: {
-                const auto start = input.offsets[row], end = input.offsets[row + 1];
-                result->insert(Field(String(static_cast<const char *>(input.values) + start, end - start)));
-                break;
-            }
-            default:
-                throw std::logic_error("invalid physical HashAgg output column");
-        }
-    }
+    TiForthBound::appendResult(input, type, *result, rows);
     return result;
 }
 
