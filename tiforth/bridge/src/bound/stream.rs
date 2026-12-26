@@ -21,10 +21,9 @@ use std::{
     },
     time::Instant,
 };
-use tiforth_collation::charset::CharsetCondition;
 use tiforth_expression::ReadOnlyWarningBudget;
 use tiforth_functions::{
-    cast::IntegerCondition,
+    diagnostic,
     scalar::{ConditionLevel, KernelError},
     statement::{StatementContext, StatementSettings},
 };
@@ -139,57 +138,9 @@ impl Sink {
         condition: ignore_condition,
     };
 }
+/// The text the client reads for a report.
 pub(crate) fn display(condition: RenderedCondition<'_>) -> Result<Vec<u8>, KernelError> {
-    let [limit, actual] = condition.template.signed_args;
-    if condition.template.template_id == 1406
-        && condition.template.mysql_code == 1406
-        && condition.template.sqlstate == *b"22001"
-        && condition.byte_args.is_empty()
-        && limit >= 0
-        && limit < actual
-    {
-        return Ok(format!("Data Too Long, field len {limit}, data len {actual}").into_bytes());
-    }
-    if let Some(integer) = IntegerCondition::from_report(condition) {
-        return Ok(match integer {
-            IntegerCondition::Truncated(value) => [
-                b"Truncated incorrect INTEGER value: '".as_slice(),
-                value,
-                b"'",
-            ]
-            .concat(),
-            IntegerCondition::OutOfRange { unsigned, prefix } => {
-                let ty = if unsigned {
-                    b"BIGINT UNSIGNED".as_slice()
-                } else {
-                    b"BIGINT".as_slice()
-                };
-                [ty, b" value is out of range in '", prefix, b"'"].concat()
-            }
-            IntegerCondition::SignedComplement => {
-                b"Cast to signed converted positive out-of-range integer to its negative complement"
-                    .to_vec()
-            }
-        });
-    }
-    if let Some(numeric) = tiforth_functions::cast::NumericCondition::from_report(condition) {
-        return Ok(numeric.message());
-    }
-    match CharsetCondition::from_report(condition) {
-        Some(CharsetCondition::CannotConvert { value, from, to }) => Ok([
-            b"Cannot convert string '".as_slice(),
-            value,
-            b"' from ",
-            from,
-            b" to ",
-            to,
-        ]
-        .concat()),
-        Some(CharsetCondition::InvalidCharacter { charset, hex }) => {
-            Ok([b"Incorrect ".as_slice(), charset, b" value: '", hex, b"'"].concat())
-        }
-        _ => Err(KernelError::DiagnosticSink),
-    }
+    diagnostic::message(condition).ok_or(KernelError::DiagnosticSink)
 }
 impl Sink {
     fn report(
@@ -945,7 +896,7 @@ impl Run {
             match self
                 .task
                 .run(&self.context, task)
-                .map_err(Failure::transport)?
+                .map_err(Failure::execution)?
             {
                 TaskStatus::Finished if eof => return Ok(PushStatus::Complete),
                 TaskStatus::Continue if !eof && lane.done.load(Ordering::Relaxed) => {
@@ -1154,49 +1105,6 @@ mod tests {
             failure.text,
             "TiFlash expression allocation without an active lane"
         );
-    }
-
-    #[test]
-    fn renders_data_too_long_with_full_character_count() {
-        for (signed_args, expected) in [
-            ([3, 4], "Data Too Long, field len 3, data len 4"),
-            ([6, 26], "Data Too Long, field len 6, data len 26"),
-        ] {
-            let condition = RenderedCondition::new(
-                tiforth_types::statement::SqlCondition {
-                    mysql_code: 1406,
-                    sqlstate: *b"22001",
-                    template_id: 1406,
-                    signed_args,
-                },
-                &[],
-            );
-            assert_eq!(display(condition).unwrap(), expected.as_bytes());
-        }
-    }
-
-    #[test]
-    fn rejects_inconsistent_data_too_long_arguments() {
-        for (signed_args, byte_args) in [
-            ([-1, 26], &[][..]),
-            ([26, 26], &[][..]),
-            ([27, 26], &[][..]),
-            ([21, 26], &[b"unexpected".as_slice()][..]),
-        ] {
-            let condition = RenderedCondition::new(
-                tiforth_types::statement::SqlCondition {
-                    mysql_code: 1406,
-                    sqlstate: *b"22001",
-                    template_id: 1406,
-                    signed_args,
-                },
-                byte_args,
-            );
-            assert!(matches!(
-                display(condition),
-                Err(KernelError::DiagnosticSink)
-            ));
-        }
     }
 
     #[test]

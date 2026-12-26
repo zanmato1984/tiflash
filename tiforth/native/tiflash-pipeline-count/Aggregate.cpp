@@ -1327,7 +1327,7 @@ ZonePtr bindZone(const Context & ctx, const Prepared & plan)
     {
         const bool needs_zone = std::any_of(plan.groups.begin(), plan.groups.end(),
             [&](size_t index) { return plan.fields.at(index).tp == TiDB::TypeTimestamp; });
-        const auto dag = TiForthBound::dagSettings(*ctx.getDAGContext()->dag_request);
+        const auto dag = TiForthBound::dagSettings(*ctx.getDAGContext());
         TiForthBound::Failure failure;
         zone = scheduled_count_zone(dag, needs_zone, failure.receiver());
         failure.check(zone != nullptr);

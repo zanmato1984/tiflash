@@ -170,10 +170,6 @@ fn wire_field(ty: FieldType, charset: &str, elems: usize) -> WireField<'_> {
     }
 }
 
-/// A call the bridge keeps native after binding: see `on_bound`.
-const JSON_UNQUOTE_DECLINE: Decline =
-    Decline::Unsupported("JSON_UNQUOTE (TiFlash cannot render its invalid JSON conditions yet)");
-
 fn declined(decline: Decline) -> Failure {
     Failure::declined(&decline)
 }
@@ -363,15 +359,7 @@ impl HostTree for Tree<'_> {
         self.nodes[node].constant().ok()?.diagnostic_value()
     }
 
-    fn on_bound(&mut self, node: usize, bound: &NodeBinding) -> Result<(), Failure> {
-        // TiFlash cannot yet render JSON_UNQUOTE's invalid-JSON conditions
-        // (the 3140 report and InvalidJsonUnicode), so a bound call stays
-        // native until #refine:#88 declares and renders them (#refine:#76
-        // Joe 1eddf142). Before S3-2 the bridge bound it without a declared
-        // result and the catalog refused it; the route is unchanged.
-        if self.nodes[node].signature == ScalarSig::JSON_UNQUOTE_SIG {
-            return Err(declined(JSON_UNQUOTE_DECLINE));
-        }
+    fn on_bound(&mut self, _: usize, bound: &NodeBinding) -> Result<(), Failure> {
         if bound.call.requirements().may_suspend() {
             return Err(Failure::operator(UnsupportedOperator::new(
                 "TiFlash expression",
@@ -427,15 +415,16 @@ pub unsafe fn bind_over(
             || node.signature == ScalarSig::CAST_TIME_AS_INT
     });
     let settings = unsafe { dag.settings(needs_zone) }.map_err(Failure::settings)?;
+    let increment = settings.div_precision_increment;
     let services = SessionCapabilities::default();
     let mut outputs = Vec::with_capacity(roots.len());
     let mut output_nullable = Vec::with_capacity(roots.len());
     for (i, root) in roots.iter().enumerate() {
         let root_field = tree.root_declaration(*root)?;
         let bound = if filter {
-            binding.bind_predicate(&mut tree, *root, services, &settings)
+            binding.bind_predicate(&mut tree, *root, services, increment)
         } else {
-            binding.bind_tree(&mut tree, *root, services, &settings)
+            binding.bind_tree(&mut tree, *root, services, increment)
         }
         .map_err(tree_failure)?;
         if !filter {
@@ -489,6 +478,7 @@ mod tests {
     use super::*;
     use arrow_schema::DataType;
     use tiforth_functions::scalar::Scalar;
+    use tiforth_functions::statement::StatementContext;
     use tiforth_host_binding::ScalarSig as S;
     use tiforth_test_expression::Program;
     use tiforth_types::{DateTimeValue, SqlKind};
@@ -508,6 +498,11 @@ mod tests {
 
     fn dag() -> DagSettings {
         DagSettings::default()
+    }
+
+    /// The statement a program evaluates under for a request.
+    fn statement(dag: DagSettings) -> StatementContext {
+        StatementContext::try_from(unsafe { dag.settings(false) }.unwrap()).unwrap()
     }
 
     // BoundBridge.h checks the same offsets when compiling the C++ adapter.
@@ -986,12 +981,7 @@ mod tests {
 
     #[test]
     fn narrow_datetime_string_reports_go_truncation_warning() {
-        use tiforth_functions::{
-            cast::CivilTimeZone,
-            scalar::{ConditionLevel, EvalContext},
-            statement::StatementContext,
-        };
-        use tiforth_host_binding::{WireDagSettings, settings_from_dag_in_zone};
+        use tiforth_functions::scalar::{ConditionLevel, EvalContext};
         use tiforth_types::statement::pushdown_flags::{
             FLAG_IN_SELECT_STMT, FLAG_TRUNCATE_AS_WARNING,
         };
@@ -1022,20 +1012,9 @@ mod tests {
         let fields = fields(&input);
         let schema = LogicalSchema::new(&fields).unwrap();
         let program = Program::from_bound(&plan.outputs[0].1, schema).unwrap();
-        let settings = settings_from_dag_in_zone(
-            &WireDagSettings {
-                flags: FLAG_IN_SELECT_STMT | FLAG_TRUNCATE_AS_WARNING,
-                sql_mode: 0,
-                time_zone_name: "",
-                time_zone_offset: 0,
-                div_precision_increment: None,
-                max_allowed_packet: None,
-                local_time_zone: None,
-            },
-            CivilTimeZone::UTC,
-        )
-        .unwrap();
-        let statement = StatementContext::try_from(settings).unwrap();
+        let statement = statement(crate::dag::tests::flags(
+            FLAG_IN_SELECT_STMT | FLAG_TRUNCATE_AS_WARNING,
+        ));
         let mut warnings = Vec::new();
         let mut context = EvalContext {
             statement: &statement,
@@ -1080,11 +1059,7 @@ mod tests {
     /// included (#refine:#73 F2).
     #[test]
     fn nested_real_multiply_preserves_go_overflow_text() {
-        use tiforth_functions::{
-            cast::{CivilTimeZone, NumericCondition},
-            scalar::{ConditionLevel, EvalContext},
-            statement::{StatementContext, StatementSettings},
-        };
+        use tiforth_functions::scalar::{ConditionLevel, EvalContext};
 
         let double = FieldType {
             tp: 5,
@@ -1120,16 +1095,7 @@ mod tests {
         let output = &plan.outputs[0].1;
         assert_eq!(output.result_type().sql_type.kind, SqlKind::Float64);
         let program = Program::from_bound(output, schema).unwrap();
-        let statement = StatementContext::try_from(StatementSettings {
-            flags: plan.flags,
-            time_zone: CivilTimeZone::UTC,
-            now: None,
-            div_precision_increment: 4,
-            default_week_format: None,
-            max_allowed_packet: None,
-            block_encryption_mode: None,
-        })
-        .unwrap();
+        let statement = statement(DagSettings::default());
         let mut observed = Vec::new();
         let mut context = EvalContext {
             statement: &statement,
@@ -1138,7 +1104,7 @@ mod tests {
                     level,
                     report.template.mysql_code,
                     report.template.sqlstate,
-                    NumericCondition::from_report(report).unwrap().message(),
+                    stream::display(report)?,
                 ));
                 Ok(())
             },
@@ -1266,11 +1232,7 @@ mod tests {
     /// value and stays a transport failure.
     #[test]
     fn unsigned_declared_int64_literals_bind_by_value() {
-        use tiforth_functions::{
-            cast::CivilTimeZone,
-            scalar::EvalContext,
-            statement::{StatementContext, StatementSettings},
-        };
+        use tiforth_functions::scalar::EvalContext;
 
         const NOT_NULL: i32 = 1;
         let count = FieldType {
@@ -1306,16 +1268,7 @@ mod tests {
         )];
         let fields = fields(&input);
         let schema = LogicalSchema::new(&fields).unwrap();
-        let statement = StatementContext::try_from(StatementSettings {
-            flags: plan.flags,
-            time_zone: CivilTimeZone::UTC,
-            now: None,
-            div_precision_increment: 4,
-            default_week_format: None,
-            max_allowed_packet: None,
-            block_encryption_mode: None,
-        })
-        .unwrap();
+        let statement = statement(DagSettings::default());
         let mut context = EvalContext {
             statement: &statement,
             report: &mut |_, _, _: tiforth_types::statement::RenderedCondition<'_>| Ok(()),
@@ -1385,10 +1338,10 @@ mod tests {
         assert_eq!(result.sql_type.kind, SqlKind::Float64);
     }
 
-    /// JSON_UNQUOTE binds in the shared layer but stays native until TiFlash
-    /// renders its invalid JSON conditions (#refine:#76, #refine:#88).
+    /// JSON_UNQUOTE fails with Go's two errors and their texts: 3140, which
+    /// it reports, and the one Go raises without a code.
     #[test]
-    fn json_unquote_stays_native() {
+    fn json_unquote_fails_with_go_text() {
         let varchar = FieldType {
             tp: 15,
             flags: 0,
@@ -1401,11 +1354,21 @@ mod tests {
             node(varchar, COLUMN, 0, S::UNSPECIFIED, &[]),
             node(varchar, CALL, 0, S::JSON_UNQUOTE_SIG, &[0]),
         ];
-        let failure = unsafe { bind(&[varchar], &exprs, &[1], false, &dag()) }
-            .err()
-            .expect("declined");
-        assert_eq!(failure.origin, b"tiforth_catalog_decline\0");
-        assert_eq!(failure.text, JSON_UNQUOTE_DECLINE.to_string());
+        let plan = unsafe { bind(&[varchar], &exprs, &[1], false, &dag()) }.unwrap();
+        let run = |text: &[u8]| {
+            let offsets = [0, text.len() as i32];
+            let column = [crate::arrays::testing::strings(text, &offsets)];
+            let (written, conditions, failure) = stream::execute_written(&plan, &column, 1);
+            assert!(written.is_empty());
+            (conditions, failure.unwrap())
+        };
+        let (conditions, _) = run(br#"""a"""#);
+        let text = b"Invalid JSON text: The document root must not be followed by other values.";
+        assert_eq!(conditions, [(false, 3140, *b"22032", text.to_vec())]);
+        let (conditions, failure) = run(br#""\uD800""#);
+        assert_eq!(conditions, []);
+        assert_eq!((failure.code, failure.state), (1105, "HY000"));
+        assert_eq!(failure.text, "Invalid unicode: D800");
     }
 
     /// A pushed-down FromBinary carries no conversion policy on the wire, even
