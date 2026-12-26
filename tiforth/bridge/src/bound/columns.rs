@@ -1,0 +1,304 @@
+//! The columns of a fragment's page.
+//!
+//! TiForth takes only the host columns an expression of the fragment reads.
+//! Every other column stays with the host, which applies the rows the fragment
+//! kept to it. Each member's program sees the slots it was bound to; the page
+//! between the members holds the host's columns first and then the results
+//! computed so far that a later member or the host still needs.
+use super::{
+    Failure,
+    plan::Plan,
+    stream::{Member, PlannedPipe},
+};
+use arrow_array::{RecordBatch, RecordBatchOptions};
+use arrow_schema::{ArrowError, FieldRef, Schema, SchemaRef};
+use broken_pipeline::{BpResult, OpOutput, PipeOperator, PipelineTypes, SharedPipeOp, TaskContext};
+use std::sync::{Arc, Mutex, OnceLock};
+use tiforth_memory::HostMemory;
+use tiforth_operator::{
+    Batch,
+    batch_rows::{input_origin, input_rows, materialize, take_rows},
+    expression_program::ProgramError,
+    slot_projection::SlotProjection,
+};
+use tiforth_types::{ErrorCode, Origin};
+
+/// How the program that reads a host column declares it.
+#[derive(Clone)]
+pub(crate) struct HostField {
+    pub field: FieldRef,
+    pub fsp: u8,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum PageColumn<'a> {
+    /// A column of the host's page, by its position there.
+    Host(usize),
+    /// A result of a Projection.
+    Result(&'a Plan, usize),
+}
+
+/// The page the last member hands on, and the host columns the fragment takes.
+pub(crate) struct Composition<'a> {
+    /// The declaration of each host column; `None` when no expression reads it.
+    pub hosts: Vec<Option<HostField>>,
+    pub page: Vec<PageColumn<'a>>,
+}
+
+fn slot<T: Copy>(page: &[T], slot: usize) -> Result<T, Failure> {
+    page.get(slot)
+        .copied()
+        .ok_or_else(|| Failure::protocol("a TiFlash fragment slot is outside its page"))
+}
+
+impl<'a> Composition<'a> {
+    pub(super) fn new(width: usize, members: &[Member<'a>]) -> Result<Self, Failure> {
+        let mut hosts = vec![None; width];
+        let mut page: Vec<_> = (0..width).map(PageColumn::Host).collect();
+        for member in members {
+            let Member::Expression(PlannedPipe {
+                plan,
+                inputs,
+                carried,
+                ..
+            }) = *member
+            else {
+                continue;
+            };
+            let declared = plan.prepared.host_fields();
+            if declared.len() != inputs.len() {
+                return Err(Failure::protocol("wrong TiFlash expression input width"));
+            }
+            for (field, &input) in declared.zip(inputs) {
+                if let PageColumn::Host(host) = slot(&page, input)? {
+                    hosts[host].get_or_insert(field);
+                }
+            }
+            if !plan.prepared.filters() {
+                page = carried
+                    .iter()
+                    .map(|&kept| slot(&page, kept))
+                    .chain((0..plan.outputs.len()).map(|index| Ok(PageColumn::Result(plan, index))))
+                    .collect::<Result<_, _>>()?;
+            }
+        }
+        Ok(Self { hosts, page })
+    }
+
+    /// The host's NOT NULL declaration of the page column at `exported`.
+    pub(super) fn nullable(&self, exported: usize) -> Result<bool, Failure> {
+        match slot(&self.page, exported)? {
+            PageColumn::Host(host) => self.host(host).map(|host| host.field.is_nullable()),
+            PageColumn::Result(plan, index) => Ok(plan.output_nullable[index]),
+        }
+    }
+
+    fn host(&self, host: usize) -> Result<&HostField, Failure> {
+        self.hosts[host]
+            .as_ref()
+            .ok_or_else(|| Failure::protocol("no TiFlash expression reads an imported column"))
+    }
+
+    /// The import declaration of the host's page.
+    pub(crate) fn import(&self) -> Result<(SchemaRef, Vec<u8>), Failure> {
+        let hosts = (0..self.hosts.len())
+            .map(|host| self.host(host))
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok((
+            Arc::new(Schema::new(
+                hosts
+                    .iter()
+                    .map(|host| host.field.clone())
+                    .collect::<Vec<_>>(),
+            )),
+            hosts.iter().map(|host| host.fsp).collect(),
+        ))
+    }
+}
+
+/// What a member hands on for the rows its program kept.
+enum Handed {
+    /// A Selection: its input page.
+    Page,
+    /// A Projection: these columns of its input page, then its results.
+    Results(Box<[usize]>),
+}
+
+/// An expression of a fragment over the fragment's page.
+struct Expression<T: PipelineTypes> {
+    program: SharedPipeOp<T>,
+    /// The columns the program reads, unless it reads the page as it is.
+    reads: Option<SlotProjection<T>>,
+    handed: Handed,
+    /// The schema of the pages handed on, for the schemas they usually have.
+    schema: OnceLock<[SchemaRef; 3]>,
+    memory: HostMemory,
+    /// The page of each lane whose program has more to hand on.
+    held: Box<[Mutex<Option<Batch>>]>,
+}
+
+/// The pipe that runs `program`, the program of `planned`, over a page of
+/// `width` columns.
+pub(super) fn over_page<T>(
+    planned: PlannedPipe<'_>,
+    width: usize,
+    memory: HostMemory,
+    lanes: usize,
+    program: impl FnOnce() -> Result<SharedPipeOp<T>, Failure>,
+) -> Result<SharedPipeOp<T>, Failure>
+where
+    T: PipelineTypes<Batch = Batch> + 'static,
+    T::Error: From<ArrowError> + From<ProgramError>,
+{
+    let PlannedPipe {
+        plan,
+        inputs,
+        carried,
+        ..
+    } = planned;
+    let handed = if plan.prepared.filters() {
+        Handed::Page
+    } else if plan.outputs.is_empty() {
+        return Ok(Arc::new(SlotProjection::<T>::select(carried.into())));
+    } else {
+        Handed::Results(carried.into())
+    };
+    let whole = inputs.len() == width && inputs.iter().copied().eq(0..width);
+    Ok(Arc::new(Expression {
+        program: program()?,
+        reads: (!whole).then(|| SlotProjection::select(inputs.into())),
+        handed,
+        schema: OnceLock::new(),
+        memory,
+        held: (0..lanes).map(|_| Mutex::default()).collect(),
+    }))
+}
+
+impl<T> Expression<T>
+where
+    T: PipelineTypes<Batch = Batch>,
+    T::Error: From<ArrowError> + From<ProgramError>,
+{
+    /// The rows of `page` as the program reads them. The program tracks its
+    /// rows from this page, whatever rows the page itself came from.
+    fn offered(&self, ctx: &TaskContext<T>, lane: usize, page: &Batch) -> Result<Batch, T::Error> {
+        let offered = match &self.reads {
+            None => page.clone(),
+            Some(reads) => match reads.pipe(ctx, lane, Some(page.clone()))? {
+                OpOutput::PipeEven(selected) => selected,
+                _ => return Err(unexpected("an input column selection").into()),
+            },
+        };
+        Ok(offered
+            .with_origin(Origin::Input)
+            .map_err(ProgramError::Layout)?)
+    }
+
+    fn hand_on(&self, page: &Batch, out: &Batch) -> Result<Batch, ProgramError> {
+        let rows = input_rows(out, &self.memory)?
+            .ok_or_else(|| unexpected("an expression without its input rows"))?;
+        let kept = page.with_rows(rows).map_err(ProgramError::Layout)?;
+        let next = match &self.handed {
+            Handed::Page => kept,
+            Handed::Results(carried) => {
+                let origin = input_origin(&kept, &self.memory)?;
+                let results = materialize(out, &self.memory)?;
+                let next = if carried.is_empty() {
+                    results
+                } else {
+                    Arc::new(self.append(carried, &kept, &results)?)
+                };
+                Batch::all(next)
+                    .with_origin(origin)
+                    .map_err(ProgramError::Layout)?
+            }
+        };
+        Ok(next.with_deferred_error(out.deferred_error().cloned()))
+    }
+
+    fn append(
+        &self,
+        carried: &[usize],
+        kept: &Batch,
+        results: &RecordBatch,
+    ) -> Result<RecordBatch, ArrowError> {
+        let page = kept.page();
+        let columns = carried
+            .iter()
+            .map(|&column| take_rows(page.column(column), kept.rows(), &self.memory))
+            .chain(results.columns().iter().cloned().map(Ok))
+            .collect::<Result<Vec<_>, _>>()?;
+        let (from, computed) = (page.schema_ref(), results.schema_ref());
+        let joined = || {
+            Arc::new(Schema::new(
+                carried
+                    .iter()
+                    .map(|&column| from.fields()[column].clone())
+                    .chain(computed.fields().iter().cloned())
+                    .collect::<Vec<_>>(),
+            ))
+        };
+        let [source, result, schema] = self
+            .schema
+            .get_or_init(|| [from.clone(), computed.clone(), joined()]);
+        let schema = if Arc::ptr_eq(source, from) && Arc::ptr_eq(result, computed) {
+            schema.clone()
+        } else {
+            // A physical NULL widened a declaration of this page.
+            joined()
+        };
+        RecordBatch::try_new_with_options(
+            schema,
+            columns,
+            &RecordBatchOptions::new().with_row_count(Some(results.num_rows())),
+        )
+    }
+}
+
+fn unexpected(what: &str) -> ArrowError {
+    ArrowError::ComputeError(format!("unexpected TiFlash fragment transition: {what}"))
+}
+
+impl<T> PipeOperator<T> for Expression<T>
+where
+    T: PipelineTypes<Batch = Batch>,
+    T::Error: From<ArrowError> + From<ProgramError>,
+{
+    fn name(&self) -> &str {
+        self.program.name()
+    }
+
+    fn pipe(
+        &self,
+        ctx: &TaskContext<T>,
+        lane: usize,
+        input: Option<Batch>,
+    ) -> BpResult<OpOutput<Batch>, T> {
+        let held = self
+            .held
+            .get(lane)
+            .ok_or(ProgramError::Layout(ErrorCode::IndexOutOfBounds))?;
+        let (page, offered) = match input {
+            Some(page) => {
+                let offered = self.offered(ctx, lane, &page)?;
+                (page, Some(offered))
+            }
+            None => {
+                let page = held.lock().unwrap().take();
+                (
+                    page.ok_or_else(|| unexpected("resumed without a page"))?,
+                    None,
+                )
+            }
+        };
+        Ok(match self.program.pipe(ctx, lane, offered)? {
+            OpOutput::PipeEven(out) => OpOutput::PipeEven(self.hand_on(&page, &out)?),
+            OpOutput::SourcePipeHasMore(out) => {
+                let next = self.hand_on(&page, &out)?;
+                *held.lock().unwrap() = Some(page);
+                OpOutput::SourcePipeHasMore(next)
+            }
+            done => done,
+        })
+    }
+}
