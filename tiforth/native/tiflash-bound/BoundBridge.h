@@ -168,9 +168,10 @@ struct BoundFlashPipeCall
 };
 // The columns of a result that no expression computes stay with the host. Those
 // that always take the same rows are one source: here the block a scan or a
-// native operator hands in, later also each build side of a join. A chunk is
-// one block's part of a source. TiForth names the rows of a source and never
-// looks into a chunk (tiforth-types/src/host_rows.rs).
+// native operator hands in, later also each build side of a join. The columns
+// that an Expand makes NULL on the same levels are a source of their own. A
+// chunk is one block's part of a source. TiForth names the rows of a source and
+// never looks into a chunk (tiforth-types/src/host_rows.rs).
 //
 // Consecutive rows of one chunk, or as many that are NULL in every column.
 struct BoundFlashHostRun
@@ -228,6 +229,26 @@ struct BoundFlashLane
     FlashMemory memory;
     BoundFlashSink sink;
 };
+// What a level of an Expand has in a column of its page: the input column
+// `value`, a NULL of that column's type, or the number `value` as UInt64.
+struct BoundFlashLevelColumn
+{
+    static constexpr uint32_t INPUT = 0, NULL_VALUE = 1, NUMBER = 2;
+    uint32_t kind;
+    uint64_t value;
+};
+// The levels of an Expand, which hands on one page for each of them, first to
+// last. A pipe that is no Expand has none.
+struct BoundFlashLevels
+{
+    size_t count;
+    // `width` columns for each level.
+    const BoundFlashLevelColumn * columns;
+    size_t width;
+    // For each level, whether it makes each of the host's `sources` NULL.
+    const uint8_t * absent;
+    size_t sources;
+};
 struct BoundFlashFragmentPipe
 {
     const BoundFlashPlan * plan;
@@ -241,6 +262,8 @@ struct BoundFlashFragmentPipe
     size_t carried_count;
     // A LIMIT in place of a plan: the rows it passes over all lanes.
     const uint64_t * limit;
+    // An Expand in place of a plan.
+    BoundFlashLevels levels;
 };
 // The width of the host's pages, every column of which some pipe reads, the
 // columns of the last pipe's page that the host receives, and the sources of

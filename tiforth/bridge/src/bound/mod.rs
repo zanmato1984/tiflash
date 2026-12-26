@@ -6,6 +6,7 @@ use super::{
     native_type,
 };
 mod columns;
+mod expand;
 mod plan;
 mod stream;
 use arrow_schema::ArrowError;
@@ -279,6 +280,8 @@ pub struct FragmentPipe {
     carried_count: usize,
     /// A LIMIT without a plan: the rows it passes over all lanes.
     limit: *const u64,
+    /// An Expand without a plan.
+    levels: expand::NativeLevels,
 }
 
 /// `BoundFlashFragmentColumns`: the width of the host's pages, the columns of
@@ -294,6 +297,9 @@ pub struct FragmentColumns {
 
 impl FragmentPipe {
     unsafe fn member(&self) -> Result<stream::Member<'_>, Failure> {
+        if let Some(levels) = unsafe { self.levels.get() }? {
+            return Ok(stream::Member::Expand(levels));
+        }
         match unsafe { self.limit.as_ref() } {
             Some(&rows) => Ok(stream::Member::Limit(rows)),
             None => unsafe { self.planned() }.map(stream::Member::Expression),

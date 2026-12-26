@@ -256,13 +256,17 @@ void PhysicalPlan::build(const tipb::Executor * executor)
     case tipb::ExecType::TypeExpand:
     {
         GET_METRIC(tiflash_coprocessor_executor_count, type_expand).Increment();
-        pushBack(PhysicalExpand::build(context, executor_id, log, executor->expand(), popBack()));
+        auto child = popBack();
+        auto bound = TiForthBound::planExpand(context, executor_id, log->identifier(), executor->expand(), child);
+        pushBack(bound ? bound : PhysicalExpand::build(context, executor_id, log, executor->expand(), child));
         break;
     }
     case tipb::ExecType::TypeExpand2:
     {
         GET_METRIC(tiflash_coprocessor_executor_count, type_expand).Increment();
-        pushBack(PhysicalExpand2::build(context, executor_id, log, executor->expand2(), popBack()));
+        auto child = popBack();
+        auto bound = TiForthBound::planExpand(context, executor_id, log->identifier(), executor->expand2(), child);
+        pushBack(bound ? bound : PhysicalExpand2::build(context, executor_id, log, executor->expand2(), child));
         break;
     }
     case tipb::ExecType::TypeCTESource:

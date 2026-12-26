@@ -5,6 +5,7 @@
 
 #include <Common/Exception.h>
 #include <Common/Stopwatch.h>
+#include <Common/TiFlashException.h>
 #include <DataTypes/DataTypeArray.h>
 #include <DataTypes/DataTypeNullable.h>
 #include <DataTypes/DataTypesNumber.h>
@@ -16,6 +17,7 @@
 #include <Flash/Planner/PhysicalPlanHelper.h>
 #include <Flash/Planner/Plans/PhysicalUnary.h>
 #include <Interpreters/Context.h>
+#include <Interpreters/Expand.h>
 #include <Poco/JSON/Object.h>
 #include <TiDB/Decode/TypeMapping.h>
 #include <TiDB/Schema/TiDB.h>
@@ -390,9 +392,18 @@ public:
         std::vector<size_t> slots;
         std::vector<BoundFlashType> fields;
     };
-    // For each output of a Projection, the child slot it passes on; nothing for
-    // a result of the program.
+    // For each output of a Projection or an Expand, the child slot it passes on;
+    // nothing for a result of the program or a number.
     using Outputs = std::vector<std::optional<size_t>>;
+    // What each level of an Expand puts into its outputs.
+    struct Levels
+    {
+        size_t count;
+        // For each output, the levels that make it NULL.
+        std::vector<std::vector<bool>> nulls;
+        // For each output that no child slot has, its number on each level.
+        std::vector<std::vector<UInt64>> numbers;
+    };
     // A Projection with `outputs_`, otherwise a Filter.
     PhysicalBound(
         const String & id,
@@ -440,6 +451,23 @@ public:
         : PhysicalUnary(id, PlanType::Limit, child_->getSchema(), child_->getFineGrainedShuffle(), req, child_)
         , sample(passedOn(child_->getSampleBlock()))
         , limit(rows)
+        , observation(observation_)
+    {
+        overSource();
+    }
+    // An Expand computes nothing either.
+    PhysicalBound(
+        const String & id,
+        const String & req,
+        const PhysicalPlanNodePtr & child_,
+        Block output,
+        Outputs outputs_,
+        Levels levels_,
+        Observation & observation_)
+        : PhysicalUnary(id, PlanType::Expand, output.getNamesAndTypes(), child_->getFineGrainedShuffle(), req, child_)
+        , sample(std::move(output))
+        , outputs(std::move(outputs_))
+        , levels(std::move(levels_))
         , observation(observation_)
     {
         overSource();
@@ -503,6 +531,7 @@ public:
             sample = predecessor->sample;
             results = predecessor->results;
         }
+        nulled = predecessor->nulled;
         resolve(predecessor->columns);
         // Boundaries between the stages retain the layout and row order of
         // the offered page. Splitting a whole block could reorder errors,
@@ -545,7 +574,7 @@ public:
         child->finalize(names);
     }
 
-    bool feedsAggregation() const { return !hasLimit() && !split_oversized_input; }
+    bool feedsAggregation() const { return !hasLimit() && !hasExpand() && !split_oversized_input; }
     std::optional<ExpressionInput> fragmentInput(std::span<const size_t> slots) const
     {
         std::vector<ResultColumn> wanted;
@@ -559,7 +588,7 @@ public:
         FoldedRoutes routes;
         for (const auto * member : members())
             routes.emplace_back(member->execId(), member->tp().toString());
-        auto columns = placeColumns(wanted);
+        auto columns = placeColumns(wanted, {});
         auto pipes = fragmentPipes(*columns);
         return ExpressionInput{child, std::move(columns), std::move(pipes), std::move(routes)};
     }
@@ -568,8 +597,29 @@ public:
         const auto all = members();
         return std::any_of(all.begin(), all.end(), [](const auto * member) { return member->limit.has_value(); });
     }
+    bool hasExpand() const
+    {
+        const auto all = members();
+        return std::any_of(all.begin(), all.end(), [](const auto * member) { return member->levels.has_value(); });
+    }
 
 private:
+    // The columns of one source that an Expand makes NULL on the same levels.
+    // Above it they are a source of their own.
+    struct Nulled
+    {
+        size_t pipe; // of the Expand
+        size_t below; // the source in its input
+        std::vector<bool> levels;
+        bool operator==(const Nulled &) const = default;
+    };
+    // A column of a page: from 0, the column `index` of the host's page; from
+    // pipe + 1, the result `index` of that pipe.
+    struct PageColumn
+    {
+        size_t from, index, source;
+        auto operator<=>(const PageColumn &) const = default;
+    };
     // The fragment's executors from its source upward.
     std::vector<const PhysicalBound *> members() const
     {
@@ -612,48 +662,85 @@ private:
             columns.push_back(
                 carried ? below[*carried]
                         : ResultColumn{.kind = ResultColumn::Kind::Computed, .pipe = folded.size(), .index = computed++});
+        if (levels)
+            for (size_t i = 0; i < columns.size(); ++i)
+                columns[i].source = sourceAbove(columns[i].source, levels->nulls[i]);
         results = columns;
         if (results.empty())
             results.push_back({.kind = ResultColumn::Kind::RowCount});
     }
-    // Take the host columns that the expressions, or `wanted`, read. Between
-    // the pipes a Projection keeps only what a later pipe or `wanted` reads.
-    FragmentColumnsPtr placeColumns(const std::vector<ResultColumn> & wanted) const
+    // The source of the columns of `source` above this Expand, which makes them
+    // NULL on `on`.
+    size_t sourceAbove(size_t source, const std::vector<bool> & on)
     {
-        // {0, position in the host's page} or {pipe + 1, result of the pipe}.
-        using PageColumn = std::pair<size_t, size_t>;
+        if (std::find(on.begin(), on.end(), true) == on.end())
+            return source;
+        const Nulled entry{folded.size(), source, on};
+        const auto known = std::find(nulled.begin(), nulled.end(), entry);
+        const size_t position = known - nulled.begin();
+        if (known == nulled.end())
+            nulled.push_back(entry);
+        return position + 1;
+    }
+    // The source in the input of `pipe` of the columns of `source` in its page.
+    size_t sourceBelow(size_t source, size_t pipe) const
+    { return source && nulled[source - 1].pipe == pipe ? nulled[source - 1].below : source; }
+    // Whether `level` of the Expand `pipe` makes the columns of `source` NULL.
+    bool nullOn(size_t source, size_t pipe, size_t level) const
+    {
+        while (source && nulled[source - 1].pipe > pipe)
+            source = nulled[source - 1].below;
+        return source && nulled[source - 1].pipe == pipe && nulled[source - 1].levels[level];
+    }
+    // Take the host columns that the expressions, or `wanted`, read. Between
+    // the pipes a Projection or an Expand keeps only what a later pipe or
+    // `wanted` reads. The columns that stay with the host are of `sources`.
+    FragmentColumnsPtr placeColumns(const std::vector<ResultColumn> & wanted, std::vector<size_t> sources) const
+    {
         const auto pipes = members();
         auto placed = std::make_shared<FragmentColumns>();
-        std::vector<const BoundFlashType *> declared;
-        const auto place = [&](const ResultColumn & column, const BoundFlashType * type) -> PageColumn {
+        placed->sources = std::move(sources);
+        const auto & host = child->getSampleBlock();
+        std::vector<std::optional<BoundFlashType>> declared;
+        const auto place = [&](const ResultColumn & column, std::optional<BoundFlashType> type) -> PageColumn {
             if (column.kind == ResultColumn::Kind::Computed)
-                return {column.pipe + 1, column.index};
+                return {column.pipe + 1, column.index, column.source};
+            // The host's own column is NOT NULL though an Expand made it Nullable.
+            if (type && column.source && !host.getByName(column.host).type->isNullable())
+                type->flags |= TiDB::ColumnFlagNotNull;
             auto & names = placed->input_names;
             for (size_t i = 0; i < names.size(); ++i)
                 if (names[i] == column.host && declared[i] && (!type || sameImport(*declared[i], *type)))
-                    return {0, i};
+                    return {0, i, column.source};
             names.push_back(column.host);
             declared.push_back(type);
-            return {0, names.size() - 1};
+            return {0, names.size() - 1, column.source};
         };
         std::vector<std::vector<PageColumn>> read(pipes.size());
         for (size_t pipe = 0; pipe < pipes.size(); ++pipe)
             for (size_t i = 0; i < pipes[pipe]->inputs.size(); ++i)
-                read[pipe].push_back(place(pipes[pipe]->inputs[i], &pipes[pipe]->reads.fields[i]));
+                read[pipe].push_back(place(pipes[pipe]->inputs[i], pipes[pipe]->reads.fields[i]));
         std::vector<PageColumn> exported;
         for (const auto & column : wanted)
-            exported.push_back(place(column, nullptr));
+            exported.push_back(place(column, {}));
 
+        const auto below = [this](PageColumn column, size_t pipe) {
+            column.source = sourceBelow(column.source, pipe);
+            return column;
+        };
         std::set<PageColumn> live(exported.begin(), exported.end());
         std::vector<std::set<PageColumn>> live_after(pipes.size());
         for (size_t pipe = pipes.size(); pipe-- > 0;)
         {
-            live_after[pipe] = live;
-            live.insert(read[pipe].begin(), read[pipe].end());
+            live_after[pipe] = std::move(live);
+            live = std::set<PageColumn>(read[pipe].begin(), read[pipe].end());
+            for (const auto & column : live_after[pipe])
+                if (column.from != pipe + 1)
+                    live.insert(below(column, pipe));
         }
         std::vector<PageColumn> page;
         for (size_t i = 0; i < placed->input_names.size(); ++i)
-            page.emplace_back(0, i);
+            page.push_back({0, i, 0});
         const auto position = [&page](const PageColumn & column) {
             const auto found = std::find(page.begin(), page.end(), column);
             RUNTIME_CHECK(found != page.end());
@@ -664,6 +751,26 @@ private:
             auto & slots = placed->pipes.emplace_back();
             for (const auto & column : read[pipe])
                 slots.reads.push_back(position(column));
+            if (const auto & expand = pipes[pipe]->levels)
+            {
+                std::vector<PageColumn> next(live_after[pipe].begin(), live_after[pipe].end());
+                for (size_t level = 0; level < expand->count; ++level)
+                {
+                    for (const auto & column : next)
+                        if (column.from == pipe + 1)
+                            slots.levels.push_back(
+                                {BoundFlashLevelColumn::NUMBER, expand->numbers[column.index][level]});
+                        else
+                            slots.levels.push_back(
+                                {nullOn(column.source, pipe, level) ? BoundFlashLevelColumn::NULL_VALUE
+                                                                    : BoundFlashLevelColumn::INPUT,
+                                 position(below(column, pipe))});
+                    for (const auto source : placed->sources)
+                        slots.absent.push_back(nullOn(source, pipe, level));
+                }
+                page = std::move(next);
+                continue;
+            }
             const auto & projected = pipes[pipe]->outputs;
             if (!projected)
                 continue;
@@ -676,7 +783,7 @@ private:
                 }
             const size_t computed = std::count(projected->begin(), projected->end(), std::nullopt);
             for (size_t i = 0; i < computed; ++i)
-                next.emplace_back(pipe + 1, i);
+                next.push_back({pipe + 1, i, 0});
             page = std::move(next);
         }
         for (const auto & column : exported)
@@ -689,6 +796,14 @@ private:
         for (const auto * member : members())
         {
             const auto & slots = placed.pipes[pipes.size()];
+            BoundFlashLevels expand{};
+            if (const size_t count = member->levels ? member->levels->count : 0)
+                expand
+                    = {count,
+                       slots.levels.data(),
+                       slots.levels.size() / count,
+                       slots.absent.data(),
+                       placed.sources.size()};
             pipes.push_back({
                 member->plan.get(),
                 member->warning_budget ? &*member->warning_budget : nullptr,
@@ -697,6 +812,7 @@ private:
                 slots.carried.data(),
                 slots.carried.size(),
                 member->limit ? &*member->limit : nullptr,
+                expand,
             });
         }
         return pipes;
@@ -716,10 +832,13 @@ private:
         size_t) override
     {
         std::vector<ResultColumn> computed;
-        std::copy_if(results.begin(), results.end(), std::back_inserter(computed), [](const auto & column) {
-            return column.kind == ResultColumn::Kind::Computed;
-        });
-        const auto placed = placeColumns(computed);
+        std::set<size_t> sources;
+        for (const auto & column : results)
+            if (column.kind == ResultColumn::Kind::Computed)
+                computed.push_back(column);
+            else if (column.kind == ResultColumn::Kind::Host)
+                sources.insert(column.source);
+        const auto placed = placeColumns(computed, std::vector(sources.begin(), sources.end()));
         const auto pipes = fragmentPipes(*placed);
         Names folded_ids;
         folded_ids.reserve(folded.size());
@@ -747,6 +866,8 @@ private:
     Reads reads;
     std::optional<Outputs> outputs;
     std::optional<UInt64> limit;
+    std::optional<Levels> levels;
+    std::vector<Nulled> nulled; // the source n is nulled[n - 1]
     std::vector<std::shared_ptr<PhysicalBound>> folded;
     bool split_oversized_input = false;
     std::optional<BoundFlashWarningBudget> warning_budget;
@@ -1435,6 +1556,18 @@ PhysicalPlanNodePtr planScanFilter(
     return filter;
 }
 #endif
+namespace
+{
+// The audit of a query whose executors TiForth runs, or null.
+Observation * activeAudit(const Context & ctx)
+{
+    if (!registered(ctx))
+        return nullptr;
+    std::lock_guard lock(registration_mutex);
+    const auto it = registrations.find(&ctx);
+    return it == registrations.end() || !it->second.enabled ? nullptr : it->second.audit;
+}
+} // namespace
 PhysicalPlanNodePtr planLimit(
     const Context & ctx,
     const String & id,
@@ -1442,20 +1575,196 @@ PhysicalPlanNodePtr planLimit(
     const tipb::Limit & p,
     const PhysicalPlanNodePtr & child)
 {
-    if (!registered(ctx))
+    auto * audit = activeAudit(ctx);
+    if (!audit)
         return nullptr;
-    Observation * audit;
-    {
-        std::lock_guard lock(registration_mutex);
-        const auto it = registrations.find(&ctx);
-        if (it == registrations.end() || !it->second.enabled)
-            return nullptr;
-        audit = it->second.audit;
-    }
     auto physical = std::make_shared<PhysicalBound>(id, req, child, p.limit(), *audit);
 #ifdef TIFORTH_SERVER_ADAPTER
     physical->foldPredecessors(ctx);
 #endif
     return physical;
+}
+namespace
+{
+// A level as a request states it. The child's column behind a NULL follows from
+// the other levels.
+using LevelColumns = std::vector<BoundFlashLevelColumn>;
+
+template <typename... Args>
+[[noreturn]] void refuseExpand(const String & id, const std::string & format, Args &&... args)
+{ throw TiFlashException(Errors::Planner::BadRequest, "Expand {}: " + format, id, std::forward<Args>(args)...); }
+
+// The slot that `e`, the column `column` of a level, reads of a child with
+// `width` columns.
+size_t levelSlot(const String & id, size_t level, size_t column, const tipb::Expr & e, size_t width)
+{
+    const auto slot = decodeDAGInt64(e.val());
+    if (slot < 0 || static_cast<size_t>(slot) >= width)
+        refuseExpand(id, "level {}, column {}: reads column {} of {}", level, column, slot, width);
+    return static_cast<size_t>(slot);
+}
+
+PhysicalPlanNodePtr planLevels(
+    [[maybe_unused]] const Context & ctx,
+    const String & id,
+    const String & req,
+    const std::vector<LevelColumns> & levels,
+    const Names & generated_names,
+    const PhysicalPlanNodePtr & child,
+    Observation & audit)
+{
+    if (levels.empty() || levels.front().empty())
+        refuseExpand(id, "has no {}", levels.empty() ? "level" : "column");
+    const auto & schema = child->getSchema();
+    const size_t width = levels.front().size();
+    for (size_t level = 1; level < levels.size(); ++level)
+        if (levels[level].size() != width)
+            refuseExpand(id, "level {}: {} columns, not {}", level, levels[level].size(), width);
+    if (width > schema.size() + generated_names.size())
+        refuseExpand(id, "column {}: has no name", schema.size() + generated_names.size());
+
+    const Block header = passedOn(child->getSampleBlock());
+    Block result;
+    PhysicalBound::Outputs outputs;
+    PhysicalBound::Levels bound{.count = levels.size(), .nulls = {}, .numbers = {}};
+    UniqueNameGenerator names;
+    for (size_t column = 0; column < width; ++column)
+    {
+        const BoundFlashLevelColumn * known = nullptr;
+        auto & nulls = bound.nulls.emplace_back();
+        std::vector<UInt64> numbers;
+        for (size_t level = 0; level < levels.size(); ++level)
+        {
+            const auto & stated = levels[level][column];
+            nulls.push_back(stated.kind == BoundFlashLevelColumn::NULL_VALUE);
+            if (nulls.back())
+                continue;
+            if (!known)
+                known = &stated;
+            if (stated.kind != known->kind)
+                refuseExpand(id, "level {}, column {}: a number on some levels and a column on others", level, column);
+            if (stated.kind == BoundFlashLevelColumn::NUMBER)
+                numbers.push_back(stated.value);
+            else if (stated.value != known->value)
+                refuseExpand(
+                    id,
+                    "level {}, column {}: is column {}, on another level column {}",
+                    level,
+                    column,
+                    stated.value,
+                    known->value);
+        }
+        if (!known)
+            refuseExpand(id, "column {}: is NULL on every level", column);
+        const auto name = names.toUniqueName(
+            column < schema.size() ? schema[column].name : generated_names[column - schema.size()]);
+        const bool nullable = std::find(nulls.begin(), nulls.end(), true) != nulls.end();
+        if (known->kind == BoundFlashLevelColumn::NUMBER)
+        {
+            if (nullable)
+                refuseExpand(id, "column {}: a number on some levels and NULL on others", column);
+            bound.numbers.push_back(std::move(numbers));
+            outputs.emplace_back();
+            result.insert({std::make_shared<DataTypeUInt64>(), name});
+            continue;
+        }
+        outputs.emplace_back(known->value);
+        auto field = header.getByName(schema[known->value].name);
+        field.name = name;
+        if (nullable)
+            field = {makeNullable(field.type), name};
+        result.insert(std::move(field));
+    }
+    auto physical = std::make_shared<PhysicalBound>(
+        id,
+        req,
+        child,
+        std::move(result),
+        std::move(outputs),
+        std::move(bound),
+        audit);
+#ifdef TIFORTH_SERVER_ADAPTER
+    physical->foldPredecessors(ctx);
+#endif
+    return physical;
+}
+} // namespace
+PhysicalPlanNodePtr planExpand(
+    const Context & ctx,
+    const String & id,
+    const String & req,
+    const tipb::Expand & p,
+    const PhysicalPlanNodePtr & child)
+{
+    auto * audit = activeAudit(ctx);
+    if (!audit)
+        return nullptr;
+    // A level keeps the columns of its grouping set and those of no set. A
+    // number, counted from 1, names it.
+    const size_t width = child->getSchema().size();
+    std::vector<bool> grouped(width);
+    std::vector<std::vector<bool>> sets;
+    for (const auto & set : p.grouping_sets())
+    {
+        const size_t level = sets.size();
+        auto & kept = sets.emplace_back(width);
+        size_t column = 0;
+        for (const auto & exprs : set.grouping_exprs())
+            for (const auto & e : exprs.grouping_expr())
+            {
+                if (e.tp() != tipb::ColumnRef)
+                    refuseExpand(id, "level {}, grouping column {}: is not a column", level, column);
+                const auto slot = levelSlot(id, level, column++, e, width);
+                kept[slot] = grouped[slot] = true;
+            }
+    }
+    std::vector<LevelColumns> levels;
+    for (const auto & kept : sets)
+    {
+        auto & columns = levels.emplace_back();
+        for (size_t slot = 0; slot < width; ++slot)
+            columns.push_back(
+                {grouped[slot] && !kept[slot] ? BoundFlashLevelColumn::NULL_VALUE : BoundFlashLevelColumn::INPUT,
+                 slot});
+        columns.push_back({BoundFlashLevelColumn::NUMBER, levels.size()});
+    }
+    return planLevels(ctx, id, req, levels, {Expand::grouping_identifier_column_name}, child, *audit);
+}
+PhysicalPlanNodePtr planExpand(
+    const Context & ctx,
+    const String & id,
+    const String & req,
+    const tipb::Expand2 & p,
+    const PhysicalPlanNodePtr & child)
+{
+    auto * audit = activeAudit(ctx);
+    if (!audit)
+        return nullptr;
+    const size_t width = child->getSchema().size();
+    std::vector<LevelColumns> levels;
+    for (const auto & projections : p.proj_exprs())
+    {
+        const size_t level = levels.size();
+        auto & columns = levels.emplace_back();
+        for (const auto & e : projections.exprs())
+        {
+            const size_t column = columns.size();
+            // An expression of an unknown type reads as a NULL.
+            if (e.tp() == tipb::ColumnRef)
+                columns.push_back({BoundFlashLevelColumn::INPUT, levelSlot(id, level, column, e, width)});
+            else if (e.tp() == tipb::Uint64)
+                columns.push_back({BoundFlashLevelColumn::NUMBER, decodeDAGUInt64(e.val())});
+            else if (e.tp() == tipb::Null && !unknownExprId(e))
+                columns.push_back({BoundFlashLevelColumn::NULL_VALUE, 0});
+            else
+                refuseExpand(
+                    id,
+                    "level {}, column {}: is neither a column, NULL nor an unsigned number",
+                    level,
+                    column);
+        }
+    }
+    const Names names(p.generated_output_names().begin(), p.generated_output_names().end());
+    return planLevels(ctx, id, req, levels, names, child, *audit);
 }
 } // namespace DB::TiForthBound

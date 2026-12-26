@@ -58,7 +58,6 @@ const char * nativeReason(PlanType type)
     case PlanType::ExchangeSender:
     case PlanType::MockExchangeSender:
         return "F29";
-    case PlanType::Expand: return "F31";
     default:
         throw std::logic_error("missing TiFlash executor route classification");
     }

@@ -202,6 +202,22 @@ PhysicalPlanNodePtr planLimit(
     const String &,
     const tipb::Limit &,
     const PhysicalPlanNodePtr &);
+// An Expand hands on each page once for every level. In the first form a level is
+// a grouping set, in the second a list of projections. Throws for levels that
+// TiDB does not plan: a column takes a column of the child on some levels, always
+// the same one, and is NULL on the others, or it is a number on every level.
+PhysicalPlanNodePtr planExpand(
+    const Context &,
+    const String &,
+    const String &,
+    const tipb::Expand &,
+    const PhysicalPlanNodePtr &);
+PhysicalPlanNodePtr planExpand(
+    const Context &,
+    const String &,
+    const String &,
+    const tipb::Expand2 &,
+    const PhysicalPlanNodePtr &);
 using PlanPtr = std::shared_ptr<BoundFlashPlan>;
 // Which columns of the host's block a fragment takes, and where each of its
 // pipes finds the columns of its page. A column that no expression reads stays
@@ -211,10 +227,16 @@ struct FragmentColumns
     struct Slots
     {
         std::vector<size_t> reads, carried;
+        // Of an Expand, level by level: the columns of its page, and whether the
+        // level makes each of `sources` NULL.
+        std::vector<BoundFlashLevelColumn> levels;
+        std::vector<uint8_t> absent;
     };
     Names input_names;
     std::vector<Slots> pipes;
     std::vector<size_t> exports;
+    // The sources of the columns that stay with the host (ResultColumn::source).
+    std::vector<size_t> sources;
 };
 using FragmentColumnsPtr = std::shared_ptr<const FragmentColumns>;
 // Where a column of a fragment's result comes from.
@@ -229,6 +251,9 @@ struct ResultColumn
     Kind kind;
     String host;
     size_t pipe = 0, index = 0;
+    // Columns with the same source are NULL in the same rows because of an
+    // Expand. An Expand never makes the columns of source 0 NULL.
+    size_t source = 0;
 };
 struct ExpressionInput
 {

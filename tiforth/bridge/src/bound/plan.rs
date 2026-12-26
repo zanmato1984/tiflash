@@ -408,6 +408,7 @@ pub unsafe fn bind(
 #[cfg(test)]
 mod tests {
     use super::super::columns::Composition;
+    use super::super::expand::{LevelColumn as Level, NativeLevels};
     use super::*;
     use arrow_schema::DataType;
     use tiforth_host_binding::ScalarSig as S;
@@ -739,6 +740,212 @@ mod tests {
         }
     }
 
+    /// `x`, which a Selection takes as its condition.
+    fn is_true(flags: i32) -> Plan {
+        let field = bigint(flags);
+        let nodes = [node(field, COLUMN, 0, S::UNSPECIFIED, &[])];
+        unsafe { bind(&[field], &nodes, &[0], true, &dag()) }.unwrap()
+    }
+
+    fn expand(levels: &NativeLevels) -> stream::Member<'_> {
+        stream::Member::Expand(unsafe { levels.get() }.unwrap().unwrap())
+    }
+
+    /// The total and the two keys `k` and `x + 1`. Each level is a page of its
+    /// own, a Selection above reads a key or the id of each, and the host
+    /// receives every column.
+    #[test]
+    fn an_expand_hands_on_one_page_for_each_level() {
+        const NOT_NULL: i32 = 1;
+        let (plan, by_key, by_id) = (plus_one(), is_true(0), is_true(UNSIGNED | NOT_NULL));
+        let member = |plan, inputs, carried| {
+            stream::Member::Expression(stream::PlannedPipe {
+                plan,
+                budget: None,
+                inputs,
+                carried,
+            })
+        };
+        let levels = [
+            [Level::null(0), Level::null(1), Level::number(0)],
+            [Level::input(0), Level::null(1), Level::number(1)],
+            [Level::input(0), Level::input(1), Level::number(u64::MAX)],
+        ]
+        .concat();
+        let levels = NativeLevels::new(3, &levels);
+        let keys = [1_i64, 0, 3, 7];
+        let nulls = [0, 0, 0, 1];
+        let values = [10_i64, 20, 30, 40];
+        let columns = [
+            crate::arrays::testing::bigints(&keys, Some(&nulls)),
+            crate::arrays::testing::bigints(&values, None),
+        ];
+        let page = |k: &[Option<i128>], x: &[Option<i128>], id: u64| {
+            let ids = vec![Some(i128::from(id)); k.len()];
+            [(0, written(k)), (0, written(x)), (1, written(&ids))]
+        };
+        let (keys, sums) = (
+            [Some(1), Some(0), Some(3), None],
+            [Some(11), Some(21), Some(31), Some(41)],
+        );
+        let (kept, kept_sums) = ([Some(1), Some(3)], [Some(11), Some(31)]);
+        for (above, reads, expected) in [
+            (
+                &by_id,
+                2,
+                [page(&keys, &[None; 4], 1), page(&keys, &sums, u64::MAX)],
+            ),
+            (
+                &by_key,
+                0,
+                [
+                    page(&kept, &[None; 2], 1),
+                    page(&kept, &kept_sums, u64::MAX),
+                ],
+            ),
+        ] {
+            let members = [
+                member(&plan, &[1], &[0]),
+                expand(&levels),
+                member(above, &[reads], &[]),
+                // Reads `k`, so the host sends it.
+                member(&plan, &[0], &[0, 1, 2]),
+            ];
+            let (output, conditions, failure) =
+                stream::execute_fragment_written(&members, &columns, values.len());
+            assert!(conditions.is_empty() && failure.is_none(), "{failure:?}");
+            let output: Vec<_> = output.chunks(4).map(|page| page[..3].to_vec()).collect();
+            assert_eq!(output, expected);
+        }
+    }
+
+    /// TiFlash keeps two keys and a column that no level makes NULL, each a
+    /// source. A Selection below or above reads `x` or the id.
+    #[test]
+    fn a_level_names_no_row_of_the_columns_it_makes_null() {
+        const NOT_NULL: i32 = 1;
+        let (by_value, by_id) = (is_true(0), is_true(UNSIGNED | NOT_NULL));
+        let filter = |plan, inputs| {
+            stream::Member::Expression(stream::PlannedPipe {
+                plan,
+                budget: None,
+                inputs,
+                carried: &[],
+            })
+        };
+        let (on_value, on_id) = (filter(&by_value, &[0]), filter(&by_id, &[1]));
+        let columns: Vec<_> = (0..3)
+            .flat_map(|id| [Level::input(0), Level::number(id)])
+            .collect();
+        // The first level makes sources 0 and 1 NULL, the second source 1.
+        let absent = [1, 1, 0, 0, 1, 0, 0, 0, 0];
+        let levels = NativeLevels::new(3, &columns).with_absent(&absent);
+        let expand = expand(&levels);
+        let values = [1_i64, 0, 3, 7, 0];
+        let input = [crate::arrays::testing::bigints(&values, None)];
+        let run = |members: &[stream::Member<'_>], nullable: &[bool]| {
+            stream::host_pages(members, &input, values.len(), nullable)
+        };
+        let kept = vec![Some(0), Some(2), Some(3)];
+        let none = vec![None; kept.len()];
+        let pages = [
+            [none.clone(), none.clone(), kept.clone()],
+            [kept.clone(), none, kept.clone()],
+            [kept.clone(), kept.clone(), kept],
+        ];
+        let nullable = [true, true, false];
+        for (members, pages) in [
+            (vec![on_value, expand], &pages[..]),
+            (vec![expand, on_value], &pages[..]),
+            (vec![on_value, expand, on_id], &pages[1..]),
+        ] {
+            assert_eq!(run(&members, &nullable).unwrap(), pages);
+        }
+        for (nullable, text) in [
+            (
+                &[true, false, false][..],
+                "level 0, host source 1: is NULL, but the host declares it NOT NULL",
+            ),
+            (&[true][..], "TiFlash levels of other host columns"),
+        ] {
+            assert_eq!(run(&[expand], nullable).unwrap_err().text, text);
+        }
+    }
+
+    /// `x + 1` overflows on a level that keeps `x`. The pages before it have
+    /// left. A LIMIT that they satisfy settles the error, and a LIMIT cuts
+    /// inside any level.
+    #[test]
+    fn a_row_fails_on_the_level_that_has_its_value() {
+        let plan = plus_one();
+        let expression = stream::Member::Expression(stream::PlannedPipe::over_whole_page(&plan));
+        let levels = [Level::null(0), Level::input(0)];
+        let levels = NativeLevels::new(2, &levels);
+        let values = [1_i64, i64::MAX];
+        let columns = [crate::arrays::testing::bigints(&values, None)];
+        let run = |members: &[stream::Member<'_>]| {
+            let (output, conditions, _) =
+                stream::execute_fragment_written(members, &columns, values.len());
+            let output: Vec<_> = output.into_iter().map(|(_, page)| page).collect();
+            (output, conditions.first().map(|&(_, code, ..)| code))
+        };
+        let total = written(&[None, None]);
+        let all = vec![total.clone(), written(&[Some(2)])];
+        assert_eq!(
+            run(&[expand(&levels), expression]),
+            (all.clone(), Some(1690))
+        );
+        for (limit, pages, code) in [
+            (1, vec![written(&[None])], None),
+            (2, vec![total], None),
+            (3, all.clone(), None),
+            (4, all, Some(1690)),
+        ] {
+            let members = [expand(&levels), expression, stream::Member::Limit(limit)];
+            assert_eq!(run(&members), (pages, code), "LIMIT {limit}");
+        }
+    }
+
+    /// The core's working DECIMAL passes an Expand between two Projections:
+    /// its NULL has the same storage.
+    #[test]
+    fn a_working_decimal_passes_an_expand() {
+        let source = FieldType {
+            collate: -63,
+            ..bigint(0)
+        };
+        let target = decimal(20, 0, 128);
+        let cast = [
+            node(source, COLUMN, 0, S::UNSPECIFIED, &[]),
+            node(target, CALL, 0, S::CAST_INT_AS_DECIMAL, &[0]),
+        ];
+        let square = [
+            node(target, COLUMN, 0, S::UNSPECIFIED, &[]),
+            node(decimal(40, 0, 128), CALL, 0, S::MULTIPLY_DECIMAL, &[0, 0]),
+        ];
+        let below = unsafe { bind(&[source], &cast, &[1], false, &dag()) }.unwrap();
+        assert_eq!(below.outputs[0].1.physical_layout(), WORDS);
+        let above = unsafe { bind(&[target], &square, &[1], false, &dag()) }.unwrap();
+        let levels = [Level::null(0), Level::input(0)];
+        let levels = NativeLevels::new(2, &levels);
+        let member = |plan| stream::Member::Expression(stream::PlannedPipe::over_whole_page(plan));
+        let values = [3_i64, -7];
+        let columns = [crate::arrays::testing::bigints(&values, None)];
+        let (output, _, failure) = stream::execute_fragment_written(
+            &[member(&below), expand(&levels), member(&above)],
+            &columns,
+            values.len(),
+        );
+        assert!(failure.is_none(), "{failure:?}");
+        assert_eq!(
+            output,
+            [
+                (14, written(&[None, None])),
+                (14, written(&[Some(9), Some(49)])),
+            ]
+        );
+    }
+
     /// The host asks for no column it has: a Selection reports the rows it
     /// kept, by position in the host's block.
     #[test]
@@ -784,6 +991,18 @@ mod tests {
         let member = stream::Member::Expression(stream::PlannedPipe::over_whole_page(&plan));
         let unread = Composition::new(2, &[member]).unwrap();
         assert_eq!(unread.import().err().unwrap().origin, b"tiforth_protocol\0");
+        for (count, columns) in [
+            (1, vec![Level::input(2)]),
+            (1, vec![Level::null(2)]),
+            // One declaration holds for a column on every level.
+            (2, vec![Level::input(0), Level::input(1)]),
+            (2, vec![Level::input(0), Level::null(1)]),
+            (2, vec![Level::number(0), Level::input(0)]),
+        ] {
+            let levels = NativeLevels::new(count, &columns);
+            let failure = Composition::new(2, &[expand(&levels)]).err().unwrap();
+            assert_eq!(failure.origin, b"tiforth_protocol\0");
+        }
     }
 
     #[test]

@@ -26,17 +26,19 @@ bool bit(const uint8_t * p, size_t n)
 { return p[n / 8] & (1 << (n % 8)); }
 using RunPtr = std::shared_ptr<BoundFlashRun>;
 
-// The columns of a fragment's result that stay with the host. They take the same
-// rows of the source's blocks, so they are one source.
+// The columns of a fragment's result that stay with the host and are of one
+// source: they take the same rows of the input blocks. Only an Expand makes more
+// than one source, and a column of the blocks can then be in several.
 class HostColumns
 {
 public:
-    HostColumns(const Block & result, const std::vector<ResultColumn> & sources, const Names & read)
+    HostColumns(const Block & result, const std::vector<ResultColumn> & sources, size_t source, const Names & read)
+        : nulled(source != 0)
     {
         auto types = std::make_shared<DataTypes>();
         for (size_t slot = 0; slot < sources.size(); ++slot)
         {
-            if (sources[slot].kind != ResultColumn::Kind::Host)
+            if (sources[slot].kind != ResultColumn::Kind::Host || sources[slot].source != source)
                 continue;
             const auto & name = sources[slot].host;
             const auto known = std::find(names.begin(), names.end(), name);
@@ -53,8 +55,9 @@ public:
         }
         column_types = std::move(types);
     }
-    bool empty() const { return names.empty(); }
     const HostTypes & types() const { return column_types; }
+    // The source as TiForth takes it.
+    BoundFlashSource make() const { return makeSource(column_types, nulled); }
 
     // Those of `block`, for TiForth.
     BoundFlashChunks share(const Block & block) const
@@ -82,7 +85,8 @@ public:
     }
 
 private:
-    Names names; // of the source's block
+    bool nulled; // an Expand leaves rows out
+    Names names; // of the input block
     HostTypes column_types; // of the result
     Columns no_rows;
     // TiForth reads the values of this column where the block has them.
@@ -90,6 +94,28 @@ private:
     // Each result column that is one of them, and which.
     std::vector<std::pair<size_t, size_t>> places;
 };
+using HostSources = std::vector<HostColumns>;
+
+// What `make` gives for each source, for TiForth to own. If it throws for one,
+// `drop` takes back the others.
+template <typename T, typename Make, typename Drop>
+std::vector<T> forEachSource(const HostSources & sources, Make && make, Drop && drop)
+{
+    std::vector<T> made;
+    made.reserve(sources.size());
+    try
+    {
+        for (const auto & source : sources)
+            made.push_back(make(source));
+    }
+    catch (...)
+    {
+        for (const auto & one : made)
+            drop(one);
+        throw;
+    }
+    return made;
+}
 
 #ifndef TIFORTH_SERVER_ADAPTER
 // Keep a named capture point for the classic fixture's binary inventory.
@@ -118,7 +144,7 @@ public:
         const FragmentColumnsPtr & columns_,
         const Block & result_,
         const std::vector<ResultColumn> & sources_,
-        const std::shared_ptr<const HostColumns> & host_,
+        const std::shared_ptr<const HostSources> & host_,
         bool split_oversized_input_,
         Observation & audit_,
         const String & executor_id,
@@ -138,6 +164,7 @@ public:
         , account(
               std::make_shared<TiForthBlocks::Account>(
                   TiForthBlocks::Account{exec.getMemoryTracker(), audit.memory, {}}))
+        , gathered(host->size())
     {
         boundary = boundaryLane(ctx, executor_id, getName(), lane, log);
         if (boundary)
@@ -224,7 +251,8 @@ private:
     void expectPage()
     {
         page_rows = 0;
-        gathered.clear();
+        for (auto & page : gathered)
+            page.clear();
         output.clear();
         for (const auto slot : computed)
             output.push_back(result.getByPosition(slot).type->createColumn());
@@ -250,9 +278,12 @@ private:
         placed.reserve(sources.size());
         for (const auto & column : result)
             placed.emplace_back(nullptr, column.type, column.name);
-        host->place(gathered, placed);
-        // Whoever takes the block may write to a column that nobody else holds.
-        gathered.clear();
+        for (size_t source = 0; source < host->size(); ++source)
+        {
+            (*host)[source].place(gathered[source], placed);
+            // Whoever takes the block may write to a column that nobody else holds.
+            gathered[source].clear();
+        }
         size_t written = 0;
         for (size_t slot = 0; slot < sources.size(); ++slot)
         {
@@ -334,14 +365,15 @@ private:
         auto owner = std::make_unique<NativePage>();
         owner->block = std::move(block);
         const auto page = owner->describe(columns->input_names, {}, nullptr, lane);
-        BoundFlashChunks chunk{};
-        if (!host->empty())
-            chunk = host->share(owner->block);
+        const auto chunks = forEachSource<BoundFlashChunks>(
+            *host,
+            [&](const auto & source) { return source.share(owner->block); },
+            [](const auto & chunk) { chunk.release(chunk.chunks); });
         owner.release();
         audit.source_rows += page.rows;
         if (lane)
             lane->beforeImport();
-        const int rc = tiflash_push_plan(run.get(), task_id, &page, &chunk, failure.receiver());
+        const int rc = tiflash_push_plan(run.get(), task_id, &page, chunks.data(), failure.receiver());
         if (lane)
             lane->imported(arrived);
         return rc;
@@ -443,8 +475,8 @@ private:
             if (self.boundary)
                 self.boundary->written(native_bytes() - before, rows);
             const UInt64 since = self.boundary ? self.boundary->now() : 0;
-            if (!self.host->empty())
-                self.gathered = gather(self.host->types(), *host_rows);
+            for (size_t source = 0; source < self.host->size(); ++source)
+                self.gathered[source] = gather((*self.host)[source].types(), host_rows[source]);
             if (self.boundary)
                 self.boundary->filtered(since);
             return 0;
@@ -497,7 +529,7 @@ private:
     Block result;
     std::vector<ResultColumn> sources; // of `result`
     ColumnNumbers computed; // the columns of `result` that TiForth writes
-    std::shared_ptr<const HostColumns> host; // the ones it only names the rows of
+    std::shared_ptr<const HostSources> host; // the ones it only names the rows of
     bool split_oversized_input;
     Block pending;
     size_t next_row = 0;
@@ -511,7 +543,7 @@ private:
     // The page of the current call.
     size_t page_rows = 0;
     MutableColumns output; // of `computed`
-    Columns gathered; // of `host`
+    std::vector<Columns> gathered; // of each source of `host`
     std::exception_ptr callback_error;
     Failure failure;
 };
@@ -536,7 +568,10 @@ void install(
 
     const auto receipt = fragmentBoundaryReceipt(ctx, executor_id, req);
     TiForthBlocks::require(sources.size() == result.columns(), "a fragment result column has no source");
-    const auto host = std::make_shared<const HostColumns>(result, sources, columns->input_names);
+    const auto host = std::make_shared<HostSources>();
+    host->reserve(columns->sources.size());
+    for (const auto source : columns->sources)
+        host->emplace_back(result, sources, source, columns->input_names);
     std::vector<std::unique_ptr<Transform>> transforms;
     transforms.reserve(concurrency);
     for (size_t lane = 0; lane < concurrency; ++lane)
@@ -558,14 +593,15 @@ void install(
 
     std::vector<BoundFlashLane> lanes;
     lanes.reserve(concurrency);
-    // No operator of these fragments leaves rows of the source out.
-    BoundFlashSource source{};
+    std::vector<BoundFlashSource> host_sources;
     try
     {
         for (const auto & transform : transforms)
             lanes.push_back(transform->exportLane());
-        if (!host->empty())
-            source = makeSource(host->types(), false);
+        host_sources = forEachSource<BoundFlashSource>(
+            *host,
+            [](const auto & source) { return source.make(); },
+            [](const auto & source) { source.drop(source.columns); });
     }
     catch (...)
     {
@@ -582,8 +618,8 @@ void install(
             {columns->input_names.size(),
              columns->exports.data(),
              columns->exports.size(),
-             &source,
-             host->empty() ? size_t(0) : size_t(1)},
+             host_sources.data(),
+             host_sources.size()},
             lanes.data(),
             lanes.size(),
             failure.receiver()),

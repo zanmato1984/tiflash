@@ -252,6 +252,10 @@ impl Sources {
         self.0.len()
     }
 
+    pub fn columns(&self) -> &[Arc<dyn HostColumns>] {
+        &self.0
+    }
+
     /// Takes the chunk of each source at `chunks`, which come with a block of
     /// `rows` rows.
     pub unsafe fn take_page(
@@ -274,7 +278,8 @@ impl Sources {
     }
 }
 
-/// A host that keeps one column of numbers, behind the functions TiFlash gives.
+/// A host that keeps a column of numbers for each of its sources, behind the
+/// functions TiFlash gives.
 #[cfg(test)]
 pub(crate) mod testing {
     use super::*;
@@ -295,23 +300,28 @@ pub(crate) mod testing {
     }
 
     impl Host {
-        /// A fragment with one source.
-        pub(crate) fn sources(&self, nullable: bool) -> Sources {
-            let source = ManuallyDrop::new(Source {
+        /// A source for each entry, `nullable` or not.
+        pub(crate) fn sources(&self, nullable: &[bool]) -> Sources {
+            let source = |&nullable| Source {
                 columns: Box::into_raw(Box::new(self.0.clone())).cast(),
                 nullable,
                 drop: drop_columns,
                 list,
                 gather,
-            });
-            unsafe { Sources::take(&*source, 1) }
+            };
+            let sources = nullable.iter().map(source).map(ManuallyDrop::new);
+            let sources: Vec<_> = sources.collect();
+            unsafe { Sources::take(sources.as_ptr().cast(), sources.len()) }
         }
 
-        /// The host's rows of a block with the column `values`.
-        pub(crate) fn page(&self, sources: &Sources, values: Numbers) -> HostPage {
-            let rows = values.len();
-            let chunk = ManuallyDrop::new(keep(self.0.clone(), vec![values], 8 * rows));
-            unsafe { sources.take_page(&*chunk, rows) }.unwrap()
+        /// The host's rows of a block with the column `values` of each source.
+        pub(crate) fn page(&self, sources: &Sources, values: Vec<Numbers>) -> HostPage {
+            assert_eq!(values.len(), sources.len());
+            let rows = values[0].len();
+            let chunk = |values| keep(self.0.clone(), vec![values], 8 * rows);
+            let chunks = values.into_iter().map(chunk).map(ManuallyDrop::new);
+            let chunks: Vec<_> = chunks.collect();
+            unsafe { sources.take_page(chunks.as_ptr().cast(), rows) }.unwrap()
         }
 
         /// How many sources and chunks TiForth holds.
@@ -427,9 +437,9 @@ mod tests {
     #[test]
     fn every_form_of_rows_reaches_the_host() {
         let host = Host::default();
-        let sources = host.sources(true);
-        let first = host.page(&sources, some(&[10, 11, 12]));
-        let second = host.page(&sources, some(&[20, 21]));
+        let sources = host.sources(&[true]);
+        let first = host.page(&sources, vec![some(&[10, 11, 12])]);
+        let second = host.page(&sources, vec![some(&[20, 21])]);
         let columns = first.sources()[0].columns().clone();
         let parts = [&first, &second].map(|page| page.sources()[0].chunks().clone());
         let list = columns.list(&parts).unwrap();
@@ -483,9 +493,9 @@ mod tests {
     #[test]
     fn a_host_says_why_it_gives_no_rows() {
         let host = Host::default();
-        let sources = host.sources(false);
+        let sources = host.sources(&[false]);
         let gather = |value| {
-            let page = host.page(&sources, some(&[7, value]));
+            let page = host.page(&sources, vec![some(&[7, value])]);
             let rows = &page.sources()[0];
             rows.columns().gather(rows).err().unwrap()
         };

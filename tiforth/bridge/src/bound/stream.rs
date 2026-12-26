@@ -3,6 +3,7 @@
 use super::{
     Failure, arrays,
     columns::{self, Composition, HostField},
+    expand::Levels,
     memory::FlashMemory,
     plan::Plan,
 };
@@ -10,7 +11,7 @@ use crate::boundary::Boundary;
 #[cfg(test)]
 use crate::host_rows::testing;
 use crate::host_rows::{PageRows, Rows, Sources};
-use arrow_schema::{ArrowError, Field, Schema, SchemaRef};
+use arrow_schema::{ArrowError, Field, FieldRef, Schema, SchemaRef};
 use broken_pipeline::{
     OpOutput, PipeOperator, Pipeline, PipelineChannel, PipelineTypes, SharedPipeOp, SinkOperator,
     SourceOperator, Task, TaskContext, TaskStatus, compile,
@@ -687,6 +688,18 @@ impl<'a> PlannedPipe<'a> {
             self.carried.len() + self.plan.outputs.len()
         }
     }
+
+    /// The fields of the page handed on for a page of the fields `page`.
+    fn fields_after(&self, page: Vec<FieldRef>) -> Result<Vec<FieldRef>, Failure> {
+        if self.plan.prepared.filters() {
+            return Ok(page);
+        }
+        let mut fields = (self.carried.iter())
+            .map(|&column| columns::slot(&page, column))
+            .collect::<Result<Vec<_>, _>>()?;
+        fields.extend(self.plan.result_schema()?.fields().iter().cloned());
+        Ok(fields)
+    }
 }
 
 /// One TiFlash executor of a streaming fragment, from its source upward.
@@ -695,6 +708,7 @@ pub(super) enum Member<'a> {
     Expression(PlannedPipe<'a>),
     /// The rows all lanes of the run may pass together.
     Limit(u64),
+    Expand(Levels<'a>),
 }
 
 struct PrefixPipe<T: PipelineTypes, O> {
@@ -755,8 +769,16 @@ where
         .iter()
         .enumerate()
         .map(|(index, member)| {
-            let Member::Expression(planned) = *member else {
-                return Err(Failure::protocol("a LIMIT ahead of a TiFlash aggregation"));
+            let planned = match *member {
+                Member::Expression(planned) => planned,
+                Member::Limit(_) => {
+                    return Err(Failure::protocol("a LIMIT ahead of a TiFlash aggregation"));
+                }
+                Member::Expand(_) => {
+                    return Err(Failure::protocol(
+                        "an Expand ahead of a TiFlash aggregation",
+                    ));
+                }
             };
             let mut config = ExpressionConfig::default()
                 .context(planned.plan.prepared.statement.clone())
@@ -791,6 +813,7 @@ impl Run {
         }
         let composition = Composition::new(width, members)?;
         let (schema, fsp) = composition.import()?;
+        let mut page = schema.fields().to_vec();
         let columns = Exchange {
             schema,
             fsp,
@@ -805,7 +828,6 @@ impl Run {
         let memory = HostMemory::new(lane_memory.clone());
         let mut pipes = Vec::with_capacity(members.len());
         let mut limits = Vec::new();
-        let mut width = width;
         for (index, &member) in members.iter().enumerate() {
             let planned = match member {
                 Member::Expression(planned) => planned,
@@ -813,6 +835,12 @@ impl Run {
                     let limit = Arc::new(Limit::new(0, rows));
                     limits.push(PlacedLimit(index, limit.clone()));
                     pipes.push(limit as SharedPipeOp<TiForthTypes>);
+                    continue;
+                }
+                Member::Expand(levels) => {
+                    let expand = levels.pipe(page, columns.sources.columns(), host_lanes.len())?;
+                    page = expand.output_schema().fields().to_vec();
+                    pipes.push(Arc::new(expand));
                     continue;
                 }
             };
@@ -831,13 +859,13 @@ impl Run {
             }
             pipes.push(expression_pipe(
                 planned,
-                width,
+                page.len(),
                 memory.clone(),
                 config,
                 host_lanes.len(),
             )?);
             lane_memory.check_protocol()?;
-            width = planned.width_after(width);
+            page = planned.fields_after(page)?;
         }
         let run = Self::assemble(pipes, limits, columns, memory, host_lanes);
         lane_memory.check_protocol()?;
@@ -1181,6 +1209,25 @@ pub(super) fn kept_rows(
     columns: &[arrays::Column],
     rows: usize,
 ) -> Result<Vec<usize>, Failure> {
+    let pages = host_pages(members, columns, rows, &[false])?;
+    let kept = pages.into_iter().flatten().flatten();
+    Ok(kept.map(|row| row.unwrap() as usize).collect())
+}
+
+/// The pages that `members` hand on for one native page, for a host that keeps
+/// every column. It has a source for each entry of `nullable`. A page has the
+/// positions of its rows for each source, or NULL where a level has no row.
+#[cfg(test)]
+pub(super) fn host_pages(
+    members: &[Member<'_>],
+    columns: &[arrays::Column],
+    rows: usize,
+    nullable: &[bool],
+) -> Result<Vec<Vec<testing::Numbers>>, Failure> {
+    struct Received {
+        sources: usize,
+        pages: Vec<Vec<testing::Numbers>>,
+    }
     unsafe extern "C" fn write(
         state: *mut c_void,
         _: *const arrays::Output,
@@ -1188,13 +1235,19 @@ pub(super) fn kept_rows(
         rows: usize,
         sources: *const Rows,
     ) -> i32 {
-        let kept = unsafe { testing::numbers(&*sources) };
-        assert_eq!((width, kept.len()), (0, rows));
-        let received = unsafe { &mut *state.cast::<Vec<usize>>() };
-        received.extend(kept.iter().map(|row| row.unwrap() as usize));
+        let received = unsafe { &mut *state.cast::<Received>() };
+        let page: Vec<_> = (0..received.sources)
+            .map(|source| unsafe { testing::numbers(&*sources.add(source)) })
+            .collect();
+        assert_eq!(width, 0);
+        assert!(page.iter().all(|source| source.len() == rows));
+        received.pages.push(page);
         0
     }
-    let mut received = Vec::new();
+    let mut received = Received {
+        sources: nullable.len(),
+        pages: Vec::new(),
+    };
     let sink = Sink {
         state: std::ptr::from_mut(&mut received).cast(),
         write,
@@ -1205,15 +1258,17 @@ pub(super) fn kept_rows(
         sink,
     };
     let host = testing::Host::default();
-    let run = Run::start_fragment(members, columns.len(), &[], host.sources(false), vec![lane])?;
-    let positions = host.page(run.sources(), (0..rows as i64).map(Some).collect());
+    let sources = host.sources(nullable);
+    let run = Run::start_fragment(members, columns.len(), &[], sources, vec![lane])?;
+    let positions: testing::Numbers = (0..rows as i64).map(Some).collect();
+    let positions = host.page(run.sources(), vec![positions; nullable.len()]);
     run.offer_all_pages(0, Some((arrays::native::page(columns, rows), positions)))?;
-    // The chunk goes with the last rows of its block.
+    // The chunks go with the last rows of their block.
     assert_eq!(host.held(), run.sources().len());
     run.offer_all_pages(0, None)?;
     drop(run);
     assert_eq!(host.held(), 0);
-    Ok(received)
+    Ok(received.pages)
 }
 
 #[cfg(test)]
@@ -1839,7 +1894,7 @@ mod tests {
             &[Member::Limit(7), Member::Limit(9)],
             0,
             &[],
-            host.sources(false),
+            host.sources(&[false]),
             lanes
                 .iter_mut()
                 .map(|passed| HostLane {
@@ -1855,7 +1910,7 @@ mod tests {
         .unwrap();
         let offer = |lane, values: std::ops::Range<i64>| {
             let page = arrays::native::page(&[], values.clone().count());
-            let kept = host.page(run.sources(), numbers(values));
+            let kept = host.page(run.sources(), vec![numbers(values)]);
             run.offer(lane, Some((page, kept))).unwrap();
         };
         offer(0, 10..14);
@@ -1934,7 +1989,7 @@ mod tests {
     ) -> Run {
         let schema = Arc::new(Schema::new(vec![Field::new("0", DataType::Int64, true)]));
         let columns = Exchange {
-            sources: host.sources(false),
+            sources: host.sources(&[false]),
             ..one_column(schema)
         };
         let lane = HostLane {
@@ -1953,7 +2008,7 @@ mod tests {
         let values = vec![0; kept.len()];
         let columns = [arrays::testing::bigints(&values, None)];
         let page = arrays::testing::page(&columns, kept.len());
-        let kept = host.page(run.sources(), numbers(kept.iter().copied()));
+        let kept = host.page(run.sources(), vec![numbers(kept.iter().copied())]);
         run.offer(0, Some((page, kept)))
     }
 

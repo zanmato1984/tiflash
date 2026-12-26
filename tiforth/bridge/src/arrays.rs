@@ -1017,7 +1017,7 @@ pub(crate) mod native {
     }
 
     /// The written coefficients or integers of one result, by its kind:
-    /// Int64 (0), Decimal128 (13) or Decimal256 (14).
+    /// Int64 (0), UInt64 (1), Decimal128 (13) or Decimal256 (14).
     ///
     /// # Safety
     /// `output` describes `rows` values the host has not released.
@@ -1034,6 +1034,7 @@ pub(crate) mod native {
                 valid(row).then(|| unsafe {
                     match output.kind {
                         0 => i256::from_i128(i128::from(*output.values.cast::<i64>().add(row))),
+                        1 => i256::from_i128(i128::from(*output.values.cast::<u64>().add(row))),
                         13 => i256::from_i128(*output.values.cast::<i128>().add(row)),
                         14 => *output.values.cast::<i256>().add(row),
                         kind => panic!("unexpected result kind {kind}"),
