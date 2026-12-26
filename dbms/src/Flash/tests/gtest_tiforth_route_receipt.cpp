@@ -255,6 +255,15 @@ public:
         return records;
     }
 
+    /// Every executor of the request ran in TiForth or belongs to the host. The
+    /// final projection TiFlash adds for its client stays native (F04).
+    static void expectNoNativeExecutor(const std::vector<String> & lines)
+    {
+        for (const auto & [id, record] : byPlan(lines))
+            if (!id.ends_with(":final_projection"))
+                EXPECT_NE(record->getValue<String>("engine"), "native") << id;
+    }
+
     /// `projection_opens` defaults to one open per input stream. A native
     /// Projection whose actions are empty adds no operator and so records no
     /// open: see the DECIMAL SUM case.
@@ -815,8 +824,7 @@ try
         const auto off = runArm(request, false, true);
         const auto on = runArm(request, true, true);
         ASSERT_COLUMNS_EQ_R(off.result, on.result);
-        for (const auto & [id, record] : byPlan(on.records))
-            EXPECT_NE(record->getValue<String>("engine"), "native") << id;
+        expectNoNativeExecutor(on.records);
         UInt64 borrowed = 0, converted = 0, results = 0;
         for (const auto & line : on.boundaries)
         {
@@ -854,8 +862,7 @@ try
         const auto off = runArm(request, false, true);
         const auto on = runArm(request, true, true);
         EXPECT_TRUE(columnsEqual(off.result, on.result, /*_restrict=*/false));
-        for (const auto & [id, record] : byPlan(on.records))
-            EXPECT_NE(record->getValue<String>("engine"), "native") << id;
+        expectNoNativeExecutor(on.records);
         UInt64 bytes = 0;
         for (const auto & line : on.boundaries)
         {
@@ -1030,15 +1037,19 @@ try
                 const auto off = runArm(request, false, true, lanes);
                 const auto on = runArm(request, true, true, lanes);
                 ASSERT_COLUMNS_EQ_UR(off.result, on.result);
-                EXPECT_EQ(on.rows, off.rows);
+                // DAGStorageInterpreter reports the scan and its Filter apart.
+                // The mock scan reports only the rows its own Filter kept.
+                const auto scan_id = filter.selection().child().executor_id();
+                auto expected_rows = off.rows;
+                expected_rows[filter.executor_id()] = off.rows.at(scan_id);
+                expected_rows[scan_id] = 8;
+                EXPECT_EQ(on.rows, expected_rows);
                 const auto routes = byPlan(on.records);
                 const auto & record = routes.at(filter.executor_id());
                 EXPECT_EQ(record->getValue<String>("engine"), "tiforth");
                 EXPECT_FALSE(record->has("reason"));
                 EXPECT_EQ(record->optValue<String>("folded_into", ""), root == filter.executor_id() ? "" : root);
-                EXPECT_EQ(
-                    routes.at(filter.selection().child().executor_id())->getValue<String>("engine"),
-                    "host");
+                EXPECT_EQ(routes.at(scan_id)->getValue<String>("engine"), "host");
                 const auto native = byPlan(off.records).at(filter.executor_id());
                 EXPECT_EQ(native->getValue<String>("engine"), "native");
                 EXPECT_EQ(native->getValue<String>("reason"), "switch_off");
@@ -1323,12 +1334,12 @@ try
         context.context->setSetting("tiforth_enabled", Field(was_enabled));
         context.context->setSetting("tiforth_route_receipt", Field(was_receipt));
     });
-    const auto declare = [](tipb::Expr & expr, int precision) {
+    const auto declare = [](tipb::Expr & expr, int precision, int scale = 2) {
         auto & type = *expr.mutable_field_type();
         type.set_tp(TiDB::TypeNewDecimal);
         type.set_flag(0);
         type.set_flen(precision);
-        type.set_decimal(2);
+        type.set_decimal(scale);
     };
     const auto check = [&]<typename T>(int precision, UInt32 stored_precision) {
         SCOPED_TRACE(precision);
@@ -1353,9 +1364,10 @@ try
         const auto scan = [&] {
             return context.scan("test_db", table);
         };
-        const auto sum = scan().project({plusDecimal(col("d"), col("e"))}).build(context);
-        auto & plus = *sum->mutable_root_executor()->mutable_projection()->mutable_exprs(0);
-        declare(plus, precision + 1);
+        const auto product = scan().project({plusDecimal(col("d"), col("e"))}).build(context);
+        auto & multiply = *product->mutable_root_executor()->mutable_projection()->mutable_exprs(0);
+        multiply.set_sig(tipb::ScalarFuncSig::MultiplyDecimal);
+        declare(multiply, 2 * precision, 4);
         const auto compared = likeTiDB(scan().filter(gt(col("d"), col("e"))).build(context));
         auto & greater = *compared->mutable_root_executor()->mutable_selection()->mutable_conditions(0);
         greater.set_sig(tipb::ScalarFuncSig::GTDecimal);
@@ -1363,11 +1375,11 @@ try
         auto & call = *total->mutable_root_executor()->mutable_aggregation()->mutable_agg_func(0);
         call.set_aggfuncmode(tipb::AggFunctionMode::CompleteMode);
         declare(call, 65);
-        for (auto * expr : {&plus, &greater, &call})
+        for (auto * expr : {&multiply, &greater, &call})
             for (auto & argument : *expr->mutable_children())
                 declare(argument, precision);
         for (const auto & [name, request] :
-             std::map<String, std::shared_ptr<tipb::DAGRequest>>{{"+", sum}, {">", compared}, {"SUM", total}})
+             std::map<String, std::shared_ptr<tipb::DAGRequest>>{{"*", product}, {">", compared}, {"SUM", total}})
         {
             SCOPED_TRACE(name);
             auto * executor = request->mutable_root_executor();
@@ -1382,8 +1394,7 @@ try
             const auto off = runArm(request, false, true);
             const auto on = runArm(request, true, true);
             ASSERT_COLUMNS_EQ_R(off.result, on.result);
-            for (const auto & [id, record] : byPlan(on.records))
-                EXPECT_NE(record->getValue<String>("engine"), "native") << id;
+            expectNoNativeExecutor(on.records);
         }
     };
     check.operator()<Decimal32>(5, 9);
