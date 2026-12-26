@@ -60,6 +60,11 @@ public:
 
     const String & getFilterConditionsId() const;
 
+    // The caller evaluates the filter conditions on the scan's output.
+    void runFilterAbove() { filter_conditions.runs_above_scan = true; }
+
+    bool runsFilter() const { return filter_conditions.runsInScan(); }
+
 private:
     void buildBlockInputStreamImpl(DAGPipeline & pipeline, Context & /*context*/, size_t /*max_streams*/) override;
 
