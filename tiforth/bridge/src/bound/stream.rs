@@ -2,7 +2,7 @@
 //! Each task owns the offered block and its native callbacks.
 use super::{Failure, arrays, memory::FlashMemory, plan::Plan};
 use crate::boundary::Boundary;
-use arrow_schema::{ArrowError, Field, Schema, SchemaRef};
+use arrow_schema::{ArrowError, Schema, SchemaRef};
 use broken_pipeline::{
     OpOutput, PipeOperator, Pipeline, PipelineChannel, PipelineTypes, SharedPipeOp, SinkOperator,
     SourceOperator, Task, TaskContext, TaskStatus, compile,
@@ -467,14 +467,9 @@ pub(super) fn prepare(
     let schema = Arc::new(Schema::new(
         fields
             .iter()
-            .map(|f| {
-                Ok(Field::new(
-                    f.name,
-                    f.sql_type.arrow_data_type().map_err(Failure::transport)?,
-                    f.nullable,
-                ))
-            })
-            .collect::<Result<Vec<_>, Failure>>()?,
+            .map(|f| f.sql_type.arrow_field(f.name, f.nullable))
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(Failure::transport)?,
     ));
     let fsp = fields
         .iter()
@@ -925,7 +920,7 @@ fn execute_fragment_written(
 mod tests {
     use super::*;
     use arrow_array::{Int64Array, RecordBatch};
-    use arrow_schema::DataType;
+    use arrow_schema::{DataType, Field};
     use tiforth_expression::BoundExpression;
     use tiforth_types::ErrorCode;
 
