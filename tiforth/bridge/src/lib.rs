@@ -7,6 +7,7 @@ mod boundary;
 mod count;
 mod dag;
 mod failure;
+mod host_rows;
 mod integer_input;
 mod locate;
 mod memory;

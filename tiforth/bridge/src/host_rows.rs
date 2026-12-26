@@ -1,0 +1,503 @@
+//! The columns of a result that stay with TiFlash.
+//!
+//! TiFlash keeps them as `HostChunks` (tiflash-bound/Gather.h) and the core
+//! names their rows (`tiforth_types::HostRows`). `BoundBridge.h` describes
+//! the types that cross here.
+use crate::bound::{Failure, Message};
+use arrow_schema::ArrowError;
+use std::{
+    ffi::c_void,
+    io::{self, Read},
+    marker::PhantomData,
+    ptr,
+    sync::Arc,
+};
+use tiforth_types::{HostChunks, HostColumns, HostError, HostPage, HostRows, HostRun, RowMap};
+
+/// `BoundFlashHostRun`: rows of one chunk, or of none.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Run {
+    chunk: u32,
+    first: u32,
+    rows: u32,
+}
+
+impl Run {
+    const NO_CHUNK: u32 = u32::MAX;
+}
+
+impl From<&HostRun> for Run {
+    fn from(run: &HostRun) -> Self {
+        Self {
+            chunk: run.chunk.unwrap_or(Self::NO_CHUNK),
+            first: run.first,
+            rows: run.count,
+        }
+    }
+}
+
+/// `BoundFlashHostRows`: the rows of one source that a page has.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct Rows {
+    chunks: *const c_void,
+    /// The rows in runs, when `row` is null.
+    runs: *const Run,
+    run_count: usize,
+    /// Null when every row is in the first chunk.
+    chunk: *const u32,
+    row: *const u32,
+    rows: usize,
+}
+
+/// The rows of a page's sources for one call of the host.
+pub struct PageRows<'a> {
+    rows: Vec<Rows>,
+    /// `rows` points into these.
+    _runs: Vec<Run>,
+    _sources: PhantomData<&'a [HostRows]>,
+}
+
+impl<'a> PageRows<'a> {
+    pub fn new(sources: &'a [HostRows]) -> Self {
+        let runs: Vec<Run> = sources
+            .iter()
+            .flat_map(|source| match source.map() {
+                RowMap::Runs(runs) => &runs[..],
+                RowMap::Indexed { .. } => &[],
+            })
+            .map(Run::from)
+            .collect();
+        let mut rest = runs.as_slice();
+        let rows = sources
+            .iter()
+            .map(|source| {
+                let mut rows = Rows {
+                    chunks: handle(source.chunks()).unwrap_or(ptr::null()),
+                    runs: ptr::null(),
+                    run_count: 0,
+                    chunk: ptr::null(),
+                    row: ptr::null(),
+                    rows: source.len(),
+                };
+                match source.map() {
+                    RowMap::Runs(map) => {
+                        let (own, others) = rest.split_at(map.len());
+                        (rows.runs, rows.run_count) = (own.as_ptr(), own.len());
+                        rest = others;
+                    }
+                    RowMap::Indexed { chunk, row } => {
+                        rows.chunk = chunk.as_ref().map_or(ptr::null(), |chunk| chunk.as_ptr());
+                        rows.row = row.as_ptr();
+                    }
+                }
+                rows
+            })
+            .collect();
+        Self {
+            rows,
+            _runs: runs,
+            _sources: PhantomData,
+        }
+    }
+
+    pub fn as_ptr(&self) -> *const Rows {
+        self.rows.as_ptr()
+    }
+}
+
+/// `BoundFlashChunks`: chunks that TiFlash made for TiForth to hold.
+#[repr(C)]
+pub struct Chunks {
+    chunks: *const c_void,
+    bytes: usize,
+    release: Option<unsafe extern "C" fn(*const c_void)>,
+}
+// The chunks are immutable, and any thread may gather from or release them.
+unsafe impl Send for Chunks {}
+unsafe impl Sync for Chunks {}
+
+impl Chunks {
+    const NONE: Self = Self {
+        chunks: ptr::null(),
+        bytes: 0,
+        release: None,
+    };
+
+    /// All of them as one chunk of `rows` rows.
+    fn into_one(self, rows: u32) -> HostChunks {
+        let bytes = self.bytes;
+        HostChunks::one(Arc::new(self), rows, bytes)
+    }
+}
+
+impl Drop for Chunks {
+    fn drop(&mut self) {
+        if let Some(release) = self.release {
+            unsafe { release(self.chunks) }
+        }
+    }
+}
+
+/// TiFlash's own chunks, unless there are none.
+fn handle(chunks: &HostChunks) -> Option<*const c_void> {
+    chunks.data::<Chunks>().map(|chunks| chunks.chunks)
+}
+
+type List =
+    unsafe extern "C" fn(*const c_void, *const *const c_void, usize, *mut Chunks, Message) -> i32;
+type Gather = unsafe extern "C" fn(*const c_void, Rows, *mut Chunks, Message) -> i32;
+
+/// `BoundFlashSource`: the host columns that always take the same rows, and
+/// what TiFlash does with chunks of them.
+#[repr(C)]
+pub struct Source {
+    columns: *mut c_void,
+    nullable: bool,
+    drop: unsafe extern "C" fn(*mut c_void),
+    list: List,
+    gather: Gather,
+}
+// TiFlash lets every lane call a source at any time.
+unsafe impl Send for Source {}
+unsafe impl Sync for Source {}
+
+impl Drop for Source {
+    fn drop(&mut self) {
+        unsafe { (self.drop)(self.columns) }
+    }
+}
+
+impl Source {
+    /// The chunks that a call of TiFlash gives.
+    fn receive(&self, call: impl FnOnce(*mut Chunks, Message) -> i32) -> Result<Chunks, HostError> {
+        let mut chunks = Chunks::NONE;
+        let mut failure = None;
+        match call(&mut chunks, Message::receiver(&mut failure)) {
+            0 => Ok(chunks),
+            2 => Err(HostError::Denied),
+            _ => {
+                let failure = failure
+                    .unwrap_or_else(|| Failure::protocol("TiFlash gave no rows and no reason"));
+                Err(ArrowError::from(failure).into())
+            }
+        }
+    }
+}
+
+impl HostColumns for Source {
+    fn nullable(&self) -> bool {
+        self.nullable
+    }
+
+    fn list(&self, parts: &[HostChunks]) -> Result<HostChunks, HostError> {
+        let handles: Vec<_> = parts.iter().filter_map(handle).collect();
+        let list = self.receive(|out, message| unsafe {
+            (self.list)(self.columns, handles.as_ptr(), handles.len(), out, message)
+        })?;
+        let rows = parts.iter().flat_map(HostChunks::rows).copied().collect();
+        let bytes = list.bytes + parts.iter().map(HostChunks::bytes).sum::<usize>();
+        Ok(HostChunks::many(Arc::new(list), rows, bytes))
+    }
+
+    fn gather(&self, rows: &HostRows) -> Result<HostChunks, HostError> {
+        let count = u32::try_from(rows.len()).map_err(|_| {
+            ArrowError::from(Failure::protocol("too many rows for one TiFlash chunk"))
+        })?;
+        let page = PageRows::new(std::slice::from_ref(rows));
+        self.receive(|out, message| unsafe {
+            (self.gather)(self.columns, page.rows[0], out, message)
+        })
+        .map(|chunks| chunks.into_one(count))
+    }
+
+    fn encoded_len(&self, _: &HostRows) -> Result<usize, HostError> {
+        Err(no_temporary_file())
+    }
+
+    fn encode(
+        &self,
+        _: &HostRows,
+        _: &mut dyn FnMut(&[u8]) -> io::Result<()>,
+    ) -> Result<(), HostError> {
+        Err(no_temporary_file())
+    }
+
+    fn decode(&self, _: usize, _: &mut dyn Read) -> Result<HostChunks, HostError> {
+        Err(no_temporary_file())
+    }
+}
+
+/// No operator that spills runs in TiFlash with columns of the host.
+fn no_temporary_file() -> HostError {
+    ArrowError::from(Failure::protocol(
+        "TiFlash writes no host columns to a temporary file",
+    ))
+    .into()
+}
+
+/// The sources of a fragment, in TiFlash's order.
+#[derive(Default)]
+pub struct Sources(Box<[Arc<dyn HostColumns>]>);
+
+impl Sources {
+    /// Takes the `count` sources at `sources` from TiFlash.
+    pub unsafe fn take(sources: *const Source, count: usize) -> Self {
+        let source = |index| Arc::new(unsafe { ptr::read(sources.add(index)) }) as _;
+        Self((0..count).map(source).collect())
+    }
+
+    pub fn len(&self) -> usize {
+        self.0.len()
+    }
+
+    /// Takes the chunk of each source at `chunks`, which come with a block of
+    /// `rows` rows.
+    pub unsafe fn take_page(
+        &self,
+        chunks: *const Chunks,
+        rows: usize,
+    ) -> Result<HostPage, Failure> {
+        let chunks: Vec<_> = (0..self.len())
+            .map(|index| unsafe { ptr::read(chunks.add(index)) })
+            .collect();
+        let rows = u32::try_from(rows)
+            .map_err(|_| Failure::protocol("a TiFlash block has too many rows"))?;
+        Ok(HostPage::new(
+            self.0
+                .iter()
+                .zip(chunks)
+                .map(|(source, chunk)| HostRows::whole(source.clone(), chunk.into_one(rows)))
+                .collect(),
+        ))
+    }
+}
+
+/// A host that keeps one column of numbers, behind the functions TiFlash gives.
+#[cfg(test)]
+pub(crate) mod testing {
+    use super::*;
+    use std::mem::ManuallyDrop;
+
+    pub(crate) type Numbers = Vec<Option<i64>>;
+
+    /// `gather` refuses to copy these.
+    pub(crate) const DENIED: i64 = -1;
+    pub(crate) const BROKEN: i64 = -2;
+
+    #[derive(Default)]
+    pub(crate) struct Host(Arc<()>);
+
+    struct Kept {
+        chunks: Vec<Numbers>,
+        _held: Arc<()>,
+    }
+
+    impl Host {
+        /// A fragment with one source.
+        pub(crate) fn sources(&self, nullable: bool) -> Sources {
+            let source = ManuallyDrop::new(Source {
+                columns: Box::into_raw(Box::new(self.0.clone())).cast(),
+                nullable,
+                drop: drop_columns,
+                list,
+                gather,
+            });
+            unsafe { Sources::take(&*source, 1) }
+        }
+
+        /// The host's rows of a block with the column `values`.
+        pub(crate) fn page(&self, sources: &Sources, values: Numbers) -> HostPage {
+            let rows = values.len();
+            let chunk = ManuallyDrop::new(keep(self.0.clone(), vec![values], 8 * rows));
+            unsafe { sources.take_page(&*chunk, rows) }.unwrap()
+        }
+
+        /// How many sources and chunks TiForth holds.
+        pub(crate) fn held(&self) -> usize {
+            Arc::strong_count(&self.0) - 1
+        }
+    }
+
+    fn keep(held: Arc<()>, chunks: Vec<Numbers>, bytes: usize) -> Chunks {
+        let kept = Kept {
+            chunks,
+            _held: held,
+        };
+        Chunks {
+            chunks: Box::into_raw(Box::new(kept)).cast_const().cast(),
+            bytes,
+            release: Some(release),
+        }
+    }
+
+    unsafe extern "C" fn release(chunks: *const c_void) {
+        drop(unsafe { Box::from_raw(chunks.cast_mut().cast::<Kept>()) })
+    }
+
+    unsafe extern "C" fn drop_columns(columns: *mut c_void) {
+        drop(unsafe { Box::from_raw(columns.cast::<Arc<()>>()) })
+    }
+
+    unsafe extern "C" fn list(
+        columns: *const c_void,
+        parts: *const *const c_void,
+        count: usize,
+        out: *mut Chunks,
+        _: Message,
+    ) -> i32 {
+        let held = unsafe { &*columns.cast::<Arc<()>>() }.clone();
+        let chunks = unsafe { std::slice::from_raw_parts(parts, count) }
+            .iter()
+            .flat_map(|part| unsafe { &*part.cast::<Kept>() }.chunks.clone())
+            .collect();
+        unsafe { *out = keep(held, chunks, 1) };
+        0
+    }
+
+    unsafe extern "C" fn gather(
+        columns: *const c_void,
+        rows: Rows,
+        out: *mut Chunks,
+        message: Message,
+    ) -> i32 {
+        let held = unsafe { &*columns.cast::<Arc<()>>() }.clone();
+        let values = unsafe { numbers(&rows) };
+        if values.contains(&Some(DENIED)) {
+            return 2;
+        }
+        if values.contains(&Some(BROKEN)) {
+            message.run(|| Err::<(), _>(Failure::protocol("a broken block")));
+            return 1;
+        }
+        let bytes = 8 * values.len();
+        unsafe { *out = keep(held, vec![values], bytes) };
+        0
+    }
+
+    /// The numbers of the rows that TiForth names.
+    pub(crate) unsafe fn numbers(rows: &Rows) -> Numbers {
+        let kept = unsafe { rows.chunks.cast::<Kept>().as_ref() };
+        let value = |chunk: u32, row: u32| kept.unwrap().chunks[chunk as usize][row as usize];
+        if rows.row.is_null() {
+            return unsafe { std::slice::from_raw_parts(rows.runs, rows.run_count) }
+                .iter()
+                .flat_map(|run| (0..run.rows).map(move |row| (run, row)))
+                .map(|(run, row)| match run.chunk {
+                    Run::NO_CHUNK => None,
+                    chunk => value(chunk, run.first + row),
+                })
+                .collect();
+        }
+        (0..rows.rows)
+            .map(|at| match unsafe { *rows.row.add(at) } {
+                tiforth_types::NO_ROW => None,
+                row if rows.chunk.is_null() => value(0, row),
+                row => value(unsafe { *rows.chunk.add(at) }, row),
+            })
+            .collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{testing::*, *};
+
+    fn run(chunk: Option<u32>, first: u32, count: u32) -> HostRun {
+        HostRun {
+            chunk,
+            first,
+            count,
+        }
+    }
+
+    fn some(values: &[i64]) -> Numbers {
+        values.iter().copied().map(Some).collect()
+    }
+
+    /// The numbers of each source as TiFlash reads them.
+    fn read(sources: &[HostRows]) -> Vec<Numbers> {
+        let page = PageRows::new(sources);
+        (0..sources.len())
+            .map(|source| unsafe { numbers(&*page.as_ptr().add(source)) })
+            .collect()
+    }
+
+    #[test]
+    fn every_form_of_rows_reaches_the_host() {
+        let host = Host::default();
+        let sources = host.sources(true);
+        let first = host.page(&sources, some(&[10, 11, 12]));
+        let second = host.page(&sources, some(&[20, 21]));
+        let columns = first.sources()[0].columns().clone();
+        let parts = [&first, &second].map(|page| page.sources()[0].chunks().clone());
+        let list = columns.list(&parts).unwrap();
+        assert_eq!((list.rows(), list.bytes()), (&[3, 2][..], 41));
+
+        let of_list = |map| HostRows::new(columns.clone(), list.clone(), map);
+        let runs = vec![run(Some(1), 1, 1), run(None, 0, 2), run(Some(0), 0, 2)];
+        let rows = [
+            first.sources()[0].clone(),
+            of_list(RowMap::Runs(runs.into())),
+            HostRows::absent(columns.clone(), 2),
+            of_list(RowMap::Indexed {
+                chunk: Some(vec![1, 9, 0].into()),
+                row: vec![0, tiforth_types::NO_ROW, 2].into(),
+            }),
+            first.sources()[0].slice(1, 1),
+            HostRows::new(
+                columns.clone(),
+                parts[1].clone(),
+                RowMap::Indexed {
+                    chunk: None,
+                    row: vec![1, 0, 1].into(),
+                },
+            ),
+        ];
+        let expected = [
+            some(&[10, 11, 12]),
+            vec![Some(21), None, None, Some(10), Some(11)],
+            vec![None, None],
+            vec![Some(20), None, Some(12)],
+            some(&[11]),
+            some(&[21, 20, 21]),
+        ];
+        assert_eq!(read(&rows), expected);
+        for (rows, expected) in rows.iter().zip(expected) {
+            let count = expected.len();
+            let copied = columns.gather(rows).unwrap();
+            assert_eq!(
+                (copied.rows(), copied.bytes()),
+                (&[count as u32][..], 8 * count)
+            );
+            assert_eq!(
+                read(&[HostRows::whole(columns.clone(), copied)]),
+                [expected]
+            );
+        }
+        drop((rows, parts, list, columns, first, second, sources));
+        assert_eq!(host.held(), 0);
+    }
+
+    #[test]
+    fn a_host_says_why_it_gives_no_rows() {
+        let host = Host::default();
+        let sources = host.sources(false);
+        let gather = |value| {
+            let page = host.page(&sources, some(&[7, value]));
+            let rows = &page.sources()[0];
+            rows.columns().gather(rows).err().unwrap()
+        };
+        assert!(matches!(gather(DENIED), HostError::Denied));
+        let HostError::Failed(ArrowError::ExternalError(error)) = gather(BROKEN) else {
+            panic!("a broken block is not a refusal of memory");
+        };
+        assert_eq!(
+            error.downcast::<Failure>().unwrap().to_string(),
+            "a broken block"
+        );
+        drop(sources);
+        assert_eq!(host.held(), 0);
+    }
+}

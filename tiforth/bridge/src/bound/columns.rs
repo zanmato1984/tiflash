@@ -1,10 +1,10 @@
 //! The columns of a fragment's page.
 //!
 //! TiForth takes only the host columns an expression of the fragment reads.
-//! Every other column stays with the host, which applies the rows the fragment
-//! kept to it. Each member's program sees the slots it was bound to; the page
-//! between the members holds the host's columns first and then the results
-//! computed so far that a later member or the host still needs.
+//! Every other column stays with the host, and a page only names its rows
+//! (`host_rows`). Each member's program sees the slots it was bound to; the
+//! page between the members holds the host's columns first and then the
+//! results computed so far that a later member or the host still needs.
 use super::{
     Failure,
     plan::Plan,
@@ -17,11 +17,11 @@ use std::sync::{Arc, Mutex, OnceLock};
 use tiforth_memory::HostMemory;
 use tiforth_operator::{
     Batch,
-    batch_rows::{input_origin, input_rows, materialize, take_rows},
+    batch_rows::{host_rows, input_rows, materialize, take_rows},
     expression_program::ProgramError,
     slot_projection::SlotProjection,
 };
-use tiforth_types::{BatchPage, ErrorCode, Origin, PageColumn};
+use tiforth_types::{BatchPage, ErrorCode, HostPage, Origin, PageColumn};
 
 /// How the program that reads a host column declares it.
 #[derive(Clone)]
@@ -182,7 +182,8 @@ where
     T::Error: From<ArrowError> + From<ProgramError>,
 {
     /// The rows of `page` as the program reads them. The program tracks its
-    /// rows from this page, whatever rows the page itself came from.
+    /// rows from this page. The host's rows wait with the page, for
+    /// [`Self::hand_on`].
     fn offered(&self, ctx: &TaskContext<T>, lane: usize, page: &Batch) -> Result<Batch, T::Error> {
         let offered = match &self.reads {
             None => page.clone(),
@@ -193,6 +194,7 @@ where
         };
         Ok(offered
             .with_origin(Origin::Input)
+            .and_then(|offered| offered.with_host(HostPage::default()))
             .map_err(ProgramError::Layout)?)
     }
 
@@ -203,7 +205,7 @@ where
         let next = match &self.handed {
             Handed::Page => kept,
             Handed::Results(carried) => {
-                let origin = input_origin(&kept, &self.memory)?;
+                let host = host_rows(&kept, &self.memory)?;
                 let results = materialize(out, &self.memory)?;
                 let next = if carried.is_empty() {
                     results.into()
@@ -211,7 +213,7 @@ where
                     self.append(carried, &kept, &results)?
                 };
                 Batch::all(next)
-                    .with_origin(origin)
+                    .with_host(host)
                     .map_err(ProgramError::Layout)?
             }
         };
