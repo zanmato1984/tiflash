@@ -201,7 +201,9 @@ void release(
     if (std::this_thread::get_id() == origin.audit->last_consumer
         && origin.audit->last_consumer != origin.audit->producer)
     {
-        grants.off_thread_keys.fetch_add(version == 1 && site == 0xa628, std::memory_order_relaxed);
+        // An integer key column is a slice of the group index's words (0xa622);
+        // it has no output allocation of its own.
+        grants.off_thread_keys.fetch_add(version == 1 && site == 0xa622, std::memory_order_relaxed);
         grants.off_thread_counts.fetch_add(version == 1 && site == 0xa627, std::memory_order_relaxed);
     }
 #endif
