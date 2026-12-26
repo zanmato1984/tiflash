@@ -211,6 +211,8 @@ void install(
     Context &,
     const String &,
     const String & executor_id,
+    // The executors of every pipe but the last.
+    std::span<const String> folded_ids,
     std::span<const BoundFlashFragmentPipe>,
     const Names & input_names,
     const Block & result,

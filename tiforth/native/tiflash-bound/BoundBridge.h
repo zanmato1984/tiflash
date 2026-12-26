@@ -142,11 +142,18 @@ struct BoundFlashOutput
     const uint8_t * validity;
     size_t bit_offset, valid_offset;
 };
+// One call of the pipe of a fragment's member: its position counted from the
+// source, the rows the call handed on and the time it took.
+struct BoundFlashPipeCall
+{
+    size_t member, rows;
+    uint64_t nanoseconds;
+};
 struct BoundFlashSink
 {
     void * state;
     int (*write)(void *, const BoundFlashOutput *, size_t width, size_t rows);
-    void (*pipe)(void *);
+    void (*pipe)(void *, BoundFlashPipeCall);
     void (*condition)(void *, bool warning, uint16_t code, const char * state, const char * message, size_t bytes);
 };
 struct BoundFlashWarningBudget

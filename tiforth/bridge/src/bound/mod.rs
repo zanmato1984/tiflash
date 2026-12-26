@@ -12,7 +12,7 @@ use std::{
     panic::{AssertUnwindSafe, catch_unwind},
     ptr,
 };
-pub(crate) use stream::InputPrefix;
+pub(crate) use stream::{InputPrefix, PipeCall};
 use tiforth_functions::scalar::RegistryError;
 use tiforth_host_binding::Decline;
 use tiforth_operator::UnsupportedOperator;
@@ -279,6 +279,7 @@ pub(crate) unsafe fn input_prefix<T>(
     + Send
     + Sync
     + 'static,
+    observe: impl Fn(usize, PipeCall) + Copy + Send + Sync + 'static,
 ) -> Result<InputPrefix<T>, Failure>
 where
     T: broken_pipeline::PipelineTypes<Batch = tiforth_pipeline::types::Batch> + 'static,
@@ -289,7 +290,7 @@ where
         .iter()
         .map(|pipe| unsafe { pipe.planned() })
         .collect::<Result<Vec<_>, _>>()?;
-    stream::input_prefix(&plans, memory, lanes, report)
+    stream::input_prefix(&plans, memory, lanes, report, observe)
 }
 
 pub(crate) use stream::display;

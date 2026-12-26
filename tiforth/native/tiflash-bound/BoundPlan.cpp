@@ -577,12 +577,17 @@ private:
         size_t) override
     {
         const auto pipes = fragmentPipes();
+        Names folded_ids;
+        folded_ids.reserve(folded.size());
+        for (const auto & member : folded)
+            folded_ids.push_back(member->execId());
         install(
             exec,
             group,
             ctx,
             log->identifier(),
             execId(),
+            folded_ids,
             pipes,
             input_names,
             getSampleBlock(),

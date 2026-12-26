@@ -14,6 +14,7 @@ use std::{
         Arc, Mutex,
         atomic::{AtomicBool, AtomicPtr, Ordering},
     },
+    time::Instant,
 };
 use tiforth_collation::charset::CharsetCondition;
 use tiforth_expression::ReadOnlyWarningBudget;
@@ -37,12 +38,40 @@ use tiforth_types::{
     statement::RenderedCondition,
 };
 
+/// One call of the pipe of a fragment's member, for the host's execution
+/// statistics of that member.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct PipeCall {
+    /// The member's position in the fragment, counted from the source.
+    member: usize,
+    /// The rows the call handed on.
+    rows: usize,
+    nanoseconds: u64,
+}
+impl PipeCall {
+    fn new<E>(member: usize, since: Instant, out: &Result<OpOutput<Batch>, E>) -> Self {
+        let rows = match out {
+            Ok(OpOutput::PipeEven(batch) | OpOutput::SourcePipeHasMore(batch)) => {
+                batch.rows().len(batch.page().num_rows())
+            }
+            _ => 0,
+        };
+        Self {
+            member,
+            rows,
+            nanoseconds: since.elapsed().as_nanos() as u64,
+        }
+    }
+}
+
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub struct Sink {
     state: *mut c_void,
     write: unsafe extern "C" fn(*mut c_void, *const arrays::Output, usize, usize) -> i32,
-    pipe: unsafe extern "C" fn(*mut c_void),
+    /// Receives what each call of a member's pipe did.
+    pipe: unsafe extern "C" fn(*mut c_void, PipeCall),
     condition: unsafe extern "C" fn(*mut c_void, bool, u16, *const u8, *const u8, usize),
 }
 unsafe impl Send for Sink {}
@@ -57,7 +86,7 @@ unsafe extern "C" fn refuse_write(
     1
 }
 #[cfg(test)]
-unsafe extern "C" fn ignore_pipe(_: *mut c_void) {}
+unsafe extern "C" fn ignore_pipe(_: *mut c_void, _: PipeCall) {}
 #[cfg(test)]
 unsafe extern "C" fn ignore_condition(
     _: *mut c_void,
@@ -378,7 +407,7 @@ impl PipeOperator<TiForthTypes> for Pipe {
 
     fn pipe(&self, ctx: &Ctx, tid: usize, input: Option<Batch>) -> Step {
         let lane = self.end.lane(tid)?;
-        unsafe { (lane.sink.pipe)(lane.sink.state) };
+        let since = Instant::now();
         let input_error = match &input {
             Some(batch) => batch.deferred_error().cloned(),
             None => {
@@ -389,7 +418,9 @@ impl PipeOperator<TiForthTypes> for Pipe {
             }
         };
         let input = project_input(self.selected_inputs.as_ref(), ctx, tid, input)?;
-        let out = self.inner.pipe(ctx, tid, input)?;
+        let out = self.inner.pipe(ctx, tid, input);
+        unsafe { (lane.sink.pipe)(lane.sink.state, PipeCall::new(self.index, since, &out)) };
+        let out = out?;
         let deferred = match &out {
             OpOutput::PipeEven(batch) | OpOutput::SourcePipeHasMore(batch) => {
                 batch.deferred_error()
@@ -607,15 +638,18 @@ pub(super) fn prefix_output_schema(plan: &Plan) -> Result<SchemaRef, Failure> {
     }
 }
 
-struct PrefixPipe<T: PipelineTypes> {
+struct PrefixPipe<T: PipelineTypes, O> {
+    index: usize,
     inner: SharedPipeOp<T>,
     inputs: Option<SlotProjection<T>>,
+    observe: O,
 }
 
-impl<T> PipeOperator<T> for PrefixPipe<T>
+impl<T, O> PipeOperator<T> for PrefixPipe<T, O>
 where
     T: PipelineTypes<Batch = Batch>,
     T::Error: From<ArrowError> + From<ProgramError>,
+    O: Fn(usize, PipeCall) + Send + Sync,
 {
     fn name(&self) -> &str {
         self.inner.name()
@@ -627,8 +661,11 @@ where
         lane: usize,
         input: Option<Batch>,
     ) -> Result<OpOutput<Batch>, T::Error> {
+        let since = Instant::now();
         let input = project_input(self.inputs.as_ref(), ctx, lane, input)?;
-        let output = self.inner.pipe(ctx, lane, input)?;
+        let output = self.inner.pipe(ctx, lane, input);
+        (self.observe)(lane, PipeCall::new(self.index, since, &output));
+        let output = output?;
         if let OpOutput::PipeEven(batch) | OpOutput::SourcePipeHasMore(batch) = &output
             && let Some(error) = batch.deferred_error()
         {
@@ -649,6 +686,7 @@ pub(super) fn input_prefix<T>(
     + Send
     + Sync
     + 'static,
+    observe: impl Fn(usize, PipeCall) + Copy + Send + Sync + 'static,
 ) -> Result<InputPrefix<T>, Failure>
 where
     T: PipelineTypes<Batch = Batch> + 'static,
@@ -659,7 +697,8 @@ where
         .ok_or_else(|| Failure::protocol("empty TiFlash expression prefix"))?;
     let pipes = plans
         .iter()
-        .map(|planned| {
+        .enumerate()
+        .map(|(index, planned)| {
             let mut config = ExpressionConfig::default()
                 .context(planned.plan.prepared.statement.clone())
                 .diagnostics(move |_, level, condition| report(level, condition));
@@ -668,10 +707,12 @@ where
             }
             let inner = expression_pipe(planned.plan, memory.clone(), config, lanes, false)?;
             Ok(Arc::new(PrefixPipe {
+                index,
                 inner,
                 inputs: planned
                     .inputs
                     .map(|slots| SlotProjection::select(slots.into())),
+                observe,
             }) as SharedPipeOp<T>)
         })
         .collect::<Result<Vec<_>, Failure>>()?;
@@ -1551,5 +1592,62 @@ mod tests {
         assert_eq!(lanes, [vec![4], vec![3]]);
         let run = Run::start_fragment(&[], Vec::new());
         assert_eq!(run.err().unwrap().origin, b"tiforth_protocol\0");
+    }
+
+    /// The host keeps statistics for every member, so each pipe call names its
+    /// member and the rows it handed on, also when a LIMIT cut them.
+    #[test]
+    fn each_pipe_call_reports_its_member_and_rows() {
+        #[derive(Default)]
+        struct Host {
+            written: Rows,
+            calls: Vec<(usize, usize)>,
+        }
+        unsafe extern "C" fn write(
+            state: *mut c_void,
+            outputs: *const arrays::Output,
+            width: usize,
+            rows: usize,
+        ) -> i32 {
+            let written = std::ptr::from_mut(&mut unsafe { &mut *state.cast::<Host>() }.written);
+            unsafe { record(written.cast(), outputs, width, rows) }
+        }
+        unsafe extern "C" fn called(state: *mut c_void, call: PipeCall) {
+            unsafe { &mut *state.cast::<Host>() }
+                .calls
+                .push((call.member, call.rows));
+        }
+        let schema = Arc::new(Schema::new(vec![Field::new("0", DataType::Int64, true)]));
+        let limit = Arc::new(Limit::new(0, 3));
+        let mut host = Host::default();
+        let run = Run::assemble(
+            vec![
+                (
+                    Arc::new(FailsAfter {
+                        ahead: 4,
+                        pending: [Mutex::default()].into(),
+                    }) as _,
+                    None,
+                ),
+                (limit.clone() as _, None),
+            ],
+            vec![PlacedLimit(1, limit)],
+            one_column(schema),
+            HostMemory::new(Arc::new(LaneMemory::default())),
+            vec![HostLane {
+                memory: FlashMemory::system(),
+                sink: Sink {
+                    state: std::ptr::from_mut(&mut host).cast(),
+                    write,
+                    pipe: called,
+                    ..Sink::DETACHED
+                },
+            }],
+        )
+        .unwrap();
+        push(&run, 0, &[1, 2, 3, 4, 5]).unwrap();
+        drop(run);
+        assert_eq!(host.written, [values(&[1, 2, 3])]);
+        assert_eq!(host.calls, [(0, 4), (1, 3)]);
     }
 }

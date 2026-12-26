@@ -59,10 +59,11 @@ struct NativeCountPlan
 };
 int scheduled_count_bind(const NativeCountPlan *, BoundCountPlan **);
 void scheduled_count_drop_plan(BoundCountPlan *);
-struct CountPrefixDiagnostics
+struct CountPrefixObserver
 {
     void * state;
     int (*report)(void *, bool, uint16_t, const char *, const char *, size_t);
+    void (*pipe)(void *, size_t lane, BoundFlashPipeCall);
 };
 struct NativeCountPrefix
 {
@@ -70,7 +71,7 @@ struct NativeCountPrefix
     size_t pipe_count;
     const size_t * slots;
     size_t width;
-    CountPrefixDiagnostics diagnostics;
+    CountPrefixObserver observer;
 };
 bool scheduled_count_prefix_matches(const BoundCountPlan *, const BoundFlashFragmentPipe *, const size_t *, size_t);
 struct CountPage

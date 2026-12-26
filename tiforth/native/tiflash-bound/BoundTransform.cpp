@@ -12,6 +12,7 @@
 
 #include "BoundDiagnostic.h"
 #include "BoundPlan.h"
+#include "FoldedProfile.h"
 #include "NativeBlock.h"
 
 namespace DB::TiForthBound
@@ -54,6 +55,7 @@ public:
         Observation & audit_,
         const String & executor_id,
         size_t lane,
+        size_t folded_members,
         const std::shared_ptr<FragmentBoundaryReceipt> & receipt)
         : TransformOp(exec, req)
         , ctx(ctx_)
@@ -64,6 +66,7 @@ public:
         , split_oversized_input(split_oversized_input_)
         , audit(audit_)
         , task_id(lane)
+        , folded(folded_members)
         , account(
               std::make_shared<TiForthBlocks::Account>(
                   TiForthBlocks::Account{exec.getMemoryTracker(), audit.memory, {}}))
@@ -79,7 +82,7 @@ public:
     {
         return {
             TiForthBlocks::exportMemory(account),
-            {this, write, [](void * p) { ++static_cast<Transform *>(p)->audit.pipe_calls; }, condition}};
+            {this, write, called, condition}};
     }
     void attach(RunPtr shared_run)
     {
@@ -87,7 +90,9 @@ public:
         ++audit.started;
     }
     String getName() const override { return "TiForthBoundExpressionTransformOp"; }
+    const FoldedProfile & foldedProfile() const { return folded; }
     void operatePrefixImpl() override { recordOpen(log); }
+    void operateSuffixImpl() override { folded.excludeFrom(profile_info); }
     void transformHeaderImpl(Block & b) override
     {
         if (reads_columns)
@@ -272,6 +277,12 @@ private:
         return true;
     }
 
+    static void called(void * raw, BoundFlashPipeCall call) noexcept
+    {
+        auto & self = *static_cast<Transform *>(raw);
+        ++self.audit.pipe_calls;
+        self.folded.add(call);
+    }
     static int write(void * raw, const BoundFlashOutput * cols, size_t width, size_t rows) noexcept
     {
         auto & self = *static_cast<Transform *>(raw);
@@ -397,6 +408,7 @@ private:
     size_t next_row = 0;
     Observation & audit;
     size_t task_id;
+    FoldedProfile folded;
     std::shared_ptr<TiForthBlocks::Account> account;
     RunPtr run;
     ColumnNumbers constant_outputs;
@@ -412,6 +424,7 @@ void install(
     Context & ctx,
     const String & req,
     const String & executor_id,
+    std::span<const String> folded_ids,
     std::span<const BoundFlashFragmentPipe> pipes,
     const Names & inputs,
     const Block & result,
@@ -441,6 +454,7 @@ void install(
                 audit,
                 executor_id,
                 lane,
+                folded_ids.size(),
                 receipt));
 
     std::vector<BoundFlashLane> lanes;
@@ -467,6 +481,11 @@ void install(
         failure.check(false);
     }
     probeExpressionCompilation();
+    std::vector<const FoldedProfile *> profiles;
+    profiles.reserve(concurrency);
+    for (const auto & transform : transforms)
+        profiles.push_back(&transform->foldedProfile());
+    FoldedProfile::publish(*ctx.getDAGContext(), folded_ids, profiles);
     for (size_t lane = 0; lane < concurrency; ++lane)
     {
         auto & builder = group.getCurBuilder(lane);

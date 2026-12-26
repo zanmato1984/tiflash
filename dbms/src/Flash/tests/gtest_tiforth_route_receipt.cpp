@@ -156,6 +156,9 @@ public:
         size_t expression_binds = 0;
         size_t expression_compiles = 0;
         std::vector<String> records, boundaries, closes;
+        // What each executor reports to TiDB's EXPLAIN ANALYZE.
+        std::map<String, size_t> rows;
+        std::map<String, UInt64> times;
     };
 
     Arm runArm(const std::shared_ptr<tipb::DAGRequest> & request, bool enabled, bool receipt, size_t concurrency = 1)
@@ -167,7 +170,14 @@ public:
         TiForthBound::installReceiptProbe(&probe);
         SCOPE_EXIT({ TiForthBound::installReceiptProbe(nullptr); });
         Arm arm;
-        arm.result = executeStreams(request, concurrency);
+        DAGContext dag(*request, dag_context_ptr->log->identifier(), concurrency);
+        arm.result = executeStreams(&dag);
+        for (const auto & [id, lanes] : dag.getOperatorProfileInfosMap())
+            for (const auto & lane : lanes)
+            {
+                arm.rows[id] += lane->rows;
+                arm.times[id] += lane->execution_time;
+            }
         std::lock_guard lock(probe.mutex);
         arm.registrations = probe.registrations.load();
         arm.expression_binds = probe.expression_binds.load();
@@ -790,6 +800,51 @@ try
                     routes.at(child.limit().child().executor_id())->getValue<String>("folded_into"),
                     child.executor_id());
         }
+    }
+}
+CATCH
+
+// An executor folded into a fragment has no operator of its own, and still
+// reports the rows it produced and the time it took.
+TEST_F(TiForthRouteReceiptTest, FoldedExecutorsKeepTheirStatistics)
+try
+{
+    enablePipeline(true);
+    const UInt64 was_enabled = context.context->getSettingsRef().tiforth_enabled;
+    const UInt64 was_receipt = context.context->getSettingsRef().tiforth_route_receipt;
+    SCOPE_EXIT({
+        context.context->setSetting("tiforth_enabled", Field(was_enabled));
+        context.context->setSetting("tiforth_route_receipt", Field(was_receipt));
+    });
+    const auto filtered = [&] {
+        return context.scan("test_db", "receipt").filter(gt(col("b"), lit(Field(Int64{4}))));
+    };
+    const auto next = plusInt(col("b"), lit(Field(Int64{1})));
+    const std::vector<std::tuple<String, std::shared_ptr<tipb::DAGRequest>, size_t>> cases{
+        {"projection", filtered().project({next}).build(context), 1},
+        {"projection", filtered().project({next}).build(context), 4},
+        {"limit", filtered().project({next}).limit(2).build(context), 1},
+        {"aggregation", filtered().project({col("b")}).aggregation({Count(col("b"))}, {}).build(context), 1},
+        {"aggregation", filtered().project({col("b")}).aggregation({Count(col("b"))}, {}).build(context), 4},
+        {"grouping", filtered().project({col("b")}).aggregation({Count(col("b"))}, {col("b")}).build(context), 4},
+    };
+    for (const auto & [name, request, lanes] : cases)
+    {
+        SCOPED_TRACE(fmt::format("{} lanes={}", name, lanes));
+        likeTiDB(request);
+        const auto off = runArm(request, false, true, lanes);
+        const auto on = runArm(request, true, true, lanes);
+        ASSERT_COLUMNS_EQ_UR(off.result, on.result);
+        EXPECT_EQ(on.rows, off.rows);
+        size_t folded = 0;
+        for (const auto & [id, record] : byPlan(on.records))
+            if (record->has("folded_into"))
+            {
+                ++folded;
+                EXPECT_GT(on.rows.count(id) ? on.rows.at(id) : 0, 0U) << id;
+                EXPECT_GT(on.times.count(id) ? on.times.at(id) : 0, 0U) << id;
+            }
+        EXPECT_GT(folded, 0U);
     }
 }
 CATCH

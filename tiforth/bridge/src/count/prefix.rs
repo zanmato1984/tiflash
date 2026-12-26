@@ -22,17 +22,23 @@ use crate::{arrays::pack_decimal_intermediate, bound, native_error::slice};
 
 #[repr(C)]
 #[derive(Clone, Copy)]
-struct Diagnostics {
+struct Observer {
     state: *mut c_void,
     report: unsafe extern "C" fn(*mut c_void, bool, u16, *const u8, *const u8, usize) -> i32,
+    /// Receives what each call of an expression's pipe did on a lane.
+    pipe: unsafe extern "C" fn(*mut c_void, usize, bound::PipeCall),
 }
 
-// The host owns this callback through execution of every task and provides
+// The host owns these callbacks through execution of every task and provides
 // an origin that accepts simultaneous reports from multiple lanes.
-unsafe impl Send for Diagnostics {}
-unsafe impl Sync for Diagnostics {}
+unsafe impl Send for Observer {}
+unsafe impl Sync for Observer {}
 
-impl Diagnostics {
+impl Observer {
+    fn called(self, lane: usize, call: bound::PipeCall) {
+        unsafe { (self.pipe)(self.state, lane, call) }
+    }
+
     fn report(
         self,
         level: ConditionLevel,
@@ -65,7 +71,7 @@ pub struct NativeCountPrefix {
     pipe_count: usize,
     slots: *const usize,
     width: usize,
-    diagnostics: Diagnostics,
+    observer: Observer,
 }
 
 /// Check the input carriers before the planner replaces the native edge.
@@ -102,13 +108,14 @@ impl NativeCountPrefix {
         let output = unsafe { bound::prefix_output_schema(last) }
             .map_err(|failure| Error::Transport(failure.to_string()))?;
         let columns = prefix_columns(&output, &input.schema, slots)?;
-        let diagnostics = self.diagnostics;
+        let observer = self.observer;
         let mut prefix = unsafe {
             bound::input_prefix::<Types>(
                 pipes,
                 input.memory.clone(),
                 lanes,
-                move |level, condition| diagnostics.report(level, condition),
+                move |level, condition| observer.report(level, condition),
+                move |lane, call| observer.called(lane, call),
             )
         }
         .map_err(|failure| Error::Transport(failure.to_string()))?;

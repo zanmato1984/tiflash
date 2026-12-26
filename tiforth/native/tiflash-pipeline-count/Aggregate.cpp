@@ -32,6 +32,7 @@
 #include "../tiflash-bound/BoundDiagnostic.h"
 #include "../tiflash-bound/BoundPlan.h"
 #include "../tiflash-bound/DagSettings.h"
+#include "../tiflash-bound/FoldedProfile.h"
 #include "../tiflash-bound/NativeBlock.h"
 #include "../tiflash-bound/RouteLog.h"
 #include "../tiflash/BridgeFailure.h"
@@ -384,6 +385,8 @@ struct ParallelCountOrigin
     const LoggerPtr log;
     const size_t lanes;
     std::unique_ptr<Charge[]> charges;
+    // The input expressions of each build lane.
+    std::vector<TiForthBound::FoldedProfile> expressions;
     std::mutex error_mutex;
     std::exception_ptr error;
 };
@@ -553,6 +556,11 @@ int reportParallelCondition(
     }
 }
 
+void calledParallelExpression(void * state, size_t lane, BoundFlashPipeCall call) noexcept
+{
+    static_cast<ParallelCountOrigin *>(state)->expressions[lane].add(call);
+}
+
 // As failBridge, for a multi-lane fragment.
 [[noreturn]] void failParallel(
     const Run & run, int status, const char * phase, const std::optional<std::string> & reason)
@@ -598,6 +606,12 @@ public:
 
     String getName() const override { return "TiForthCountBuildSinkOp"; }
     void operatePrefixImpl() override { recordOpen(log); }
+    void operateSuffixImpl() override
+    {
+        const auto & origin = *static_cast<const ParallelCountOrigin *>(run.parallel_origin);
+        if (!origin.expressions.empty())
+            origin.expressions[lane].excludeFrom(profile_info);
+    }
 
     OperatorStatus writeImpl(Block && block) override
     {
@@ -2030,8 +2044,12 @@ bool installBuild(
                     input.expressions.pipes.size(),
                     input.slots.data(),
                     input.slots.size(),
-                    {parallel_origin.get(), reportParallelCondition},
+                    {parallel_origin.get(), reportParallelCondition, calledParallelExpression},
                 });
+            const auto & members = input.expressions.members;
+            parallel_origin->expressions.reserve(build_lanes);
+            for (size_t lane = 0; lane < build_lanes; ++lane)
+                parallel_origin->expressions.emplace_back(members.size());
         }
         ParallelCountFragment * started = nullptr;
         status = scheduled_count_parallel_open(
@@ -2083,6 +2101,16 @@ bool installBuild(
         run->parallel_outputs = parallel_outputs;
         if (status != 0)
             failParallel(*run, status, "initialization", failure);
+        if (prepared->prefix)
+        {
+            Names ids;
+            for (const auto & [id, op] : prepared->prefix->expressions.members)
+                ids.push_back(id);
+            std::vector<const TiForthBound::FoldedProfile *> profiles;
+            for (const auto & profile : parallel_origin->expressions)
+                profiles.push_back(&profile);
+            TiForthBound::FoldedProfile::publish(*ctx.getDAGContext(), ids, profiles);
+        }
         require(run->parallel_fragment && run->parallel_outputs, "missing multi-lane HashAgg");
         run->route = Route::Selected;
         run->aggregate = aggregate;
