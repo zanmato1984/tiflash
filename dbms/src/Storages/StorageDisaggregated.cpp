@@ -205,7 +205,7 @@ void StorageDisaggregated::filterConditions(
     PipelineExecGroupBuilder & group_builder,
     DAGExpressionAnalyzer & analyzer)
 {
-    if (filter_conditions.hasValue())
+    if (filter_conditions.runsInScan())
     {
         ::DB::executePushedDownFilter(exec_context, group_builder, filter_conditions, analyzer, log);
         context.getDAGContext()->addOperatorProfileInfos(
