@@ -264,12 +264,14 @@ public:
         type->set_decimal(-1);
     }
 
-    static Request partial(Request request, tipb::AggFunctionMode mode = tipb::AggFunctionMode::Partial1Mode)
+    static Request phase(Request request, tipb::AggFunctionMode mode)
     {
         for (auto & function : *aggregations(request).back()->mutable_aggregation()->mutable_agg_func())
             function.set_aggfuncmode(mode);
         return request;
     }
+
+    static Request partial(Request request) { return phase(std::move(request), tipb::AggFunctionMode::Partial1Mode); }
 
     // The mock compiler knows no DISTINCT and no GROUP_CONCAT. Both are made
     // from a call of APPROX_COUNT_DISTINCT, which takes any arguments.
@@ -416,8 +418,10 @@ public:
                             change(call(request, i));
                     }
                     declare(request);
-                    if (first_phase)
-                        partial(request);
+                    // The mock declares the final phase, which reads subtotals.
+                    phase(
+                        request,
+                        first_phase ? tipb::AggFunctionMode::Partial1Mode : tipb::AggFunctionMode::CompleteMode);
                     check(fmt::format("{} grouped {} partial {}", table, grouped, first_phase), request);
                 }
             }
