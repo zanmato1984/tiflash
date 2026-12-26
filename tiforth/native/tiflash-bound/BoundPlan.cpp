@@ -5,6 +5,7 @@
 
 #include <Common/Exception.h>
 #include <Common/Stopwatch.h>
+#include <Common/TiFlashException.h>
 #include <DataTypes/DataTypeArray.h>
 #include <DataTypes/DataTypeNullable.h>
 #include <DataTypes/DataTypesNumber.h>
@@ -16,6 +17,7 @@
 #include <Flash/Planner/PhysicalPlanHelper.h>
 #include <Flash/Planner/Plans/PhysicalUnary.h>
 #include <Interpreters/Context.h>
+#include <Operators/SharedQueue.h>
 #include <Poco/JSON/Object.h>
 #include <TiDB/Decode/TypeMapping.h>
 #include <TiDB/Schema/TiDB.h>
@@ -30,6 +32,7 @@
 #include <cstdlib>
 #include <deque>
 #include <limits>
+#include <numeric>
 #include <set>
 #include <sstream>
 #include <string_view>
@@ -69,6 +72,16 @@ struct RegistrationInfo
 };
 std::map<const Context *, RegistrationInfo> registrations;
 std::atomic<ReceiptProbe *> receipt_probe{nullptr};
+
+// The registration of a query that runs on TiForth.
+std::optional<RegistrationInfo> enabledQuery(const Context & ctx)
+{
+    std::lock_guard lock(registration_mutex);
+    const auto it = registrations.find(&ctx);
+    if (it == registrations.end() || !it->second.enabled)
+        return {};
+    return it->second;
+}
 
 using Expressions = google::protobuf::RepeatedPtrField<tipb::Expr>;
 bool hasLogicalGuard(const tipb::Expr & node)
@@ -132,6 +145,7 @@ struct Encoding
     std::vector<size_t> slots;
     std::vector<BoundFlashType> fields;
     std::vector<BoundFlashExpr> exprs;
+    std::vector<size_t> roots; // of `exprs`
     std::deque<std::vector<size_t>> children;
     std::optional<UnknownExprId> unknown;
 
@@ -381,6 +395,16 @@ Block passedOn(const Block & child)
 {
     return child.cloneWithColumns(child.cloneEmptyColumns());
 }
+// A lane above the queue that spreads the rows of a fragment over the lanes. It
+// opens for the fragment's executors.
+class RestoredLane final
+    : public SharedQueueSourceOp
+    , public Metered
+{
+public:
+    using SharedQueueSourceOp::SharedQueueSourceOp;
+    void operatePrefixImpl() override { recordOpen(log); }
+};
 class PhysicalBound final : public PhysicalUnary
 {
 public:
@@ -393,6 +417,15 @@ public:
     // For each output of a Projection, the child slot it passes on; nothing for
     // a result of the program.
     using Outputs = std::vector<std::optional<size_t>>;
+    // How a TopN or a Sort orders the child's rows. Its keys are its `reads`.
+    struct Ordering
+    {
+        std::vector<bool> descending; // of each key
+        std::optional<UInt64> limit; // of a TopN
+        bool per_lane; // each lane orders its own rows
+        size_t page_rows;
+        std::shared_ptr<BoundFlashOrder> bound;
+    };
     // A Projection with `outputs_`, otherwise a Filter.
     PhysicalBound(
         const String & id,
@@ -416,13 +449,7 @@ public:
         , outputs(std::move(outputs_))
         , observation(observation_)
     {
-        // A TiFlash Block with no columns signals EOF. Keep an internal
-        // column for row counts without advertising it as a logical field.
-        if (outputs && outputs->empty())
-        {
-            auto type = std::make_shared<DataTypeUInt8>();
-            sample.insert({type->createColumn(), type, "tiforth_" + id + "_row_count"});
-        }
+        keepRowCount();
         overSource();
         // Each operator evaluates a whole input block. A row's error fails its
         // block before any of its rows reach the parent, as natively and as a
@@ -443,6 +470,58 @@ public:
         , observation(observation_)
     {
         overSource();
+    }
+    // A TopN or a Sort hands on the first columns of its child, `output`.
+    PhysicalBound(
+        const String & id,
+        const PlanType & operation,
+        const FineGrainedShuffle & shuffle,
+        const String & req,
+        const PhysicalPlanNodePtr & child_,
+        Block output,
+        Reads keys,
+        Ordering ordering_,
+        Observation & observation_)
+        : PhysicalUnary(id, operation, output.getNamesAndTypes(), shuffle, req, child_)
+        , sample(std::move(output))
+        , reads(std::move(keys))
+        , outputs(Outputs(sample.columns()))
+        , ordering(std::move(ordering_))
+        , split_oversized_input(true)
+        , observation(observation_)
+    {
+        std::iota(outputs->begin(), outputs->end(), size_t(0));
+        keepRowCount();
+        overSource();
+    }
+    // This Projection computes keys of the order above it, whose executor it
+    // belongs to.
+    void computeKeys() { computes_keys = true; }
+    // Bind the order, once the members below it are known.
+    bool bindOrder(Failure & failure)
+    {
+        const auto below = members();
+        std::vector<BoundFlashOrderKey> keys;
+        for (size_t i = 0; i < inputs.size(); ++i)
+        {
+            const bool computed = inputs[i].kind == ResultColumn::Kind::Computed;
+            keys.push_back({
+                reads.fields[i],
+                computed ? below[inputs[i].pipe]->plan.get() : nullptr,
+                inputs[i].index,
+                ordering->descending[i],
+            });
+        }
+        auto * bound = tiflash_bind_order(
+            keys.data(),
+            keys.size(),
+            ordering->limit ? &*ordering->limit : nullptr,
+            ordering->per_lane,
+            ordering->page_rows,
+            failure.receiver());
+        if (bound)
+            ordering->bound.reset(bound, tiflash_drop_order);
+        return bound;
     }
     void allowFullReadWarnings(DAGContext & dag, const FullReadWarnings & full_read)
     {
@@ -490,13 +569,16 @@ public:
         observation.warning_budgets[execId()] = *warning_budget;
         observation.warning_budgets[selection->execId()] = *selection->warning_budget;
     }
-    void foldPredecessors(const Context & ctx)
+    // Take the fragment below into this one. The child stays as it is, for a
+    // native operator in place of this one.
+    void foldPredecessors()
     {
+#ifdef TIFORTH_SERVER_ADAPTER
         auto predecessor = std::dynamic_pointer_cast<PhysicalBound>(child);
         if (!predecessor)
             return;
         child = predecessor->child;
-        folded = std::move(predecessor->folded);
+        folded = predecessor->folded;
         folded.push_back(predecessor);
         if (!outputs)
         {
@@ -506,15 +588,24 @@ public:
         resolve(predecessor->columns);
         // Boundaries between the stages retain the layout and row order of
         // the offered page. Splitting a whole block could reorder errors,
-        // except under a LIMIT, where the first failing row's error counts.
-        split_oversized_input = hasLimit();
-        if (routeReceipt(ctx))
-        {
-            observation.folded_routes.erase(folded.back()->execId());
-            auto & routes = observation.folded_routes[execId()];
-            for (const auto & member : folded)
+        // except under a LIMIT, where the first failing row's error counts. An
+        // order takes its rows in anyway.
+        split_oversized_input = joinsLanes();
+#endif
+    }
+    // The executors that report as part of this one.
+    void recordFolded(const Context & ctx) const
+    {
+        if (!routeReceipt(ctx))
+            return;
+        FoldedRoutes routes;
+        for (const auto & member : folded)
+            if (!member->computes_keys)
                 routes.emplace_back(member->execId(), member->tp().toString());
-        }
+        if (routes.empty())
+            return;
+        observation.folded_routes.erase(routes.back().first);
+        observation.folded_routes[execId()] = std::move(routes);
     }
     const Block & getSampleBlock() const override { return sample; }
     void finalizeImpl(const Names & required) override
@@ -545,7 +636,7 @@ public:
         child->finalize(names);
     }
 
-    bool feedsAggregation() const { return !hasLimit() && !split_oversized_input; }
+    bool feedsAggregation() const { return !joinsLanes() && !split_oversized_input; }
     std::optional<ExpressionInput> fragmentInput(std::span<const size_t> slots) const
     {
         std::vector<ResultColumn> wanted;
@@ -563,10 +654,14 @@ public:
         auto pipes = fragmentPipes(*columns);
         return ExpressionInput{child, std::move(columns), std::move(pipes), std::move(routes)};
     }
-    bool hasLimit() const
+    // Whether the rows of a lane depend on the other lanes: a LIMIT counts them
+    // as they come, and an order hands them on together.
+    bool joinsLanes() const
     {
         const auto all = members();
-        return std::any_of(all.begin(), all.end(), [](const auto * member) { return member->limit.has_value(); });
+        return std::any_of(all.begin(), all.end(), [](const auto * member) {
+            return member->limit || member->ordering;
+        });
     }
 
 private:
@@ -579,6 +674,15 @@ private:
             all.push_back(member.get());
         all.push_back(this);
         return all;
+    }
+    // A TiFlash Block with no columns signals EOF. Keep an internal column for
+    // row counts without advertising it as a logical field.
+    void keepRowCount()
+    {
+        if (!outputs || !outputs->empty())
+            return;
+        auto type = std::make_shared<DataTypeUInt8>();
+        sample.insert({type->createColumn(), type, "tiforth_" + execId() + "_row_count"});
     }
     static ResultColumn hostColumn(const String & name)
     {
@@ -697,7 +801,7 @@ private:
                 slots.carried.data(),
                 slots.carried.size(),
                 member->limit ? &*member->limit : nullptr,
-                nullptr,
+                member->ordering ? member->ordering->bound.get() : nullptr,
             });
         }
         return pipes;
@@ -706,7 +810,7 @@ private:
     {
         // A warning-only parent used to make every bound filter yield rows.
         // Keep the offset check on those filters when their inputs are batched.
-        split_oversized_input = tp() == PlanType::Filter;
+        split_oversized_input = joinsLanes() || tp() == PlanType::Filter;
         if (auto * input = dynamic_cast<PhysicalBound *>(child.get()))
             input->guardOversizedInputs();
     }
@@ -714,7 +818,7 @@ private:
         PipelineExecutorContext & exec,
         PipelineExecGroupBuilder & group,
         Context & ctx,
-        size_t) override
+        size_t concurrency) override
     {
         std::vector<ResultColumn> computed;
         std::copy_if(results.begin(), results.end(), std::back_inserter(computed), [](const auto & column) {
@@ -725,7 +829,7 @@ private:
         Names folded_ids;
         folded_ids.reserve(folded.size());
         for (const auto & member : folded)
-            folded_ids.push_back(member->execId());
+            folded_ids.push_back(member->computes_keys ? String{} : member->execId());
         install(
             exec,
             group,
@@ -739,6 +843,34 @@ private:
             results,
             split_oversized_input,
             observation);
+        if (is_restore_concurrency && concurrency > 1 && !group.empty() && endsOnOneLane(group.concurrency()))
+            restoreLanes(exec, group, concurrency, ctx.getSettingsRef().max_buffered_bytes_in_executor);
+    }
+    // The rows of a TopN come on one lane. Those of a small one are not worth a
+    // queue, by the measure of PhysicalTopN.
+    bool endsOnOneLane(size_t lanes) const
+    {
+        const auto all = members();
+        return std::any_of(all.begin(), all.end(), [lanes](const auto * member) {
+            const auto & order = member->ordering;
+            return order && !order->per_lane && order->limit && *order->limit > 10000 / lanes;
+        });
+    }
+    // What restoreConcurrency does for a native operator that ends with one lane.
+    void restoreLanes(
+        PipelineExecutorContext & exec,
+        PipelineExecGroupBuilder & group,
+        size_t concurrency,
+        Int64 max_buffered_bytes) const
+    {
+        const auto queue = SharedQueue::build(exec, group.concurrency(), concurrency, max_buffered_bytes);
+        group.transform([&](auto & builder) {
+            builder.setSinkOp(std::make_unique<SharedQueueSinkOp>(exec, log->identifier(), queue.first));
+        });
+        const auto header = group.getCurrentHeader();
+        group.addGroup();
+        for (size_t lane = 0; lane < concurrency; ++lane)
+            group.addConcurrency(std::make_unique<RestoredLane>(exec, log->identifier(), header, queue.second));
     }
     Block sample;
     std::vector<ResultColumn> results; // of `sample`
@@ -748,38 +880,50 @@ private:
     Reads reads;
     std::optional<Outputs> outputs;
     std::optional<UInt64> limit;
+    std::optional<Ordering> ordering;
+    bool computes_keys = false;
     std::vector<std::shared_ptr<PhysicalBound>> folded;
     bool split_oversized_input = false;
     std::optional<BoundFlashWarningBudget> warning_budget;
     Observation & observation;
 };
 
-PhysicalPlanNodePtr plan(
-    const Context & ctx,
+// TiForth or its adapter declines a stage before the route is committed, and it
+// runs natively.
+void decline(
+    Observation & audit,
     const String & id,
-    const String & req,
-    const Expressions & roots,
-    const String & wire,
-    const PhysicalPlanNodePtr & child,
-    bool filter)
+    const String & source,
+    const String & reason,
+    const char * inventory)
 {
-    Observation * audit;
-    std::optional<FullReadWarnings> full_read;
-    {
-        std::lock_guard lock(registration_mutex);
-        auto it = registrations.find(&ctx);
-        if (it == registrations.end() || !it->second.enabled)
-            return {};
-        audit = it->second.audit;
-        full_read = it->second.full_read;
-    }
-    Encoding encoded;
-    const auto & dag = ctx.getDAGContext()->dag_request;
+    audit.recordStage(id, {.catalog_decline = reason, .decline_source = source, .native_reason = inventory});
+}
+// The bridge did not bind a stage. Any failure but a decline fails the statement.
+void refused(Observation & audit, const String & id, const Failure & failure)
+{
+    if (failure.origin == "unknown_scalar")
+        return decline(audit, id, failure.origin, failure.message, "S21");
+    if (failure.origin == "tiforth_catalog_decline")
+        return decline(audit, id, failure.origin, failure.message, "F11");
+    audit.recordFailure(failure);
+    failure.check(false);
+}
+// How `child` declares its columns `slots`, which `expressions` read. Nothing
+// when TiForth cannot read one.
+std::optional<std::vector<BoundFlashType>> declareInputs(
+    const Context & ctx,
+    Observation & audit,
+    const String & id,
+    const PhysicalPlanNodePtr & child,
+    const Expressions & expressions,
+    std::span<const size_t> slots)
+{
     const auto & child_schema = child->getSchema();
     std::vector<std::optional<BoundFlashType>> source(child_schema.size());
     bool mismatched_scan_width = false;
     // The scan is the authoritative declaration for all its slots.
-    dag.traverse([&](const tipb::Executor & op) {
+    ctx.getDAGContext()->dag_request.traverse([&](const tipb::Executor & op) {
         if (op.executor_id() == child->execId() && op.has_tbl_scan())
         {
             if (size_t(op.tbl_scan().columns_size()) != source.size())
@@ -795,9 +939,119 @@ PhysicalPlanNodePtr plan(
     });
     if (mismatched_scan_width)
     {
-        audit->recordStage(id, {.native_reason = "F06"});
+        audit.recordStage(id, {.native_reason = "F06"});
         return {};
     }
+    auto fields = resolveInputFields(child_schema, std::move(source), expressions, slots);
+    if (!fields)
+        audit.recordStage(id, {.native_reason = "F07"});
+    return fields;
+}
+// Find the columns of `child` that `expressions` read.
+bool readInputs(
+    const Context & ctx,
+    Observation & audit,
+    const String & id,
+    const PhysicalPlanNodePtr & child,
+    const Expressions & expressions,
+    Encoding & encoded)
+{
+    std::set<size_t> slots;
+    for (const auto & e : expressions)
+        readSlots(e, slots);
+    encoded.slots.assign(slots.begin(), slots.end());
+    auto fields = declareInputs(ctx, audit, id, child, expressions, encoded.slots);
+    if (!fields)
+        return false;
+    encoded.fields = std::move(*fields);
+    return true;
+}
+void submit(Observation & audit, const String & id, const String & wire)
+{
+    audit.recordStage(id, {.submissions = 1});
+    ++audit.submissions;
+    audit.plans.push_back(wire);
+}
+// Encode `expressions` as the roots of a program.
+bool encode(Observation & audit, const String & id, const Expressions & expressions, Encoding & encoded)
+{
+    try
+    {
+        for (const auto & e : expressions)
+        {
+            const auto index = encoded.add(e);
+            if (!index)
+            {
+                decline(audit, id, encoded.unknown->source, std::to_string(encoded.unknown->raw), "F38");
+                return false;
+            }
+            encoded.roots.push_back(*index);
+        }
+        return true;
+    }
+    catch (const std::logic_error & e)
+    {
+        decline(audit, id, "host_encoding", e.what(), "F08");
+    }
+    catch (const DB::Exception & e)
+    {
+        decline(audit, id, "host_encoding", e.message(), "F08");
+    }
+    return false;
+}
+// The native types of the results of `expressions`, from their tipb declarations.
+std::optional<DataTypes> resultTypes(Observation & audit, const String & id, const Expressions & expressions)
+{
+    try
+    {
+        DataTypes types;
+        for (const auto & e : expressions)
+            types.push_back(getDataTypeByFieldTypeForComputingLayer(e.field_type()));
+        return types;
+    }
+    catch (const DB::Exception & e)
+    {
+        decline(audit, id, "host_result_type", e.message(), "F09");
+        return {};
+    }
+}
+PlanPtr bindProgram(const Context & ctx, Observation & audit, const String & id, const Encoding & encoded, bool filter)
+{
+    Failure failure;
+    auto * handle = tiflash_bind_plan(
+        encoded.fields.data(),
+        encoded.fields.size(),
+        encoded.exprs.data(),
+        encoded.exprs.size(),
+        encoded.roots.data(),
+        encoded.roots.size(),
+        filter,
+        dagSettings(*ctx.getDAGContext()->dag_request),
+        failure.receiver());
+    if (!handle)
+    {
+        refused(audit, id, failure);
+        return {};
+    }
+    PlanPtr bound(handle, tiflash_drop_plan);
+    if (auto * probe = receipt_probe.load())
+        ++probe->expression_binds;
+    return bound;
+}
+PhysicalPlanNodePtr plan(
+    const Context & ctx,
+    const String & id,
+    const String & req,
+    const Expressions & roots,
+    const String & wire,
+    const PhysicalPlanNodePtr & child,
+    bool filter)
+{
+    const auto query = enabledQuery(ctx);
+    if (!query)
+        return {};
+    auto & audit = *query->audit;
+    const auto & child_schema = child->getSchema();
     // The roots TiForth evaluates.
     const Expressions * computed = &roots;
     Expressions projected;
@@ -810,82 +1064,18 @@ PhysicalPlanNodePtr plan(
             if (!outputs->emplace_back(carriedSlot(e, child_schema)))
                 *projected.Add() = e;
     }
-    std::set<size_t> slots;
-    for (const auto & e : *computed)
-        readSlots(e, slots);
-    encoded.slots.assign(slots.begin(), slots.end());
-    auto fields = resolveInputFields(child_schema, std::move(source), *computed, encoded.slots);
-    if (!fields)
-    {
-        audit->recordStage(id, {.native_reason = "F07"});
+    Encoding encoded;
+    if (!readInputs(ctx, audit, id, child, *computed, encoded))
         return {};
-    }
-    encoded.fields = std::move(*fields);
-    audit->recordStage(id, {.submissions = 1});
-    ++audit->submissions;
-    audit->plans.push_back(wire);
-    // Record capabilities that the adapter explicitly declines. Errors from
-    // the bridge or local preparation fail the statement.
-    const auto decline = [&](const String & source, const String & reason, const char * inventory) {
-        audit->recordStage(id, {.catalog_decline = reason, .decline_source = source, .native_reason = inventory});
-        return PhysicalPlanNodePtr{};
-    };
-    std::vector<size_t> programs;
-    try
-    {
-        for (const auto & e : *computed)
-        {
-            const auto index = encoded.add(e);
-            if (!index)
-                return decline(encoded.unknown->source, std::to_string(encoded.unknown->raw), "F38");
-            programs.push_back(*index);
-        }
-    }
-    catch (const std::logic_error & e)
-    {
-        return decline("host_encoding", e.what(), "F08");
-    }
-    catch (const DB::Exception & e)
-    {
-        return decline("host_encoding", e.message(), "F08");
-    }
-    // A Projection result's native type, taken from its tipb declaration.
-    std::vector<DataTypePtr> result_types;
-    if (!filter)
-    {
-        try
-        {
-            for (const auto & e : roots)
-                result_types.push_back(getDataTypeByFieldTypeForComputingLayer(e.field_type()));
-        }
-        catch (const DB::Exception & e)
-        {
-            return decline("host_result_type", e.message(), "F09");
-        }
-    }
-    Failure failure;
-    auto handle = tiflash_bind_plan(
-        encoded.fields.data(),
-        encoded.fields.size(),
-        encoded.exprs.data(),
-        encoded.exprs.size(),
-        programs.data(),
-        programs.size(),
-        filter,
-        dagSettings(*dag),
-        failure.receiver());
-    if (!handle)
-    {
-        if (failure.origin == "unknown_scalar")
-            return decline(failure.origin, failure.message, "S21");
-        if (failure.origin == "tiforth_catalog_decline")
-            return decline(failure.origin, failure.message, "F11");
-        audit->recordFailure(failure);
-        failure.check(false);
-    }
-    PlanPtr bound(handle, tiflash_drop_plan);
-    if (auto * probe = receipt_probe.load())
-        ++probe->expression_binds;
+    submit(audit, id, wire);
+    if (!encode(audit, id, *computed, encoded))
+        return {};
+    std::optional<DataTypes> result_types;
+    if (!filter && !(result_types = resultTypes(audit, id, roots)))
+        return {};
+    auto bound = bindProgram(ctx, audit, id, encoded, filter);
+    if (!bound)
+        return {};
     Block result;
     if (filter)
         result = passedOn(child->getSampleBlock());
@@ -907,7 +1097,7 @@ PhysicalPlanNodePtr plan(
             {
                 name = "tiforth_" + id + "_" + std::to_string(i);
             }
-            const auto & type = result_types[static_cast<size_t>(i)];
+            const auto & type = (*result_types)[static_cast<size_t>(i)];
             const auto & native_sample = actions->getSampleBlock();
             ColumnPtr column;
             if ((isLiteralExpr(e) || e.tp() == tipb::ColumnRef) && native_sample.has(name))
@@ -930,12 +1120,137 @@ PhysicalPlanNodePtr plan(
         std::move(bound),
         PhysicalBound::Reads{std::move(encoded.slots), std::move(encoded.fields)},
         std::move(outputs),
-        *audit);
-    if (full_read)
-        physical->allowFullReadWarnings(*ctx.getDAGContext(), *full_read);
-#ifdef TIFORTH_SERVER_ADAPTER
-    physical->foldPredecessors(ctx);
-#endif
+        audit);
+    if (query->full_read)
+        physical->allowFullReadWarnings(*ctx.getDAGContext(), *query->full_read);
+    physical->foldPredecessors();
+    physical->recordFolded(ctx);
+    return physical;
+}
+// The header of an operator that passes the columns of a node's schema on.
+Block schemaColumns(const PhysicalPlanNode & node)
+{
+    Block block;
+    for (const auto & field : node.getSchema())
+        block.insert(node.getSampleBlock().getByName(field.name));
+    return passedOn(block);
+}
+// A Projection that hands on the columns of `child` and then the results of
+// `keys`, by which the executor `id` orders its rows.
+std::shared_ptr<PhysicalBound> planKeys(
+    const Context & ctx,
+    Observation & audit,
+    const String & id,
+    const String & req,
+    const Expressions & keys,
+    const PhysicalPlanNodePtr & child)
+{
+    Encoding encoded;
+    if (!readInputs(ctx, audit, id, child, keys, encoded) || !encode(audit, id, keys, encoded))
+        return {};
+    const auto types = resultTypes(audit, id, keys);
+    if (!types)
+        return {};
+    auto bound = bindProgram(ctx, audit, id, encoded, false);
+    if (!bound)
+        return {};
+    Block result = schemaColumns(*child);
+    PhysicalBound::Outputs outputs(result.columns());
+    std::iota(outputs.begin(), outputs.end(), size_t(0));
+    for (size_t i = 0; i < types->size(); ++i)
+    {
+        const auto & type = (*types)[i];
+        result.insert({type->createColumn(), type, "tiforth_" + id + "_key_" + std::to_string(i)});
+        outputs.emplace_back();
+    }
+    auto physical = std::make_shared<PhysicalBound>(
+        id,
+        req,
+        child,
+        std::move(result),
+        std::move(bound),
+        PhysicalBound::Reads{std::move(encoded.slots), std::move(encoded.fields)},
+        std::move(outputs),
+        audit);
+    physical->computeKeys();
+    physical->foldPredecessors();
+    return physical;
+}
+PhysicalPlanNodePtr planOrder(
+    const Context & ctx,
+    const String & id,
+    const PlanType & type,
+    const FineGrainedShuffle & shuffle,
+    const String & req,
+    const google::protobuf::RepeatedPtrField<tipb::ByItem> & items,
+    const String & wire,
+    std::optional<UInt64> limit,
+    bool per_lane,
+    const PhysicalPlanNodePtr & child)
+{
+    auto & audit = *enabledQuery(ctx)->audit;
+    submit(audit, id, wire);
+    const auto & settings = ctx.getSettingsRef();
+    if (settings.max_bytes_before_external_sort > 0 || ctx.getDAGContext()->isInAutoSpillMode())
+    {
+        decline(audit, id, "tiflash_order_binding", "an order that may spill", "F28");
+        return {};
+    }
+    // A key that is no column of the child is one of a Projection between them,
+    // behind the child's columns.
+    const size_t width = child->getSchema().size();
+    PhysicalBound::Reads keys;
+    PhysicalBound::Ordering ordering{
+        .descending = {},
+        .limit = limit,
+        .per_lane = per_lane,
+        .page_rows = settings.max_block_size,
+        .bound = {}};
+    Expressions columns, computed;
+    std::vector<size_t> slots; // of `columns`
+    for (const auto & item : items)
+    {
+        const auto & key = item.expr();
+        ordering.descending.push_back(item.desc());
+        if (key.tp() == tipb::ColumnRef)
+        {
+            slots.push_back(static_cast<size_t>(decodeDAGInt64(key.val())));
+            keys.slots.push_back(slots.back());
+            *columns.Add() = key;
+        }
+        else
+        {
+            keys.slots.push_back(width + computed.size());
+            *computed.Add() = key;
+        }
+    }
+    const auto declared = declareInputs(ctx, audit, id, child, columns, slots);
+    if (!declared)
+        return {};
+    auto column = declared->begin();
+    for (const auto & item : items)
+        keys.fields.push_back(item.expr().tp() == tipb::ColumnRef ? *column++ : describe(item.expr().field_type()));
+    PhysicalPlanNodePtr input = child;
+    if (!computed.empty() && !(input = planKeys(ctx, audit, id, req, computed, child)))
+        return {};
+    auto physical = std::make_shared<PhysicalBound>(
+        id,
+        type,
+        shuffle,
+        req,
+        input,
+        schemaColumns(*child),
+        std::move(keys),
+        std::move(ordering),
+        audit);
+    physical->foldPredecessors();
+    Failure failure;
+    if (!physical->bindOrder(failure))
+    {
+        refused(audit, id, failure);
+        return {};
+    }
+    physical->recordFolded(ctx);
     return physical;
 }
 } // namespace
@@ -1293,7 +1608,7 @@ std::optional<ExpressionInput> expressionInput(const PhysicalPlanNodePtr & child
 void recordSegmentCut(const Context & ctx, const String & root_id, const PhysicalPlanNodePtr & child)
 {
     const auto * bound = dynamic_cast<const PhysicalBound *>(child.get());
-    if (!bound || !bound->hasLimit())
+    if (!bound || !bound->joinsLanes())
         return;
     std::lock_guard lock(registration_mutex);
     if (const auto it = registrations.find(&ctx); it != registrations.end())
@@ -1443,20 +1758,37 @@ PhysicalPlanNodePtr planLimit(
     const tipb::Limit & p,
     const PhysicalPlanNodePtr & child)
 {
-    if (!registered(ctx))
+    const auto query = registered(ctx) ? enabledQuery(ctx) : std::nullopt;
+    if (!query)
         return nullptr;
-    Observation * audit;
-    {
-        std::lock_guard lock(registration_mutex);
-        const auto it = registrations.find(&ctx);
-        if (it == registrations.end() || !it->second.enabled)
-            return nullptr;
-        audit = it->second.audit;
-    }
-    auto physical = std::make_shared<PhysicalBound>(id, req, child, p.limit(), *audit);
-#ifdef TIFORTH_SERVER_ADAPTER
-    physical->foldPredecessors(ctx);
-#endif
+    auto physical = std::make_shared<PhysicalBound>(id, req, child, p.limit(), *query->audit);
+    physical->foldPredecessors();
+    physical->recordFolded(ctx);
     return physical;
+}
+PhysicalPlanNodePtr planTopN(
+    const Context & ctx,
+    const String & id,
+    const String & req,
+    const tipb::TopN & p,
+    const PhysicalPlanNodePtr & child)
+{
+    // PhysicalTopN refuses a TopN without a key.
+    if (!enabled(ctx) || p.order_by_size() == 0)
+        return nullptr;
+    // TiDB derives such a TopN from a window for TiKV only.
+    if (p.partition_by_size() != 0)
+        throw TiFlashException("TopN executor with partition by exprs", Errors::Planner::BadRequest);
+    return planOrder(
+        ctx,
+        id,
+        PlanType::TopN,
+        child->getFineGrainedShuffle(),
+        req,
+        p.order_by(),
+        p.SerializeAsString(),
+        p.limit(),
+        false,
+        child);
 }
 } // namespace DB::TiForthBound

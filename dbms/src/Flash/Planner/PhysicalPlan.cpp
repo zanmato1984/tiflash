@@ -124,9 +124,13 @@ void PhysicalPlan::build(const tipb::Executor * executor)
         break;
     }
     case tipb::ExecType::TypeTopN:
+    {
         GET_METRIC(tiflash_coprocessor_executor_count, type_topn).Increment();
-        pushBack(PhysicalTopN::build(context, executor_id, log, executor->topn(), popBack()));
+        auto child = popBack();
+        auto bound = TiForthBound::planTopN(context, executor_id, log->identifier(), executor->topn(), child);
+        pushBack(bound ? bound : PhysicalTopN::build(context, executor_id, log, executor->topn(), child));
         break;
+    }
     case tipb::ExecType::TypeSelection:
     {
         GET_METRIC(tiflash_coprocessor_executor_count, type_sel).Increment();

@@ -25,15 +25,30 @@ public:
         for (size_t member = 0; member < members; ++member)
             infos.push_back(std::make_shared<OperatorProfileInfo>());
     }
+    // `ids` names the executor of each member below the owner, from the source
+    // upward. A member without a name computes the keys of the order above it.
+    explicit FoldedProfile(std::span<const String> ids)
+        : FoldedProfile(ids.size())
+    {
+        for (size_t member = 0; member < ids.size(); ++member)
+            if (ids[member].empty())
+                infos[member].reset();
+    }
     // The owner is the last member, or an aggregation above them all. TiFlash
     // counts its rows itself.
     void add(const BoundFlashPipeCall & call)
     {
-        if (call.member >= infos.size())
+        auto member = call.member;
+        const bool keys = member < infos.size() && !infos[member];
+        member += keys;
+        if (member >= infos.size())
             return;
-        auto & info = *infos[call.member];
-        info.rows += call.rows;
-        info.blocks += call.rows != 0;
+        auto & info = *infos[member];
+        if (!keys)
+        {
+            info.rows += call.rows;
+            info.blocks += call.rows != 0;
+        }
         info.execution_time += call.nanoseconds;
         time += call.nanoseconds;
     }
@@ -45,6 +60,8 @@ public:
     {
         for (size_t member = 0; member < ids.size(); ++member)
         {
+            if (ids[member].empty())
+                continue;
             OperatorProfileInfos profiles;
             profiles.reserve(lanes.size());
             for (const auto * lane : lanes)

@@ -123,7 +123,7 @@ public:
         Observation & audit_,
         const String & executor_id,
         size_t lane,
-        size_t folded_members,
+        std::span<const String> folded_ids,
         const std::shared_ptr<FragmentBoundaryReceipt> & receipt)
         : TransformOp(exec, req)
         , ctx(ctx_)
@@ -134,7 +134,7 @@ public:
         , split_oversized_input(split_oversized_input_)
         , audit(audit_)
         , task_id(lane)
-        , folded(folded_members)
+        , folded(folded_ids)
         , account(
               std::make_shared<TiForthBlocks::Account>(
                   TiForthBlocks::Account{exec.getMemoryTracker(), audit.memory, {}}))
@@ -559,7 +559,7 @@ void install(
                 audit,
                 executor_id,
                 lane,
-                folded_ids.size(),
+                folded_ids,
                 receipt));
 
     std::vector<BoundFlashLane> lanes;

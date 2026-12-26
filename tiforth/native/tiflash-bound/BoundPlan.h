@@ -202,6 +202,14 @@ PhysicalPlanNodePtr planLimit(
     const String &,
     const tipb::Limit &,
     const PhysicalPlanNodePtr &);
+// The first rows over all lanes. The child stays as it is when TiForth declines
+// the order.
+PhysicalPlanNodePtr planTopN(
+    const Context &,
+    const String &,
+    const String &,
+    const tipb::TopN &,
+    const PhysicalPlanNodePtr &);
 using PlanPtr = std::shared_ptr<BoundFlashPlan>;
 // Which columns of the host's block a fragment takes, and where each of its
 // pipes finds the columns of its page. A column that no expression reads stays
@@ -241,8 +249,9 @@ struct ExpressionInput
 bool feedsAggregation(const PhysicalPlanNodePtr & child);
 // That input, exporting the columns `slots` of the child's sample block.
 std::optional<ExpressionInput> expressionInput(const PhysicalPlanNodePtr & child, std::span<const size_t> slots);
-// An aggregation ends the fragment below it at a LIMIT: its build tasks would
-// reach the LIMIT in no order, and the LIMIT ends their input early.
+// An aggregation ends the fragment below it at a LIMIT or an order: its build
+// tasks would reach the LIMIT in no order, and an order hands on its rows only
+// after their input has ended.
 void recordSegmentCut(const Context &, const String & root_id, const PhysicalPlanNodePtr & child);
 String segmentCut(const Context &, const String & root_id);
 void recordExecutionFailure(const Context &, const Failure &);
@@ -253,7 +262,8 @@ void install(
     Context &,
     const String &,
     const String & executor_id,
-    // The executors of every pipe but the last.
+    // The executor of every pipe but the last. Empty for one that computes the
+    // keys of the order above it.
     std::span<const String> folded_ids,
     std::span<const BoundFlashFragmentPipe>,
     const FragmentColumnsPtr &,
