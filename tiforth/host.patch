@@ -1,0 +1,1099 @@
+diff --git a/dbms/src/Common/LooseBoundedMPMCQueue.h b/dbms/src/Common/LooseBoundedMPMCQueue.h
+index e392249f85..12f7c896ed 100644
+--- a/dbms/src/Common/LooseBoundedMPMCQueue.h
++++ b/dbms/src/Common/LooseBoundedMPMCQueue.h
+@@ -345,7 +345,11 @@ private:
+     {
+         T data;
+         Int64 memory_usage;
++#if defined(TIFORTH_COUNT_QUEUE_OWNERSHIP_PROBE) || defined(TIFORTH_COUNT_QUEUE_ADAPTER)
++        DataWithMemoryUsage(T && data_, Int64 memory_usage_)
++#else
+         DataWithMemoryUsage(const T && data_, Int64 memory_usage_)
++#endif
+             : data(std::move(data_))
+             , memory_usage(memory_usage_)
+         {}
+diff --git a/dbms/src/Common/MemoryTracker.cpp b/dbms/src/Common/MemoryTracker.cpp
+index 8b93af0bd7..30388353ab 100644
+--- a/dbms/src/Common/MemoryTracker.cpp
++++ b/dbms/src/Common/MemoryTracker.cpp
+@@ -14,6 +14,10 @@
+ // See the License for the specific language governing permissions and
+ // limitations under the License.
+
++#ifdef TIFORTH_GROUPED_COUNT_RETAINED_ACCOUNT
++#include "tiflash/RetainedTrackerChain.h"
++#endif
++
+ #include <Common/Exception.h>
+ #include <Common/FmtUtils.h>
+ #include <Common/MemoryTracker.h>
+@@ -342,6 +346,19 @@ void MemoryTracker::free(Int64 size)
+
+ void MemoryTracker::reset()
+ {
++#ifdef TIFORTH_GROUPED_COUNT_RETAINED_ACCOUNT
++    // ProcessList may reach idle while Arrow still owns bytes in this tracker.
++    // Preserve its amount and the matching metric, then reinitialize the limit
++    // and high-water mark for the next query as on an ordinary idle reset.
++    auto fence = DB::TiForthGroupedCount::RetainedTrackerChain::lockForReset(this);
++    if (fence.retained)
++    {
++        peak.store(amount.load(std::memory_order_relaxed), std::memory_order_relaxed);
++        limit.store(0, std::memory_order_relaxed);
++        reportAmount();
++        return;
++    }
++#endif
+     if (!next.load(std::memory_order_relaxed))
+         CurrentMetrics::sub(metric, amount.load(std::memory_order_relaxed));
+
+diff --git a/dbms/src/Debug/MockStorage.cpp b/dbms/src/Debug/MockStorage.cpp
+--- a/dbms/src/Debug/MockStorage.cpp
++++ b/dbms/src/Debug/MockStorage.cpp
+@@ -32,12 +32,62 @@
+
+ namespace DB
+ {
++namespace tests
++{
++#if defined(TIFORTH_ADAPTER_BOUND)
++void observeBoundMockScanColumns(const TiDB::ColumnInfos &);
++void boundReadColumns(Context &, Int64, NamesAndTypes &);
++void supplyBoundedReadRanges(Context &, Int64, MvccQueryInfo &, Names &);
++#endif
++#if defined(TIFORTH_FIXTURE_BOUNDED_READ)
++void supplyBoundedReadRanges(Context &, Int64, MvccQueryInfo &);
++#endif
++}
++namespace
++{
++TiDB::ColumnInfos scanColumnInfos(const MockColumnInfoVec & schema, [[maybe_unused]] const Names & names)
++{
++#if defined(TIFORTH_ADAPTER_BOUND)
++    const auto all_columns = mockColumnInfosToTiDBColumnInfos(schema);
++    TiDB::ColumnInfos selected;
++    for (const auto & name : names)
++    {
++        auto field = std::find_if(all_columns.begin(), all_columns.end(), [&](const auto & col) { return col.name == name; });
++        RUNTIME_CHECK(field != all_columns.end());
++        selected.push_back(*field);
++        if (field->name == MutSup::extra_handle_column_name)
++            selected.back().id = MutSup::extra_handle_id;
++    }
++    tests::observeBoundMockScanColumns(selected);
++    return selected;
++#else
++    return mockColumnInfosToTiDBColumnInfos(schema);
++#endif
++}
++} // namespace
+ /// for table scan
+ void MockStorage::addTableSchema(const String & name, const MockColumnInfoVec & columnInfos)
+ {
+     name_to_id_map[name] = MockTableIdGenerator::instance().nextTableId();
+     table_schema[getTableId(name)] = columnInfos;
+     addTableInfo(name, columnInfos);
++}
++
++void MockStorage::addTableBlock(const TableInfo & table, const Block & block)
++{
++    RUNTIME_CHECK(block.columns() == table.columns.size());
++    MockColumnInfoVec declarations;
++    for (const auto & info : table.columns)
++    {
++        const auto & actual = block.getByName(info.name);
++        RUNTIME_CHECK(actual.column_id == info.id);
++        declarations.push_back({info.name, info.tp, !info.hasNotNullFlag(), info.collate});
++    }
++    name_to_id_map[table.name] = table.id;
++    table_infos[table.name] = table;
++    table_schema[table.id] = std::move(declarations);
++    table_columns[table.id] = block.getColumnsWithTypeAndName();
++    table_scan_concurrency_hint[table.id] = 1;
+ }
+
+ void MockStorage::addTableData(const String & name, ColumnsWithTypeAndName & columns)
+@@ -133,11 +183,25 @@
+         }
+         astptr->children.emplace_back(new ASTIdentifier(columns[0].name));
+
++        // A replicated nonclustered table imports the SQL-generated row key.
++        // Keep it out of the user column list so the DM handle has id -1.
++#if defined(TIFORTH_ADAPTER_BOUND) || defined(TIFORTH_FIXTURE_BOUNDED_READ)
++        const bool imported = columns[0].name == MutSup::extra_handle_column_name;
++#else
++        const bool imported = false;
++#endif
++        std::optional<TiDB::TableInfo> input_info;
++        if (imported)
++        {
++            input_info = getTableInfoForDeltaMerge(name);
++            input_info->columns.erase(input_info->columns.begin());
++            input_info->pk_is_handle = false;
++        }
+         storage_delta_merge_map[table_id] = StorageDeltaMerge::create(
+             "TiFlash",
+             /* db_name= */ "default",
+             name,
+-            std::nullopt,
++            imported ? DM::OptionTableInfoConstRef(std::cref(*input_info)) : std::nullopt,
+             ColumnsDescription{names_and_types_list},
+             astptr,
+             0,
+@@ -148,7 +212,7 @@
+         storage->startup();
+
+         // write data to DeltaMergeStorage
+-        ASTPtr insertptr(new ASTInsertQuery());
++        ASTPtr insertptr(new ASTInsertQuery(imported));
+         BlockOutputStreamPtr output = storage->write(insertptr, context.getSettingsRef());
+
+         Block insert_block{columns};
+@@ -183,6 +247,11 @@
+         context.getSettingsRef().resolve_locks,
+         std::numeric_limits<UInt64>::max(),
+         scan_context);
++#if defined(TIFORTH_ADAPTER_BOUND)
++    tests::supplyBoundedReadRanges(context, table_id, *query_info.mvcc_query_info, column_names);
++#elif defined(TIFORTH_FIXTURE_BOUNDED_READ)
++    tests::supplyBoundedReadRanges(context, table_id, *query_info.mvcc_query_info);
++#endif
+     return {storage, column_names, query_info};
+ }
+
+@@ -204,8 +273,14 @@
+     auto [storage, column_names, query_info] = prepareForRead(context, table_id, keep_order);
+     if (filter_conditions && filter_conditions->hasValue())
+     {
++#if defined(TIFORTH_ADAPTER_BOUND)
++        auto requested_schema = names_and_types_map_for_delta_merge[table_id];
++        tests::boundReadColumns(context, table_id, requested_schema);
++        auto analyzer = std::make_unique<DAGExpressionAnalyzer>(requested_schema, context);
++#else
+         auto analyzer = std::make_unique<DAGExpressionAnalyzer>(names_and_types_map_for_delta_merge[table_id], context);
+-        auto scan_column_infos = mockColumnInfosToTiDBColumnInfos(table_schema_for_delta_merge[table_id]);
++#endif
++        auto scan_column_infos = scanColumnInfos(table_schema_for_delta_merge[table_id], column_names);
+         query_info.dag_query = std::make_unique<DAGQueryInfo>(
+             filter_conditions->conditions,
+             empty_ann_query_info,
+@@ -236,7 +311,7 @@
+     else
+     {
+         static const google::protobuf::RepeatedPtrField<tipb::Expr> empty_filters{};
+-        auto scan_column_infos = mockColumnInfosToTiDBColumnInfos(table_schema_for_delta_merge[table_id]);
++        auto scan_column_infos = scanColumnInfos(table_schema_for_delta_merge[table_id], column_names);
+         query_info.dag_query = std::make_unique<DAGQueryInfo>(
+             empty_filters,
+             empty_ann_query_info,
+@@ -267,8 +342,14 @@
+     auto [storage, column_names, query_info] = prepareForRead(context, table_id, keep_order);
+     if (filter_conditions && filter_conditions->hasValue())
+     {
++#if defined(TIFORTH_ADAPTER_BOUND)
++        auto requested_schema = names_and_types_map_for_delta_merge[table_id];
++        tests::boundReadColumns(context, table_id, requested_schema);
++        auto analyzer = std::make_unique<DAGExpressionAnalyzer>(requested_schema, context);
++#else
+         auto analyzer = std::make_unique<DAGExpressionAnalyzer>(names_and_types_map_for_delta_merge[table_id], context);
+-        auto scan_column_infos = mockColumnInfosToTiDBColumnInfos(table_schema_for_delta_merge[table_id]);
++#endif
++        auto scan_column_infos = scanColumnInfos(table_schema_for_delta_merge[table_id], column_names);
+         query_info.dag_query = std::make_unique<DAGQueryInfo>(
+             filter_conditions->conditions,
+             empty_ann_query_info,
+@@ -304,7 +385,7 @@
+     else
+     {
+         static const google::protobuf::RepeatedPtrField<tipb::Expr> empty_filters{};
+-        auto scan_column_infos = mockColumnInfosToTiDBColumnInfos(table_schema_for_delta_merge[table_id]);
++        auto scan_column_infos = scanColumnInfos(table_schema_for_delta_merge[table_id], column_names);
+         query_info.dag_query = std::make_unique<DAGQueryInfo>(
+             empty_filters,
+             empty_ann_query_info,
+diff --git a/dbms/src/Debug/MockStorage.h b/dbms/src/Debug/MockStorage.h
+index df834eab23..ad0cf242c4 100644
+--- a/dbms/src/Debug/MockStorage.h
++++ b/dbms/src/Debug/MockStorage.h
+@@ -72,6 +72,9 @@ public:
+
+     void addTableData(const String & name, ColumnsWithTypeAndName & columns);
+
++    /// Register a native storage block using its existing table and column IDs.
++    void addTableBlock(const TableInfo & table, const Block & block);
++
+     void addTableScanConcurrencyHint(const String & name, size_t concurrency_hint);
+
+     MockColumnInfoVec getTableSchema(const String & name);
+diff --git a/dbms/src/Flash/Coprocessor/DAGDriver.cpp b/dbms/src/Flash/Coprocessor/DAGDriver.cpp
+index daa760cc3c..e1a88b4e2c 100644
+--- a/dbms/src/Flash/Coprocessor/DAGDriver.cpp
++++ b/dbms/src/Flash/Coprocessor/DAGDriver.cpp
+@@ -18,6 +18,8 @@
+ #include <DataStreams/BlockIO.h>
+ #include <DataStreams/IProfilingBlockInputStream.h>
+ #include <DataStreams/copyData.h>
++#include "tiflash-bound/BoundDiagnostic.h"
++
+ #include <Flash/Coprocessor/DAGContext.h>
+ #include <Flash/Coprocessor/DAGDriver.h>
+ #include <Flash/Coprocessor/DAGUtils.h>
+@@ -333,14 +335,14 @@ void DAGDriver<Kind>::recordError(Int32 err_code, const String & err_msg)
+         cop_response->Clear();
+         tipb::Error * error = cop_response->mutable_error();
+         error->set_code(err_code);
+-        error->set_msg(err_msg);
++        TiForthBound::setWireMessage(*error, err_msg);
+     }
+     else if constexpr (Kind == DAGRequestKind::CopStream)
+     {
+         tipb::SelectResponse dag_response;
+         tipb::Error * error = dag_response.mutable_error();
+         error->set_code(err_code);
+-        error->set_msg(err_msg);
++        TiForthBound::setWireMessage(*error, err_msg);
+         coprocessor::Response err_response;
+         err_response.set_data(dag_response.SerializeAsString());
+         cop_writer->Write(err_response);
+@@ -350,7 +352,7 @@ void DAGDriver<Kind>::recordError(Int32 err_code, const String & err_msg)
+         tipb::SelectResponse dag_response;
+         tipb::Error * error = dag_response.mutable_error();
+         error->set_code(err_code);
+-        error->set_msg(err_msg);
++        TiForthBound::setWireMessage(*error, err_msg);
+         coprocessor::BatchResponse err_response;
+         err_response.set_data(dag_response.SerializeAsString());
+         batch_cop_writer->Write(err_response);
+diff --git a/dbms/src/Flash/Coprocessor/DAGUtils.cpp b/dbms/src/Flash/Coprocessor/DAGUtils.cpp
+index 3a5070a119..09091d56eb 100644
+--- a/dbms/src/Flash/Coprocessor/DAGUtils.cpp
++++ b/dbms/src/Flash/Coprocessor/DAGUtils.cpp
+@@ -673,7 +673,7 @@ const std::unordered_map<tipb::ScalarFuncSig, String> scalar_func_map({
+     {tipb::ScalarFuncSig::Locate2ArgsUTF8, "positionUTF8"},
+     //{tipb::ScalarFuncSig::Locate3ArgsUTF8, "cast"},
+     {tipb::ScalarFuncSig::Locate2Args, "position"},
+-    //{tipb::ScalarFuncSig::Locate3Args, "cast"},
++    {tipb::ScalarFuncSig::Locate3Args, "positionFrom"},
+
+     {tipb::ScalarFuncSig::Lower, "lowerBinary"},
+     {tipb::ScalarFuncSig::LowerUTF8, "lowerUTF8"},
+diff --git a/dbms/src/Flash/Coprocessor/MockSourceStream.h b/dbms/src/Flash/Coprocessor/MockSourceStream.h
+index e977ed7d27..4d4efa4b7b 100644
+--- a/dbms/src/Flash/Coprocessor/MockSourceStream.h
++++ b/dbms/src/Flash/Coprocessor/MockSourceStream.h
+@@ -31,7 +31,8 @@ std::pair<NamesAndTypes, std::vector<std::shared_ptr<SourceType>>> cutStreams(
+     Context & context,
+     ColumnsWithTypeAndName & columns_with_type_and_name,
+     size_t max_streams,
+-    DB::LoggerPtr log)
++    DB::LoggerPtr log,
++    size_t first_partition_rows = 0)
+ {
+     NamesAndTypes names_and_types;
+     size_t rows = 0;
+@@ -43,6 +44,7 @@ std::pair<NamesAndTypes, std::vector<std::shared_ptr<SourceType>>> cutStreams(
+         RUNTIME_ASSERT(rows == col.column->size(), log, "each column must has same size");
+         names_and_types.push_back({col.name, col.type});
+     }
++    RUNTIME_ASSERT(!first_partition_rows || (max_streams == 2 && first_partition_rows < rows), log, "invalid two-partition fixture");
+     size_t row_for_each_stream = rows / max_streams;
+     size_t rows_left = rows - row_for_each_stream * max_streams;
+     size_t start = 0;
+@@ -50,6 +52,8 @@ std::pair<NamesAndTypes, std::vector<std::shared_ptr<SourceType>>> cutStreams(
+     {
+         ColumnsWithTypeAndName columns_for_stream;
+         size_t row_for_current_stream = row_for_each_stream + (i < rows_left ? 1 : 0);
++        if (first_partition_rows)
++            row_for_current_stream = i == 0 ? first_partition_rows : rows - first_partition_rows;
+         for (const auto & column_with_type_and_name : columns_with_type_and_name)
+         {
+             columns_for_stream.push_back(ColumnWithTypeAndName(
+@@ -86,7 +90,8 @@ std::pair<NamesAndTypes, std::vector<std::shared_ptr<SourceType>>> mockSourceStr
+     DB::LoggerPtr log,
+     String executor_id,
+     Int64 table_id = 0,
+-    const TiDB::ColumnInfos & used_columns = {})
++    const TiDB::ColumnInfos & used_columns = {},
++    size_t first_partition_rows = 0)
+ {
+     ColumnsWithTypeAndName columns_with_type_and_name;
+     if constexpr (std::is_same_v<SourceType, MockExchangeReceiverInputStream>)
+@@ -95,7 +100,7 @@ std::pair<NamesAndTypes, std::vector<std::shared_ptr<SourceType>>> mockSourceStr
+         columns_with_type_and_name = context.mockStorage()->getColumns(table_id);
+
+     columns_with_type_and_name = getUsedColumns(used_columns, columns_with_type_and_name);
+-    return cutStreams<SourceType>(context, columns_with_type_and_name, max_streams, log);
++    return cutStreams<SourceType>(context, columns_with_type_and_name, max_streams, log, first_partition_rows);
+ }
+
+ std::pair<NamesAndTypes, BlockInputStreams> mockSchemaAndStreamsForExchangeReceiver(
+diff --git a/dbms/src/Flash/Executor/PipelineExecutorContext.cpp b/dbms/src/Flash/Executor/PipelineExecutorContext.cpp
+index a119a04062..9d0b2fdce0 100644
+--- a/dbms/src/Flash/Executor/PipelineExecutorContext.cpp
++++ b/dbms/src/Flash/Executor/PipelineExecutorContext.cpp
+@@ -14,6 +14,8 @@
+
+ #include <Flash/Coprocessor/DAGContext.h>
+ #include <Flash/Executor/PipelineExecutorContext.h>
++
++#include "tiflash-pipeline-count/Hooks.h"
+ #include <Flash/Executor/ResultQueue.h>
+ #include <Flash/Mpp/MPPReceiverSet.h>
+ #include <Flash/Mpp/MPPTunnelSet.h>
+@@ -132,8 +134,12 @@ void PipelineExecutorContext::consume(ResultHandler & result_handler)
+     try
+     {
+         Block ret;
++        size_t delivered = 0;
+         while (consumed_result_queue->pop(ret) == MPMCQueueResult::OK)
++        {
+             result_handler(ret);
++            TiForthCount::finishedResultPage(*this, ret, ++delivered);
++        }
+     }
+     catch (...)
+     {
+@@ -211,7 +217,7 @@ ResultQueuePtr PipelineExecutorContext::toConsumeMode(size_t queue_size)
+     std::lock_guard lock(mu);
+     RUNTIME_ASSERT(!result_queue.has_value());
+     RUNTIME_CHECK_MSG(!isCancelled(), "query has been cancelled.");
+-    result_queue.emplace(std::make_shared<ResultQueue>(queue_size));
++    result_queue.emplace(std::make_shared<ResultQueue>(TiForthCount::resultQueueCapacity(*this, queue_size)));
+     return *result_queue;
+ }
+
+diff --git a/dbms/src/Flash/Executor/ResultQueue.h b/dbms/src/Flash/Executor/ResultQueue.h
+index 1ce826646d..1766d2261a 100644
+--- a/dbms/src/Flash/Executor/ResultQueue.h
++++ b/dbms/src/Flash/Executor/ResultQueue.h
+@@ -35,7 +35,11 @@ public:
+
+     // write
+     MPMCQueueResult push(Block && block) { return queue.push(block); }
++#if defined(TIFORTH_COUNT_QUEUE_OWNERSHIP_PROBE) || defined(TIFORTH_COUNT_QUEUE_ADAPTER)
++    MPMCQueueResult tryPush(Block && block) { return queue.tryPush(std::move(block)); }
++#else
+     MPMCQueueResult tryPush(Block && block) { return queue.tryPush(block); }
++#endif
+     void registerTask(TaskPtr && task) override
+     {
+         queue.registerPipeWriteTask(std::move(task), NotifyType::WAIT_ON_RESULT_QUEUE_WRITE);
+diff --git a/dbms/src/Flash/Pipeline/Schedule/Tasks/NotifyFuture.cpp b/dbms/src/Flash/Pipeline/Schedule/Tasks/NotifyFuture.cpp
+index 587c20c2ff..4ab747e5ac 100644
+--- a/dbms/src/Flash/Pipeline/Schedule/Tasks/NotifyFuture.cpp
++++ b/dbms/src/Flash/Pipeline/Schedule/Tasks/NotifyFuture.cpp
+@@ -14,6 +14,8 @@
+
+ #include <Flash/Pipeline/Schedule/Tasks/NotifyFuture.h>
+
++#include "tiflash-pipeline-count/Hooks.h"
++
+ namespace DB
+ {
+ thread_local NotifyFuture * current_notify_future = nullptr;
+@@ -33,6 +35,7 @@ void registerTaskToFuture(TaskPtr && task)
+ {
+     assert(current_notify_future != nullptr);
+     current_notify_future->registerTask(std::move(task));
++    TiForthCount::registeredQueueWait(current_notify_future);
+     current_notify_future = nullptr;
+ }
+ } // namespace DB
+diff --git a/dbms/src/Flash/Planner/Plans/PhysicalAggregation.cpp b/dbms/src/Flash/Planner/Plans/PhysicalAggregation.cpp
+index b5a3f6d..e1b2df4 100644
+--- a/dbms/src/Flash/Planner/Plans/PhysicalAggregation.cpp
++++ b/dbms/src/Flash/Planner/Plans/PhysicalAggregation.cpp
+@@ -33,6 +33,10 @@
+ #include <Operators/AutoPassThroughAggregateTransform.h>
+ #include <Operators/LocalAggregateTransform.h>
+ 
++#include <optional>
++
++#include "tiflash-pipeline-count/Hooks.h"
++
+ namespace DB
+ {
+ HashTableStatsProfileInfoPtr PhysicalAggregation::initHashTableStatsProfileInfo(Context & context)
+@@ -78,11 +82,15 @@ PhysicalPlanNodePtr PhysicalAggregation::build(
+     KeyRefAggFuncMap key_ref_agg_func;
+     AggFuncRefKeyMap agg_func_ref_key;
+ 
++    Names aggregate_call_names;
+     std::unordered_map<String, TiDB::TiDBCollatorPtr> collators;
+     {
+         std::unordered_set<String> agg_key_set;
+         const bool collation_sensitive = AggregationInterpreterHelper::isGroupByCollationSensitive(context);
+         analyzer.buildAggFuncs(aggregation, before_agg_actions, aggregate_descriptions, aggregated_columns);
++        // Preserve each call's result name before GROUP BY adds synthetic columns.
++        // Multiple calls can refer to one physical descriptor.
++        aggregate_call_names = toNames(aggregated_columns);
+         analyzer.buildAggGroupBy(
+             aggregation.group_by(),
+             before_agg_actions,
+@@ -124,6 +132,36 @@ PhysicalPlanNodePtr PhysicalAggregation::build(
+         auto_pass_through_switcher,
+         aggregate_descriptions,
+         expr_after_agg_actions);
++    {
++        std::optional<CountExecution> tiforth_execution;
++        if (fine_grained_shuffle.enabled())
++        {
++            if (!auto_pass_through_switcher.enabled())
++                tiforth_execution = CountExecution::Local;
++        }
++        else if (!auto_pass_through_switcher.enabled())
++            tiforth_execution = CountExecution::Breaker;
++        else if (auto_pass_through_switcher.forceStreaming())
++            tiforth_execution = CountExecution::Streaming;
++        else if (auto_pass_through_switcher.isAuto())
++            tiforth_execution = CountExecution::Auto;
++
++        if (tiforth_execution)
++            physical_agg->tiforth_plan = TiForthCount::prepareAggregate(
++                context,
++                executor_id,
++                aggregation,
++                *tiforth_execution,
++                physical_agg->is_final_agg,
++                child,
++                before_agg_actions,
++                aggregation_keys,
++                aggregate_descriptions,
++                collators,
++                key_ref_agg_func,
++                agg_func_ref_key,
++                aggregate_call_names);
++    }
+     return physical_agg;
+ }
+ 
+@@ -300,6 +338,18 @@ void PhysicalAggregation::buildPipelineExecGroupImpl(
+     if (context.getDAGContext() != nullptr && context.getDAGContext()->isInAutoSpillMode() && concurrency > 1)
+         fine_grained_spill_context = std::make_shared<FineGrainedOperatorSpillContext>("aggregation", log);
+     AggregationInterpreterHelper::fillArgColumnNumbers(aggregate_descriptions, before_agg_header);
++    if (TiForthCount::bindTransform(
++            context,
++            exec_context,
++            group_builder,
++            log,
++            executor_id,
++            before_agg_header,
++            tiforth_plan.get()))
++    {
++        executeExpression(exec_context, group_builder, expr_after_agg, log);
++        return;
++    }
+     SpillConfig spill_config(
+         context.getTemporaryPath(),
+         log->identifier(),
+@@ -406,11 +456,13 @@ void PhysicalAggregation::buildPipeline(
+             agg_func_ref_key,
+             is_final_agg,
+             aggregate_descriptions,
+-            aggregate_context);
++            aggregate_context,
++            tiforth_plan);
+         // Break the pipeline for agg_build.
+         auto agg_build_builder = builder.breakPipeline(agg_build);
+         // agg_build pipeline.
+-        child->buildPipeline(agg_build_builder, context, exec_context);
++        auto source = TiForthCount::fragmentSource(tiforth_plan.get());
++        (source ? source : child)->buildPipeline(agg_build_builder, context, exec_context);
+         agg_build_builder.build();
+         // agg_convergent pipeline.
+         auto agg_convergent = std::make_shared<PhysicalAggregationConvergent>(
+diff --git a/dbms/src/Flash/Planner/Plans/PhysicalAggregation.h b/dbms/src/Flash/Planner/Plans/PhysicalAggregation.h
+index a6384a7..4af2a40 100644
+--- a/dbms/src/Flash/Planner/Plans/PhysicalAggregation.h
++++ b/dbms/src/Flash/Planner/Plans/PhysicalAggregation.h
+@@ -23,6 +23,11 @@
+ 
+ namespace DB
+ {
++namespace TiForthCount
++{
++struct PreparedCount;
++}
++
+ class PhysicalAggregation : public PhysicalUnary
+ {
+ public:
+@@ -88,6 +93,7 @@ private:
+     const AutoPassThroughSwitcher auto_pass_through_switcher;
+     AggregateDescriptions aggregate_descriptions;
+     ExpressionActionsPtr expr_after_agg;
++    std::shared_ptr<const TiForthCount::PreparedCount> tiforth_plan;
+     HashTableStatsProfileInfoPtr hash_table_stats_profile_info;
+ };
+ } // namespace DB
+diff --git a/dbms/src/Flash/Planner/Plans/PhysicalAggregationBuild.cpp b/dbms/src/Flash/Planner/Plans/PhysicalAggregationBuild.cpp
+index ba98f95..8d45f3c 100644
+--- a/dbms/src/Flash/Planner/Plans/PhysicalAggregationBuild.cpp
++++ b/dbms/src/Flash/Planner/Plans/PhysicalAggregationBuild.cpp
+@@ -23,6 +23,8 @@
+ #include <Operators/AggregateBuildSinkOp.h>
+ #include <Operators/AggregateContext.h>
+ 
++#include "tiflash-pipeline-count/Hooks.h"
++
+ namespace DB
+ {
+ namespace FailPoints
+@@ -40,11 +42,21 @@ void PhysicalAggregationBuild::buildPipelineExecGroupImpl(
+     // So only non fine grained shuffle is considered here.
+     RUNTIME_CHECK(!fine_grained_shuffle.enabled());
+ 
+-    executeExpression(exec_context, group_builder, before_agg_actions, log);
+-
+-    Block before_agg_header = group_builder.getCurrentHeader();
++    Block before_agg_header;
++    if (TiForthCount::bindBuild(
++            context,
++            exec_context,
++            group_builder,
++            log,
++            executor_id,
++            aggregate_context.get(),
++            before_agg_actions,
++            before_agg_header,
++            aggregation_keys,
++            aggregate_descriptions,
++            tiforth_plan.get()))
++        return;
+     size_t concurrency = group_builder.concurrency();
+-    AggregationInterpreterHelper::fillArgColumnNumbers(aggregate_descriptions, before_agg_header);
+     SpillConfig spill_config(
+         context.getTemporaryPath(),
+         log->identifier(),
+@@ -89,6 +101,10 @@ EventPtr PhysicalAggregationBuild::doSinkComplete(PipelineExecutorContext & exec
+ 
+     SCOPE_EXIT({ aggregate_context.reset(); });
+ 
++    EventPtr merge_event;
++    if (TiForthCount::finishBuild(exec_context, aggregate_context.get(), &merge_event))
++        return merge_event;
++
+     aggregate_context->getAggSpillContext()->finishSpillableStage();
+     bool need_final_spill = aggregate_context->hasSpilledData();
+     if (!need_final_spill)
+diff --git a/dbms/src/Flash/Planner/Plans/PhysicalAggregationBuild.h b/dbms/src/Flash/Planner/Plans/PhysicalAggregationBuild.h
+index 12b61a0..bf0f611 100644
+--- a/dbms/src/Flash/Planner/Plans/PhysicalAggregationBuild.h
++++ b/dbms/src/Flash/Planner/Plans/PhysicalAggregationBuild.h
+@@ -26,6 +26,10 @@ namespace DB
+ {
+ class AggregateContext;
+ using AggregateContextPtr = std::shared_ptr<AggregateContext>;
++namespace TiForthCount
++{
++struct PreparedCount;
++}
+ 
+ class PhysicalAggregationBuild : public PhysicalUnary
+ {
+@@ -42,7 +46,8 @@ public:
+         const AggFuncRefKeyMap & agg_func_ref_key_,
+         bool is_final_agg_,
+         const AggregateDescriptions & aggregate_descriptions_,
+-        const AggregateContextPtr & aggregate_context_)
++        const AggregateContextPtr & aggregate_context_,
++        std::shared_ptr<const TiForthCount::PreparedCount> tiforth_plan_)
+         : PhysicalUnary(executor_id_, PlanType::AggregationBuild, schema_, FineGrainedShuffle{}, req_id, child_)
+         , before_agg_actions(before_agg_actions_)
+         , aggregation_keys(aggregation_keys_)
+@@ -52,6 +57,7 @@ public:
+         , is_final_agg(is_final_agg_)
+         , aggregate_descriptions(aggregate_descriptions_)
+         , aggregate_context(aggregate_context_)
++        , tiforth_plan(std::move(tiforth_plan_))
+     {
+         // The profile info of Aggregation is collected by PhysicalAggregationConvergent,
+         // so calling notTiDBoPerator for PhysicalAggregationBuild to skip collecting profile info.
+@@ -78,6 +84,7 @@ private:
+     bool is_final_agg;
+     AggregateDescriptions aggregate_descriptions;
+     AggregateContextPtr aggregate_context;
++    std::shared_ptr<const TiForthCount::PreparedCount> tiforth_plan;
+ 
+     OperatorProfileInfos profile_infos;
+ };
+diff --git a/dbms/src/Flash/Planner/Plans/PhysicalAggregationConvergent.cpp b/dbms/src/Flash/Planner/Plans/PhysicalAggregationConvergent.cpp
+index 76f8928..6e7a3d4 100644
+--- a/dbms/src/Flash/Planner/Plans/PhysicalAggregationConvergent.cpp
++++ b/dbms/src/Flash/Planner/Plans/PhysicalAggregationConvergent.cpp
+@@ -17,6 +17,8 @@
+ #include <Operators/AggregateRestoreSourceOp.h>
+ #include <Operators/NullSourceOp.h>
+ 
++#include "tiflash-pipeline-count/Hooks.h"
++
+ namespace DB
+ {
+ void PhysicalAggregationConvergent::buildPipelineExecGroupImpl(
+@@ -30,6 +32,20 @@ void PhysicalAggregationConvergent::buildPipelineExecGroupImpl(
+     RUNTIME_CHECK(!fine_grained_shuffle.enabled());
+ 
+     assert(aggregate_context);
++    bool folded_projection = false;
++    if (TiForthCount::bindResult(
++            exec_context,
++            group_builder,
++            log->identifier(),
++            aggregate_context.get(),
++            expr_after_agg,
++            folded_projection))
++    {
++        if (!folded_projection)
++            executeExpression(exec_context, group_builder, expr_after_agg, log);
++        aggregate_context.reset();
++        return;
++    }
+     if (aggregate_context->hasSpilledData())
+     {
+         auto restorers = aggregate_context->buildSharedRestorer(exec_context);
+diff --git a/dbms/src/Flash/Planner/Plans/PhysicalFilter.cpp b/dbms/src/Flash/Planner/Plans/PhysicalFilter.cpp
+index 08a91ff0a2..d9e75f5a45 100644
+--- a/dbms/src/Flash/Planner/Plans/PhysicalFilter.cpp
++++ b/dbms/src/Flash/Planner/Plans/PhysicalFilter.cpp
+@@ -23,6 +23,9 @@
+ #include <Interpreters/Context.h>
+ #include <Operators/FilterTransformOp.h>
+
++#include "selection/tiflash-pipeline/Hooks.h"
++#include "tiflash-bound/BoundPlan.h"
++
+ namespace DB
+ {
+ PhysicalPlanNodePtr PhysicalFilter::build(
+@@ -32,7 +35,15 @@ PhysicalPlanNodePtr PhysicalFilter::build(
+     const tipb::Selection & selection,
+     const PhysicalPlanNodePtr & child)
+ {
++#if defined(TIFORTH_ADAPTER_SELECTION)
++    if (auto bound = TiForthSelectionPipeline::planSelection(context, executor_id, log->identifier(), selection, child))
++        return bound;
++#endif
+     RUNTIME_CHECK(child);
++#if defined(TIFORTH_ADAPTER_BOUND)
++    if (auto delegated = TiForthBound::planFilter(context, executor_id, log->identifier(), selection, child))
++        return delegated;
++#endif
+
+     DAGExpressionAnalyzer analyzer{child->getSchema(), context};
+     ExpressionActionsPtr before_filter_actions = PhysicalPlanHelper::newActions(child->getSampleBlock());
+@@ -64,10 +75,20 @@ void PhysicalFilter::buildBlockInputStreamImpl(DAGPipeline & pipeline, Context &
+ void PhysicalFilter::buildPipelineExecGroupImpl(
+     PipelineExecutorContext & exec_context,
+     PipelineExecGroupBuilder & group_builder,
+-    Context & /*context*/,
++    Context & context,
+     size_t /*concurrency*/)
+ {
++#if defined(TIFORTH_ADAPTER_BOUND)
++    TiForthBound::nativeCompute(context, execId());
++#endif
+     auto input_header = group_builder.getCurrentHeader();
++#if defined(TIFORTH_ADAPTER_SELECTION)
++    if (TiForthSelectionPipeline::bindMockStorageSelectionGroup(
++            context, exec_context, group_builder, input_header, log->identifier(), before_filter_actions, filter_column)
++        || TiForthSelectionPipeline::bindSelectionGroup(
++            exec_context, group_builder, input_header, log->identifier(), before_filter_actions, filter_column))
++        return;
++#endif
+     group_builder.transform([&](auto & builder) {
+         builder.appendTransformOp(std::make_unique<FilterTransformOp>(
+             exec_context,
+diff --git a/dbms/src/Flash/Planner/Plans/PhysicalLimit.cpp b/dbms/src/Flash/Planner/Plans/PhysicalLimit.cpp
+index a80e1dcc87..e4a81e452b 100644
+--- a/dbms/src/Flash/Planner/Plans/PhysicalLimit.cpp
++++ b/dbms/src/Flash/Planner/Plans/PhysicalLimit.cpp
+@@ -23,6 +23,8 @@
+ #include <Interpreters/Context.h>
+ #include <Operators/LimitTransformOp.h>
+
++#include "tiflash-bound/BoundPlan.h"
++
+ namespace DB
+ {
+ PhysicalPlanNodePtr PhysicalLimit::build(
+@@ -32,6 +34,7 @@ PhysicalPlanNodePtr PhysicalLimit::build(
+     const PhysicalPlanNodePtr & child)
+ {
+     RUNTIME_CHECK(child);
++    TiForthBound::limitChild(child, executor_id, limit.limit());
+     auto physical_limit = std::make_shared<PhysicalLimit>(
+         executor_id,
+         child->getSchema(),
+diff --git a/dbms/src/Flash/Planner/Plans/PhysicalMockTableScan.cpp b/dbms/src/Flash/Planner/Plans/PhysicalMockTableScan.cpp
+index bcdfe73be8..4e002446e5 100644
+--- a/dbms/src/Flash/Planner/Plans/PhysicalMockTableScan.cpp
++++ b/dbms/src/Flash/Planner/Plans/PhysicalMockTableScan.cpp
+@@ -27,6 +27,10 @@
+ #include <Operators/UnorderedSourceOp.h>
+ #include <Storages/DeltaMerge/ReadThread/UnorderedInputStream.h>
+
++#include "host-tests/tiflash/BoundRanges.h"
++#include "tiflash-bound/BoundPlan.h"
++#include "selection/tiflash-pipeline/Hooks.h"
++
+ namespace DB
+ {
+ namespace
+@@ -49,6 +53,9 @@ std::pair<NamesAndTypes, BlockInputStreams> mockSchemaAndStreams(
+     {
+         RUNTIME_CHECK(context.mockStorage()->tableExistsForDeltaMerge(table_scan.getLogicalTableID()));
+         schema = context.mockStorage()->getNameAndTypesForDeltaMerge(table_scan.getLogicalTableID());
++#if defined(TIFORTH_ADAPTER_BOUND)
++        tests::boundReadColumns(context, table_scan.getLogicalTableID(), schema);
++#endif
+         mock_streams.emplace_back(context.mockStorage()->getStreamFromDeltaMerge(
+             context,
+             table_scan.getLogicalTableID(),
+@@ -76,7 +83,12 @@ std::pair<NamesAndTypes, BlockInputStreams> mockSchemaAndStreams(
+                 log,
+                 executor_id,
+                 table_scan.getLogicalTableID(),
++#if defined(TIFORTH_FIXTURE_SELECTION_PARTITIONS)
++                table_scan.getColumns(),
++                TiForthSelectionPipeline::mockSelectionFirstPartition(context));
++#else
+                 table_scan.getColumns());
++#endif
+         }
+         schema = std::move(names_and_types);
+         mock_streams.insert(mock_streams.end(), mock_table_scan_streams.begin(), mock_table_scan_streams.end());
+@@ -114,6 +126,12 @@ PhysicalPlanNodePtr PhysicalMockTableScan::build(
+     const TiDBTableScan & table_scan)
+ {
+     RUNTIME_CHECK(context.isTest());
++#if defined(TIFORTH_ADAPTER_SELECTION)
++    if (const auto * header = TiForthSelectionPipeline::fixtureHeader(context, table_scan.getLogicalTableID()))
++        return std::make_shared<PhysicalMockTableScan>(
++            executor_id, header->getNamesAndTypes(), log->identifier(), *header, BlockInputStreams{},
++            table_scan.getLogicalTableID(), table_scan.keepOrder(), table_scan.getRuntimeFilterIDs());
++#endif
+     auto [schema, mock_streams] = mockSchemaAndStreams(context, executor_id, log, table_scan);
+     auto physical_mock_table_scan = std::make_shared<PhysicalMockTableScan>(
+         executor_id,
+@@ -124,7 +142,11 @@ PhysicalPlanNodePtr PhysicalMockTableScan::build(
+         table_scan.getLogicalTableID(),
+         table_scan.keepOrder(),
+         table_scan.getRuntimeFilterIDs());
++#if defined(TIFORTH_ADAPTER_BOUND)
++    return tests::boundReadOrder(context, table_scan.getLogicalTableID(), executor_id, log, physical_mock_table_scan);
++#else
+     return physical_mock_table_scan;
++#endif
+ }
+
+ void PhysicalMockTableScan::buildBlockInputStreamImpl(
+@@ -143,6 +165,10 @@ void PhysicalMockTableScan::buildPipelineExecGroupImpl(
+     Context & context,
+     size_t)
+ {
++#if defined(TIFORTH_ADAPTER_SELECTION)
++    if (TiForthSelectionPipeline::buildFixtureSource(context, table_id, exec_context, group_builder, log->identifier()))
++        return;
++#endif
+     if (context.mockStorage()->useDeltaMerge())
+     {
+         context.mockStorage()->buildExecFromDeltaMerge(
+@@ -155,6 +181,10 @@ void PhysicalMockTableScan::buildPipelineExecGroupImpl(
+             &filter_conditions,
+             runtime_filter_ids,
+             rf_max_wait_time_ms);
++#if defined(TIFORTH_ADAPTER_BOUND)
++        if (hasFilterConditions())
++            TiForthBound::nativeCompute(context, getFilterConditionsId());
++#endif
+         for (size_t i = 0; i < group_builder.concurrency(); ++i)
+         {
+             if (auto * source_op = dynamic_cast<UnorderedSourceOp *>(group_builder.getCurBuilder(i).source_op.get()))
+@@ -190,6 +220,12 @@ bool PhysicalMockTableScan::setFilterConditions(
+     const String & filter_executor_id,
+     const tipb::Selection & selection)
+ {
++#if defined(TIFORTH_ADAPTER_BOUND)
++    // The resolved WHERE must reach the TiForth admission hook with its
++    // native expression tree before the mock storage folds it into a scan.
++    if (TiForthBound::enabled(context))
++        return false;
++#endif
+     if (unlikely(hasFilterConditions()))
+     {
+         return false;
+diff --git a/dbms/src/Flash/Planner/Plans/PhysicalProjection.cpp b/dbms/src/Flash/Planner/Plans/PhysicalProjection.cpp
+index b1d5c970ff..947e41d376 100644
+--- a/dbms/src/Flash/Planner/Plans/PhysicalProjection.cpp
++++ b/dbms/src/Flash/Planner/Plans/PhysicalProjection.cpp
+@@ -25,8 +25,13 @@
+ #include <Flash/Planner/Plans/PhysicalProjection.h>
+ #include <Interpreters/Context.h>
+
++#include "projection/tiflash-pipeline/Hooks.h"
++
+ #include <utility>
+
++#include "tiflash-bound/BoundPlan.h"
++#include "tiflash-pipeline-count/Hooks.h"
++
+ namespace DB
+ {
+ PhysicalPlanNodePtr PhysicalProjection::build(
+@@ -37,6 +42,10 @@ PhysicalPlanNodePtr PhysicalProjection::build(
+     const PhysicalPlanNodePtr & child)
+ {
+     RUNTIME_CHECK(child);
++#if defined(TIFORTH_ADAPTER_BOUND)
++    if (auto delegated = TiForthBound::planProjection(context, executor_id, log->identifier(), projection, child))
++        return delegated;
++#endif
+
+     DAGExpressionAnalyzer analyzer{child->getSchema(), context};
+     ExpressionActionsPtr project_actions = PhysicalPlanHelper::newActions(child->getSampleBlock());
+@@ -124,6 +133,9 @@ PhysicalPlanNodePtr PhysicalProjection::buildRootFinal(
+             final_project_aliases[i].second = genNameForCTESource(cte_id, i);
+
+     project_actions->add(ExpressionAction::project(final_project_aliases));
++#if defined(TIFORTH_ADAPTER_PROJECTION)
++    TiForthProjectionPipeline::recordRoot(context, child.get(), project_actions);
++#endif
+
+     NamesAndTypes schema;
+     for (size_t i = 0; i < final_project_aliases.size(); ++i)
+@@ -157,9 +169,24 @@ void PhysicalProjection::buildBlockInputStreamImpl(DAGPipeline & pipeline, Conte
+ void PhysicalProjection::buildPipelineExecGroupImpl(
+     PipelineExecutorContext & exec_context,
+     PipelineExecGroupBuilder & group_builder,
+-    Context & /*context*/,
++    [[maybe_unused]] Context & context,
+     size_t /*concurrency*/)
+ {
++#if defined(TIFORTH_ADAPTER_BOUND)
++    if (extra_info == "projection")
++        TiForthBound::nativeCompute(context, execId());
++#endif
++#if defined(TIFORTH_ADAPTER_PROJECTION)
++    if (extra_info == "projection"
++        && TiForthProjectionPipeline::buildProjection(context, this, exec_context, group_builder, log->identifier(), project_actions))
++        return;
++    if (extra_info == "final projection" && TiForthProjectionPipeline::consumedRoot(context, project_actions))
++        return;
++#endif
++#if defined(TIFORTH_ADAPTER_COUNT)
++    if (TiForthCount::projectResult(exec_context, group_builder, project_actions))
++        return;
++#endif
+     executeExpression(exec_context, group_builder, project_actions, log);
+ }
+
+diff --git a/dbms/src/Operators/BlockInputStreamSourceOp.cpp b/dbms/src/Operators/BlockInputStreamSourceOp.cpp
+index a47a12e4bb..41721b712c 100644
+--- a/dbms/src/Operators/BlockInputStreamSourceOp.cpp
++++ b/dbms/src/Operators/BlockInputStreamSourceOp.cpp
+@@ -14,6 +14,9 @@
+
+ #include <DataStreams/IBlockInputStream.h>
+ #include <Operators/BlockInputStreamSourceOp.h>
++#include "host-tests/tiflash/ProjectionControlsPage.h"
++#include "host-tests/tiflash/LocateHostPage.h"
++
+
+ namespace DB
+ {
+@@ -41,6 +44,12 @@ void BlockInputStreamSourceOp::operateSuffixImpl()
+ OperatorStatus BlockInputStreamSourceOp::readImpl(Block & block)
+ {
+     block = impl->read();
++#if defined(TIFORTH_FIXTURE_PROJECTION_PAGES)
++    tests::observeProjectionInput(block);
++#endif
++#if defined(TIFORTH_FIXTURE_LOCATE_PAGES)
++    tests::observeLocateInput(*this, *impl, block);
++#endif
+     return OperatorStatus::HAS_OUTPUT;
+ }
+ } // namespace DB
+diff --git a/dbms/src/Operators/GetResultSinkOp.cpp b/dbms/src/Operators/GetResultSinkOp.cpp
+index db52776aec..54a40502cf 100644
+--- a/dbms/src/Operators/GetResultSinkOp.cpp
++++ b/dbms/src/Operators/GetResultSinkOp.cpp
+@@ -15,6 +15,8 @@
+ #include <Flash/Executor/ResultQueue.h>
+ #include <Operators/GetResultSinkOp.h>
+
++#include "tiflash-pipeline-count/Hooks.h"
++
+ namespace DB
+ {
+ OperatorStatus GetResultSinkOp::writeImpl(Block && block)
+@@ -23,13 +25,24 @@ OperatorStatus GetResultSinkOp::writeImpl(Block && block)
+         return OperatorStatus::FINISHED;
+
+     assert(!t_block);
++    TiForthCount::offeredResult(exec_context, block);
+     t_block.emplace(std::move(block));
+     return tryFlush();
+ }
+
+ OperatorStatus GetResultSinkOp::prepareImpl()
+ {
++#if defined(TIFORTH_COUNT_QUEUE_OWNERSHIP_PROBE) || defined(TIFORTH_COUNT_QUEUE_ADAPTER)
++    auto status = t_block ? tryFlush() : OperatorStatus::NEED_INPUT;
++    if (status == OperatorStatus::NEED_INPUT && TiForthCount::waitForCallerRelease(exec_context))
++    {
++        status = OperatorStatus::WAIT_FOR_NOTIFY;
++        TiForthCount::trace(exec_context, *this, "caller-release-wait", status);
++    }
++    return status;
++#else
+     return t_block ? tryFlush() : OperatorStatus::NEED_INPUT;
++#endif
+ }
+
+ OperatorStatus GetResultSinkOp::tryFlush()
+@@ -38,9 +51,21 @@ OperatorStatus GetResultSinkOp::tryFlush()
+     switch (queue_result)
+     {
+     case MPMCQueueResult::FULL:
++#ifdef TIFORTH_COUNT_QUEUE_OWNERSHIP_PROBE
++        TiForthCount::recordPushOwnership(exec_context, *t_block, "FULL");
++#endif
++#if defined(TIFORTH_COUNT_QUEUE_OWNERSHIP_PROBE) || defined(TIFORTH_COUNT_QUEUE_ADAPTER)
++        TiForthCount::fullResultQueue(exec_context, result_queue.get());
++#endif
+         setNotifyFuture(result_queue.get());
+         return OperatorStatus::WAIT_FOR_NOTIFY;
+     case MPMCQueueResult::OK:
++#ifdef TIFORTH_COUNT_QUEUE_OWNERSHIP_PROBE
++        TiForthCount::recordPushOwnership(exec_context, *t_block, "OK");
++#endif
++#if defined(TIFORTH_COUNT_QUEUE_OWNERSHIP_PROBE) || defined(TIFORTH_COUNT_QUEUE_ADAPTER)
++        TiForthCount::queuedResult(exec_context);
++#endif
+         t_block.reset();
+         return OperatorStatus::NEED_INPUT;
+     case MPMCQueueResult::CANCELLED:
+diff --git a/dbms/src/Operators/Operator.cpp b/dbms/src/Operators/Operator.cpp
+index a36bbf7029..fac774369f 100644
+--- a/dbms/src/Operators/Operator.cpp
++++ b/dbms/src/Operators/Operator.cpp
+@@ -18,6 +18,8 @@
+ #include <Operators/Operator.h>
+ #include <Operators/OperatorHelper.h>
+
++#include "AdapterTrace.h"
++
+ namespace DB
+ {
+ namespace FailPoints
+@@ -30,6 +32,7 @@ void Operator::operatePrefix()
+ {
+     profile_info.anchor();
+     operatePrefixImpl();
++    TiForthAdapter::trace(exec_context, *this, "prefix", OperatorStatus::NEED_INPUT);
+     profile_info.update();
+ }
+
+@@ -37,6 +40,7 @@ void Operator::operateSuffix()
+ {
+     profile_info.anchor();
+     operateSuffixImpl();
++    TiForthAdapter::trace(exec_context, *this, "suffix", OperatorStatus::NEED_INPUT);
+     profile_info.update();
+ }
+
+@@ -100,6 +104,7 @@ OperatorStatus SourceOp::read(Block & block)
+     profile_info.anchor();
+     assert(!block);
+     auto op_status = readImpl(block);
++    TiForthAdapter::trace(exec_context, *this, "read", op_status, &block);
+ #ifndef NDEBUG
+     if (op_status == OperatorStatus::HAS_OUTPUT && block)
+     {
+@@ -127,6 +132,7 @@ OperatorStatus TransformOp::transform(Block & block)
+         "{} cannot handle selective block",
+         getName());
+     auto op_status = transformImpl(block);
++    TiForthAdapter::trace(exec_context, *this, "transform", op_status, &block);
+ #ifndef NDEBUG
+     if (op_status == OperatorStatus::HAS_OUTPUT && block)
+     {
+@@ -150,6 +156,7 @@ OperatorStatus TransformOp::tryOutput(Block & block)
+     profile_info.anchor();
+     assert(!block);
+     auto op_status = tryOutputImpl(block);
++    TiForthAdapter::trace(exec_context, *this, "tryOutput", op_status, &block);
+ #ifndef NDEBUG
+     if (op_status == OperatorStatus::HAS_OUTPUT && block)
+     {
+@@ -196,7 +203,9 @@ OperatorStatus SinkOp::write(Block && block)
+         assertBlocksHaveEqualStructure(block, header, getName());
+     }
+ #endif
++    TiForthAdapter::trace(exec_context, *this, "offer", OperatorStatus::NEED_INPUT, &block);
+     auto op_status = writeImpl(std::move(block));
++    TiForthAdapter::trace(exec_context, *this, "write", op_status);
+ #ifndef NDEBUG
+     assertOperatorStatus(op_status, {OperatorStatus::FINISHED, OperatorStatus::NEED_INPUT});
+ #endif
+diff --git a/dbms/src/TiDB/Decode/RowCodec.cpp b/dbms/src/TiDB/Decode/RowCodec.cpp
+index c3d0a2282e..8777d1b414 100644
+--- a/dbms/src/TiDB/Decode/RowCodec.cpp
++++ b/dbms/src/TiDB/Decode/RowCodec.cpp
+@@ -476,6 +476,26 @@ inline bool addDefaultValueToColumnIfPossible(
+     return true;
+ }
+
++// An upstream row-v2 prewrite stores each value using its datum codec,
++// independently of the table type. A BIGINT read takes the low eight bytes
++// of an oversized cell, just as it does when scanning that committed format.
++static bool appendTypedRowV2Datum(
++    IColumn & column,
++    const ColumnInfo & info,
++    const String & bytes,
++    size_t offset,
++    size_t length,
++    bool force_decode)
++{
++    if (info.tp == TiDB::TypeLongLong && length > sizeof(UInt64))
++    {
++        if (offset > bytes.size() || length > bytes.size() - offset)
++            throw Exception("BIGINT cell extends past the encoded row", ErrorCodes::LOGICAL_ERROR);
++        length = sizeof(UInt64);
++    }
++    return column.decodeTiDBRowV2Datum(offset, bytes, length, force_decode);
++}
++
+ template <bool is_big>
+ bool appendRowV2ToBlockImpl(
+     const TiKVValue::Base & raw_value,
+@@ -615,7 +635,8 @@ bool appendRowV2ToBlockImpl(
+             {
+                 size_t start = idx_not_null ? value_offsets[idx_not_null - 1] : 0;
+                 size_t length = value_offsets[idx_not_null] - start;
+-                if (!raw_column->decodeTiDBRowV2Datum(values_start_pos + start, raw_value, length, force_decode))
++                if (!appendTypedRowV2Datum(
++                        *raw_column, column_info, raw_value, values_start_pos + start, length, force_decode))
+                     return rejectRowDecode(GET_METRIC(tiflash_row_decode_reject_count, reason_datum_rejected));
+                 idx_not_null++;
+             }
+@@ -749,6 +770,16 @@ bool appendRowV1ToBlock(
+                     raw_column->insert(column_info.defaultValueToField());
+                 }
+             }
++            else if (column_info.tp == TiDB::TypeLongLong
++                     && (unflattened.getType() == Field::Types::String || unflattened.getType() == Field::Types::Float64))
++            {
++                // The legacy Field must be read through its own active variant.
++                ColumnInfo stored;
++                stored.tp = unflattened.getType() == Field::Types::String ? TiDB::TypeString : TiDB::TypeDouble;
++                const auto bytes = RowV2::encodeNotNullColumn(unflattened, stored);
++                if (!appendTypedRowV2Datum(*raw_column, column_info, bytes, 0, bytes.size(), force_decode))
++                    return rejectRowDecode(GET_METRIC(tiflash_row_decode_reject_count, reason_datum_rejected));
++            }
+             else
+             {
+                 raw_column->insert(unflattened);
