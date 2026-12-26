@@ -1733,8 +1733,9 @@ TEST(TiForthErrorMessageTest, SwitchOffKeepsUpstreamWireMessage)
     ASSERT_EQ(on.unknown_fields().field_count(), 1);
 }
 
-// A proto2 decoder exposes an unrecognized tp as the default Null. Preserve
-// that native result, while keeping the original number in the route.
+// A proto2 decoder exposes an unrecognized tp as the default Null. A
+// Projection keeps that native result, with the original number in its route;
+// COUNT(unknown) must not count as COUNT(NULL), so an aggregate fails.
 TEST_F(TiForthRouteReceiptTest, UnknownTypeDoesNotBindAsNull)
 try
 {
@@ -1745,71 +1746,66 @@ try
         context.context->setSetting("tiforth_enabled", Field(was_enabled));
         context.context->setSetting("tiforth_route_receipt", Field(was_receipt));
     });
-
-    for (const bool aggregate : {false, true})
-    {
-        SCOPED_TRACE(aggregate);
-        const auto request = aggregate
-            ? context.scan("test_db", "receipt").aggregation({Count(col("a"))}, {}).build(context)
-            : context.scan("test_db", "receipt").project({col("a")}).build(context);
-        auto * root = request->mutable_root_executor();
-        auto * arg = aggregate ? root->mutable_aggregation()->mutable_agg_func(0)->mutable_children(0)
-                               : root->mutable_projection()->mutable_exprs(0);
-        ASSERT_EQ(arg->tp(), tipb::ColumnRef);
+    const auto forget = [](const auto & request, tipb::Expr * arg) {
+        EXPECT_EQ(arg->tp(), tipb::ColumnRef);
         arg->clear_tp();
         arg->clear_val();
         arg->mutable_unknown_fields()->AddVarint(tipb::Expr::kTpFieldNumber, static_cast<UInt64>(-7));
         auto decoded = std::make_shared<tipb::DAGRequest>();
-        ASSERT_TRUE(decoded->ParseFromString(request->SerializeAsString()));
+        EXPECT_TRUE(decoded->ParseFromString(request->SerializeAsString()));
+        return decoded;
+    };
 
-        const auto off = runArm(decoded, false, true);
-        const auto on = runArm(decoded, true, true);
-        ASSERT_COLUMNS_EQ_UR(off.result, on.result);
-        ASSERT_EQ(on.result.size(), 1U);
-        const auto & column = *on.result.front().column;
-        if (aggregate)
-        {
-            ASSERT_EQ(column.size(), 1U);
-            EXPECT_EQ(column[0].safeGet<UInt64>(), 0U);
-        }
-        else
-        {
-            ASSERT_EQ(column.size(), 4U);
-            for (size_t row = 0; row < column.size(); ++row)
-                EXPECT_TRUE(column[row].isNull());
-        }
-
-        // A native aggregation opens multiple stages with the same plan ID.
-        const auto check = [&](const Arm & arm, bool enabled) {
-            size_t routes = 0;
-            size_t declines = 0;
-            for (const auto & line : arm.records)
-            {
-                const auto record = Poco::JSON::Parser().parse(line).extract<Poco::JSON::Object::Ptr>();
-                if (record->getValue<String>("plan_id") != root->executor_id())
-                    continue;
-                SCOPED_TRACE(line);
-                // COUNT also reports the binding decision before opening its stages.
-                if (record->has("engine"))
-                {
-                    ++routes;
-                    EXPECT_EQ(record->getValue<String>("engine"), "native");
-                }
-                else
-                    ++declines;
-                EXPECT_EQ(record->getValue<String>("switch"), enabled ? "on" : "off");
-                EXPECT_EQ(record->getValue<String>("reason"), enabled ? "F38" : "switch_off");
-                if (enabled)
-                    EXPECT_EQ(record->getValue<String>("cause"), "unknown_expr_type:-7");
-                else
-                    EXPECT_FALSE(record->has("cause"));
-            }
-            EXPECT_GT(routes, 0U);
-            EXPECT_EQ(declines, aggregate && enabled ? 1U : 0U);
-        };
-        check(off, false);
-        check(on, true);
+    const auto count = context.scan("test_db", "receipt").aggregation({Count(col("a"))}, {}).build(context);
+    const auto unknown_count = forget(
+        count,
+        count->mutable_root_executor()->mutable_aggregation()->mutable_agg_func(0)->mutable_children(0));
+    const auto native = runArm(unknown_count, false, true);
+    ASSERT_COLUMNS_EQ_UR(native.result, (ColumnsWithTypeAndName{toVec<UInt64>({0})}));
+    try
+    {
+        runArm(unknown_count, true, true);
+        ADD_FAILURE() << "the statement did not fail";
     }
+    catch (const Exception & e)
+    {
+        EXPECT_NE(e.message().find("unknown_expr_type -7"), String::npos) << e.message();
+    }
+
+    const auto projection = context.scan("test_db", "receipt").project({col("a")}).build(context);
+    const auto * root = projection->mutable_root_executor();
+    const auto request
+        = forget(projection, projection->mutable_root_executor()->mutable_projection()->mutable_exprs(0));
+    const auto off = runArm(request, false, true);
+    const auto on = runArm(request, true, true);
+    ASSERT_COLUMNS_EQ_UR(off.result, on.result);
+    ASSERT_EQ(on.result.size(), 1U);
+    const auto & column = *on.result.front().column;
+    ASSERT_EQ(column.size(), 4U);
+    for (size_t row = 0; row < column.size(); ++row)
+        EXPECT_TRUE(column[row].isNull());
+    const auto check = [&](const Arm & arm, bool enabled) {
+        size_t routes = 0;
+        for (const auto & line : arm.records)
+        {
+            const auto record = Poco::JSON::Parser().parse(line).extract<Poco::JSON::Object::Ptr>();
+            if (record->getValue<String>("plan_id") != root->executor_id())
+                continue;
+            SCOPED_TRACE(line);
+            ASSERT_TRUE(record->has("engine"));
+            ++routes;
+            EXPECT_EQ(record->getValue<String>("engine"), "native");
+            EXPECT_EQ(record->getValue<String>("switch"), enabled ? "on" : "off");
+            EXPECT_EQ(record->getValue<String>("reason"), enabled ? "F38" : "switch_off");
+            if (enabled)
+                EXPECT_EQ(record->getValue<String>("cause"), "unknown_expr_type:-7");
+            else
+                EXPECT_FALSE(record->has("cause"));
+        }
+        EXPECT_GT(routes, 0U);
+    };
+    check(off, false);
+    check(on, true);
 }
 CATCH
 
