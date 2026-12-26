@@ -94,7 +94,9 @@ inline void bindingInvariant(bool condition, const char * check)
 
 // Go's ErrCutValueGroupConcat for one GROUP_CONCAT: a warning, or the
 // statement's error when the request does not turn truncation into warnings
-// (group_concat's handleTruncateError). Each node reports its own first cut.
+// (group_concat's handleTruncateError, func_group_concat.go:86 at 455ad14a).
+// IGNORE_TRUNCATE alone, as SET and DO send it, is an error there too. Each
+// node reports its own first cut.
 class ConcatCut
 {
 public:
@@ -125,8 +127,6 @@ private:
         {
             const String text = "Some rows were cut by GROUPCONCAT()";
             auto & dag = *ctx.getDAGContext();
-            if (dag.getFlags() & TiDBSQLFlags::IGNORE_TRUNCATE)
-                return true;
             if (dag.getFlags() & TiDBSQLFlags::TRUNCATE_AS_WARNING)
             {
                 dag.appendWarning(text, code);

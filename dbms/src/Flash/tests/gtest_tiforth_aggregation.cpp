@@ -704,18 +704,19 @@ try
         ASSERT_COLUMNS_EQ_UR(expected, warned.result);
         EXPECT_EQ(warned.warnings, std::vector<Int32>{1260});
 
-        const auto ignored = run(request(TiDBSQLFlags::IGNORE_TRUNCATE), true, lanes);
-        ASSERT_COLUMNS_EQ_UR(expected, ignored.result);
-        EXPECT_TRUE(ignored.warnings.empty());
-
-        try
+        // SET and DO send IGNORE_TRUNCATE, which Go does not read here.
+        for (const UInt64 flags : {UInt64(0), UInt64(TiDBSQLFlags::IGNORE_TRUNCATE)})
         {
-            run(request(0), true, lanes);
-            ADD_FAILURE() << "the statement did not fail";
-        }
-        catch (const Exception & e)
-        {
-            EXPECT_EQ(e.code(), 1260) << e.message();
+            SCOPED_TRACE(flags);
+            try
+            {
+                run(request(flags), true, lanes);
+                ADD_FAILURE() << "the statement did not fail";
+            }
+            catch (const Exception & e)
+            {
+                EXPECT_EQ(e.code(), 1260) << e.message();
+            }
         }
     }
 }
