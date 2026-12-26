@@ -545,6 +545,8 @@ public:
 TEST_F(AggExecutorTestRunner, GroupBy)
 try
 {
+    // The loops below end with it enabled, and a failpoint outlives its test.
+    SCOPE_EXIT({ FailPointHelper::disableFailPoint(FailPoints::force_agg_two_level_hash_table_before_merge); });
     std::shared_ptr<tipb::DAGRequest> request;
     std::vector<MockAstVec> group_by_exprs;
     std::vector<MockColumnNameVec> projections;
