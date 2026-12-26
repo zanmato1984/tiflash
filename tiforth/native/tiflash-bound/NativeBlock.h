@@ -10,11 +10,14 @@
 #include <Core/Block.h>
 #include <DataTypes/DataTypeDecimal.h>
 #include <DataTypes/DataTypeNullable.h>
+#include <TiDB/Collation/Collator.h>
+#include <city.h>
 
 #include <algorithm>
 #include <bit>
 #include <limits>
 #include <optional>
+#include <string>
 #include <type_traits>
 
 #include "BoundBridge.h"
@@ -63,6 +66,66 @@ inline Int256 decimal256Coefficient(const UInt8 * word)
     return -Int256((std::numeric_limits<BoostUInt256>::max() ^ bits) + 1);
 }
 
+// A page slot that carries TiFlash's hash of several columns' values, as its
+// raw approximate DISTINCT (UniqVariadicHash) computes it: four bytes for each
+// row, NULL when any value is.
+struct RowHash
+{
+    size_t slot;
+    Names columns;
+    TiDB::TiDBCollators collators;
+};
+using RowHashes = std::vector<RowHash>;
+
+class RowHasher
+{
+public:
+    RowHasher(const Block & block, const RowHash & hash)
+    {
+        for (size_t i = 0; i < hash.columns.size(); ++i)
+        {
+            const auto & column = block.getByName(hash.columns[i]).column;
+            const auto * constant = typeid_cast<const ColumnConst *>(column.get());
+            const auto & stored = constant ? constant->getDataColumn() : *column;
+            const auto * nullable = typeid_cast<const ColumnNullable *>(&stored);
+            values.push_back(
+                {nullable ? nullable->getNestedColumn() : stored,
+                 nullable ? nullable->getNullMapData().data() : nullptr,
+                 hash.collators[i],
+                 constant != nullptr});
+        }
+    }
+
+    // Nothing for a row with a NULL.
+    std::optional<UInt32> operator()(size_t row)
+    {
+        std::optional<UInt64> hash;
+        for (const auto & value : values)
+        {
+            const size_t at = value.constant ? 0 : row;
+            if (value.nulls && value.nulls[at])
+                return {};
+            auto bytes = value.column.getDataAt(at);
+            if (value.collator)
+                bytes = value.collator->sortKeyFastPath(bytes.data, bytes.size, sort_key);
+            const auto next = CityHash_v1_0_2::CityHash64(bytes.data, bytes.size);
+            hash = hash ? CityHash_v1_0_2::Hash128to64(CityHash_v1_0_2::uint128(next, *hash)) : next;
+        }
+        return static_cast<UInt32>(*hash);
+    }
+
+private:
+    struct Value
+    {
+        const IColumn & column;
+        const UInt8 * nulls;
+        TiDB::TiDBCollatorPtr collator;
+        bool constant;
+    };
+    std::vector<Value> values;
+    std::string sort_key;
+};
+
 struct NativePage
 {
     Block block;
@@ -86,24 +149,30 @@ struct NativePage
     {
         std::vector<uint8_t> bytes;
         std::vector<int32_t> offsets;
+        std::vector<uint8_t> nulls;
     };
     std::vector<Converted> legacy;
     BoundFlashPage describe(
         const Names & wanted,
-        const std::vector<size_t> & prehashed = {},
-        UInt32 (*hash)(StringRef) = nullptr,
+        const RowHashes & hashes = {},
         BoundaryLane * lane = nullptr)
     {
         const auto hashed = [&](size_t slot) {
-            return hash && std::find(prehashed.begin(), prehashed.end(), slot) != prehashed.end();
+            return std::find_if(hashes.begin(), hashes.end(), [&](const auto & hash) { return hash.slot == slot; });
         };
         for (size_t slot = 0; slot < wanted.size(); ++slot)
         {
             const auto & name = wanted[slot];
-            const bool prehash = hashed(slot);
+            if (const auto hash = hashed(slot); hash != hashes.end())
+            {
+                arrays.push_back(hashRows(*hash));
+                if (lane)
+                    staged += stagedBytes(legacy.back());
+                continue;
+            }
             // Slots that read a column under different collations share its buffers.
             size_t same = 0;
-            while (same < slot && (wanted[same] != name || hashed(same) != prehash))
+            while (same < slot && (wanted[same] != name || hashed(same) != hashes.end()))
                 ++same;
             if (same < slot)
             {
@@ -130,17 +199,9 @@ struct NativePage
                 for (size_t i = 0; i < n; ++i)
                 {
                     const auto bytes = col.getDataAt(i);
-                    const size_t width = prehash ? sizeof(UInt32) : bytes.size;
-                    if (width > size_t(INT32_MAX) - copy.bytes.size())
+                    if (bytes.size > size_t(INT32_MAX) - copy.bytes.size())
                         throw std::overflow_error("Arrow Binary payload exceeds INT32");
-                    if (prehash)
-                    {
-                        const auto word = hash(bytes);
-                        for (unsigned shift = 0; shift < 32; shift += 8)
-                            copy.bytes.push_back(static_cast<UInt8>(word >> shift));
-                    }
-                    else
-                        copy.bytes.insert(copy.bytes.end(), bytes.data, bytes.data + bytes.size);
+                    copy.bytes.insert(copy.bytes.end(), bytes.data, bytes.data + bytes.size);
                     copy.offsets.push_back(static_cast<int32_t>(copy.bytes.size()));
                 }
                 a.values = copy.bytes.data();
@@ -217,7 +278,7 @@ struct NativePage
                 throw std::logic_error("unsupported native bound input carrier " + f.type->getName());
             arrays.push_back(a);
             if (lane)
-                staged += copy.bytes.size() + copy.offsets.size() * sizeof(int32_t);
+                staged += stagedBytes(copy);
         }
         if (lane)
         {
@@ -231,6 +292,37 @@ struct NativePage
             this,
             [](void * p) { delete static_cast<NativePage *>(p); },
             lane ? lane->bridge() : nullptr};
+    }
+    static size_t stagedBytes(const Converted & copy)
+    {
+        return copy.bytes.size() + copy.offsets.size() * sizeof(int32_t) + copy.nulls.size();
+    }
+    BoundFlashArray hashRows(const RowHash & row_hash)
+    {
+        auto & copy = legacy.emplace_back();
+        const size_t rows = block.rows();
+        if (rows > size_t(INT32_MAX) / sizeof(UInt32))
+            throw std::overflow_error("Arrow Binary payload exceeds INT32");
+        copy.bytes.reserve(rows * sizeof(UInt32));
+        copy.offsets.reserve(rows + 1);
+        copy.offsets.push_back(0);
+        copy.nulls.reserve(rows);
+        RowHasher hasher(block, row_hash);
+        for (size_t row = 0; row < rows; ++row)
+        {
+            const auto word = hasher(row);
+            copy.nulls.push_back(!word);
+            if (word)
+                for (unsigned shift = 0; shift < 32; shift += 8)
+                    copy.bytes.push_back(static_cast<UInt8>(*word >> shift));
+            copy.offsets.push_back(static_cast<int32_t>(copy.bytes.size()));
+        }
+        BoundFlashArray array{};
+        array.values = copy.bytes.data();
+        array.offsets = copy.offsets.data();
+        array.nulls = copy.nulls.data();
+        array.bytes = copy.bytes.size();
+        return array;
     }
     static BoundFlashInteger integerCarrier(TypeIndex type)
     {
@@ -250,12 +342,12 @@ struct NativePage
     }
 };
 
-// Append one TiForth integer result column to a native ColumnVector<To>, or
+// Append one TiForth integer or real result column to a native ColumnVector<To>, or
 // to its Nullable wrapper, in bulk: one copy of the value buffer (a memcpy
 // when the widths match) and one null map pass. A NULL row stores the
 // native default 0, as insertDefault did.
 template <typename From, typename To>
-bool appendIntegersTo(const From * values, const BoundFlashOutput & c, IColumn & nested, NullMap * nulls, size_t rows)
+bool appendWordsTo(const From * values, const BoundFlashOutput & c, IColumn & nested, NullMap * nulls, size_t rows)
 {
     auto * column = typeid_cast<ColumnVector<To> *>(&nested);
     if (!column)
@@ -293,19 +385,19 @@ bool appendIntegersFrom(const BoundFlashOutput & c, IColumn & dest, size_t rows)
     auto * nullable = typeid_cast<ColumnNullable *>(&dest);
     auto & nested = nullable ? nullable->getNestedColumn() : dest;
     auto * nulls = nullable ? &nullable->getNullMapData() : nullptr;
-    return appendIntegersTo<From, Int8>(values, c, nested, nulls, rows)
-        || appendIntegersTo<From, Int16>(values, c, nested, nulls, rows)
-        || appendIntegersTo<From, Int32>(values, c, nested, nulls, rows)
-        || appendIntegersTo<From, Int64>(values, c, nested, nulls, rows)
-        || appendIntegersTo<From, UInt8>(values, c, nested, nulls, rows)
-        || appendIntegersTo<From, UInt16>(values, c, nested, nulls, rows)
-        || appendIntegersTo<From, UInt32>(values, c, nested, nulls, rows)
-        || appendIntegersTo<From, UInt64>(values, c, nested, nulls, rows);
+    return appendWordsTo<From, Int8>(values, c, nested, nulls, rows)
+        || appendWordsTo<From, Int16>(values, c, nested, nulls, rows)
+        || appendWordsTo<From, Int32>(values, c, nested, nulls, rows)
+        || appendWordsTo<From, Int64>(values, c, nested, nulls, rows)
+        || appendWordsTo<From, UInt8>(values, c, nested, nulls, rows)
+        || appendWordsTo<From, UInt16>(values, c, nested, nulls, rows)
+        || appendWordsTo<From, UInt32>(values, c, nested, nulls, rows)
+        || appendWordsTo<From, UInt64>(values, c, nested, nulls, rows);
 }
 
 // Bulk writeback of an integer output kind (BoundFlashOutput 0, 1, 5 and
-// 6..11). False when the column is not an integer result or the native
-// destination is not an integer ColumnVector; the caller then inserts Fields.
+// 6..11), or of a TIME's nanoseconds. False when the column is not an integer
+// result or the native destination is not an integer ColumnVector.
 inline bool appendIntegers(const BoundFlashOutput & c, IColumn & dest, size_t rows)
 {
     switch (c.kind)
@@ -322,26 +414,11 @@ inline bool appendIntegers(const BoundFlashOutput & c, IColumn & dest, size_t ro
     }
 }
 
-// The value of one row of an integer output kind, or nothing for other kinds.
-inline std::optional<Field> integerField(const BoundFlashOutput & c, size_t row)
-{
-    switch (c.kind)
-    {
-    case 0: return Field(static_cast<const Int64 *>(c.values)[row]);
-    case 1: case 5: return Field(static_cast<const UInt64 *>(c.values)[row]);
-    case 6: return Field(Int64(static_cast<const Int8 *>(c.values)[row]));
-    case 7: return Field(Int64(static_cast<const Int16 *>(c.values)[row]));
-    case 8: return Field(Int64(static_cast<const Int32 *>(c.values)[row]));
-    case 9: return Field(UInt64(static_cast<const UInt8 *>(c.values)[row]));
-    case 10: return Field(UInt64(static_cast<const UInt16 *>(c.values)[row]));
-    case 11: return Field(UInt64(static_cast<const UInt32 *>(c.values)[row]));
-    default: return std::nullopt;
-    }
-}
-
 // Append one TiForth DECIMAL result column to a native ColumnDecimal<To>, or
 // to its Nullable wrapper. A result leaves the bridge fitted to its declared
-// precision, so narrowing it into the native column must not lose digits.
+// precision, so narrowing it into the native column must not lose digits. The
+// largest precision only caps a declaration: Go returns a longer SUM, and
+// Decimal256 holds every coefficient the bridge can write.
 template <typename To>
 bool appendDecimalsTo(const BoundFlashOutput & c, IColumn & nested, NullMap * nulls, UInt32 precision, size_t rows)
 {
@@ -354,6 +431,7 @@ bool appendDecimalsTo(const BoundFlashOutput & c, IColumn & nested, NullMap * nu
     const auto null_start = nulls ? nulls->size() : 0;
     if (nulls)
         nulls->resize_fill(null_start + rows, 0);
+    const bool capped = precision == maxDecimalPrecision<Decimal256>();
     const auto place = [&](const auto max, const auto coefficient) {
         for (size_t i = 0; i < rows; ++i)
         {
@@ -366,7 +444,7 @@ bool appendDecimalsTo(const BoundFlashOutput & c, IColumn & nested, NullMap * nu
                 continue;
             }
             const auto value = coefficient(i);
-            if (value > max || value < -max)
+            if (!capped && (value > max || value < -max))
                 throw std::logic_error("internal error: a TiForth DECIMAL result exceeds its native precision");
             data[start + i] = To(static_cast<typename To::NativeType>(value));
         }
@@ -402,5 +480,98 @@ inline bool appendDecimals(const BoundFlashOutput & c, const DataTypePtr & type,
         || appendDecimalsTo<Decimal256>(c, nested, nulls, precision, rows))
         return true;
     throw std::logic_error("a DECIMAL result has a non-DECIMAL native column");
+}
+
+template <typename From>
+bool appendReals(const BoundFlashOutput & c, IColumn & nested, NullMap * nulls, size_t rows)
+{
+    const auto * values = static_cast<const From *>(c.values);
+    return appendWordsTo<From, Float32>(values, c, nested, nulls, rows)
+        || appendWordsTo<From, Float64>(values, c, nested, nulls, rows);
+}
+
+inline bool appendBooleans(const BoundFlashOutput & c, IColumn & dest, size_t rows)
+{
+    const auto * bits = static_cast<const uint8_t *>(c.values);
+    std::vector<UInt8> values(rows);
+    for (size_t i = 0; i < rows; ++i)
+    {
+        const auto bit = c.bit_offset + i;
+        values[i] = (bits[bit / 8] >> (bit % 8)) & 1;
+    }
+    BoundFlashOutput words = c;
+    words.kind = 9;
+    words.values = values.data();
+    return appendIntegers(words, dest, rows);
+}
+
+// `append` one non-NULL row at a time; a NULL row stores the native default.
+template <typename Append>
+void appendRows(const BoundFlashOutput & c, IColumn & nested, NullMap * nulls, size_t rows, Append append)
+{
+    for (size_t i = 0; i < rows; ++i)
+    {
+        const auto bit = c.valid_offset + i;
+        const bool null = c.validity && !(c.validity[bit / 8] & (1 << (bit % 8)));
+        if (null)
+            nested.insertDefault();
+        else
+            append(i);
+        if (nulls)
+            nulls->push_back(null);
+    }
+}
+
+// Append one TiForth result column of any kind (BoundFlashOutput) to the
+// native column of `type`.
+inline void appendResult(const BoundFlashOutput & c, const DataTypePtr & type, IColumn & dest, size_t rows)
+{
+    if (appendIntegers(c, dest, rows) || appendDecimals(c, type, dest, rows))
+        return;
+    auto * nullable = typeid_cast<ColumnNullable *>(&dest);
+    auto & nested = nullable ? nullable->getNestedColumn() : dest;
+    auto * nulls = nullable ? &nullable->getNullMapData() : nullptr;
+    switch (c.kind)
+    {
+    case 2:
+        if (appendBooleans(c, dest, rows))
+            return;
+        break;
+    case 3:
+        if (appendReals<Float64>(c, nested, nulls, rows))
+            return;
+        break;
+    case 12:
+        if (appendReals<Float32>(c, nested, nulls, rows))
+            return;
+        break;
+    case 4:
+        if (auto * strings = typeid_cast<ColumnString *>(&nested))
+        {
+            appendRows(c, nested, nulls, rows, [&, bytes = static_cast<const char *>(c.values)](size_t i) {
+                strings->insertData(bytes + c.offsets[i], c.offsets[i + 1] - c.offsets[i]);
+            });
+            return;
+        }
+        break;
+    case 15:
+        if (auto * array = typeid_cast<ColumnArray *>(&nested))
+        {
+            auto & elements = typeid_cast<ColumnFloat32 &>(array->getData()).getData();
+            auto & ends = array->getOffsets();
+            appendRows(c, nested, nulls, rows, [&, values = static_cast<const Float32 *>(c.values)](size_t i) {
+                elements.insert(values + c.offsets[i], values + c.offsets[i + 1]);
+                ends.push_back(elements.size());
+            });
+            return;
+        }
+        break;
+    case 16:
+        dest.insertManyDefaults(rows);
+        return;
+    default:
+        break;
+    }
+    throw std::logic_error("a TiForth result does not fit its native column " + type->getName());
 }
 } // namespace DB::TiForthBound

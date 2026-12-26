@@ -72,23 +72,18 @@ const VECTOR: u32 = 11;
 /// The double Go widened a FLOAT value to.
 const FLOAT32: u32 = 12;
 
-/// The declarations the page importer reads (`arrays::import`), by MySQL
-/// type code. ENUM (0xf7) stays declined, so routing is unchanged; the
-/// importer already reads TiFlash's Enum16 words as TiForth's UInt16
-/// ordinal, see `arrays::native_storage`.
-const INPUT_CODES: &[i32] = &[
+/// The declarations the page importer reads (`arrays::import`) and
+/// `arrays::output` writes back to TiFlash, by MySQL type code. ENUM (0xf7)
+/// stays declined, so routing is unchanged; the importer already reads
+/// TiFlash's Enum16 words as TiForth's UInt16 ordinal, see
+/// `arrays::native_storage`.
+const CARRIED_CODES: &[i32] = &[
     1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 0xe1, 15, 0xf6, 0xf9, 0xfa, 0xfb, 0xfc, 0xfd, 0xfe,
-];
-/// The declarations `arrays::output` writes back to TiFlash. NULL, TIME
-/// (Duration) and VECTOR (List) have no result transport.
-const OUTPUT_CODES: &[i32] = &[
-    1, 2, 3, 4, 5, 7, 8, 9, 10, 12, 15, 0xf6, 0xf9, 0xfa, 0xfb, 0xfc, 0xfd, 0xfe,
 ];
 /// A Projection's working DECIMAL result is narrowed to the fitted carrier
 /// when it leaves TiForth (`arrays::narrow_output_decimals`).
 const TIFLASH_CARRIERS: CarrierSupport =
-    CarrierSupport::new(INPUT_CODES, false, DecimalCarrier::Fitted)
-        .with_output_codes(OUTPUT_CODES)
+    CarrierSupport::new(CARRIED_CODES, false, DecimalCarrier::Fitted)
         .with_decimal_outputs(&[DecimalCarrier::Fitted, DecimalCarrier::Working]);
 
 /// TiFlash's process-wide binding: the standard catalog and the declarations
@@ -1591,12 +1586,11 @@ mod tests {
     }
 
     /// Every declaration the readers carry (each type the C++ planner admits
-    /// as an input) is either written by `arrays::output` or declined as a
-    /// fragment output with `Decline::Output(code)`, whether it is a
+    /// as an input) is written by `arrays::output`, whether it is a
     /// Projection result or a Selection survivor. A code the readers do not
     /// carry is declined before that.
     #[test]
-    fn every_carried_declaration_is_written_or_declined() {
+    fn every_carried_declaration_is_written() {
         let binding = host_binding();
         let mut checked = Vec::new();
         for code in 0..=255 {
@@ -1621,22 +1615,15 @@ mod tests {
                 let layout = PhysicalLayout::Default
                     .arrow_data_type(sql_type)
                     .unwrap_or_else(|e| panic!("code {code}: {e:?}"));
-                let writable =
-                    crate::arrays::output(&arrow_array::new_empty_array(&layout)).is_ok();
-                let expected = if writable {
-                    Ok(())
-                } else {
-                    Err(Decline::Output(code))
-                };
-                assert_eq!(output, expected, "code {code} flags {flags}");
+                assert_eq!(output, Ok(()), "code {code} flags {flags}");
+                crate::arrays::output(&arrow_array::new_empty_array(&layout))
+                    .unwrap_or_else(|e| panic!("code {code} flags {flags}: {e:?}"));
                 checked.push(code);
             }
         }
-        for code in INPUT_CODES {
+        for code in CARRIED_CODES {
             assert!(checked.contains(code), "code {code} was not checked");
         }
-        // TIME is read as Duration and has no result transport.
-        assert!(!OUTPUT_CODES.contains(&11));
         // A comparison declared BIGINT binds as Boolean, which is written.
         assert!(crate::arrays::output(&arrow_array::new_empty_array(&DataType::Boolean)).is_ok());
     }

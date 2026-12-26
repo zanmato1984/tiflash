@@ -37,16 +37,14 @@ bool hostOperator(PlanType type)
     }
 }
 
+// The reason of a native stage whose own check recorded none. An aggregate's
+// check always records one.
 const char * nativeReason(PlanType type)
 {
     switch (type.enum_value)
     {
     case PlanType::Filter: return "F05";
     case PlanType::Projection: return "F04";
-    case PlanType::Aggregation:
-    case PlanType::AggregationBuild:
-    case PlanType::AggregationConvergent:
-        return "F17";
     case PlanType::Join:
     case PlanType::JoinBuild:
     case PlanType::JoinProbe:

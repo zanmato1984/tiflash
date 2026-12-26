@@ -15,6 +15,7 @@
 #include <optional>
 
 #include "../tiflash-bound/BoundBridge.h"
+#include "../tiflash-bound/NativeBlock.h"
 #include "../tiflash/FlashCountBridge.h"
 #include "../tiflash/RetainedTrackerChain.h"
 #include "Hooks.h"
@@ -28,19 +29,38 @@ extern "C" {
 struct CountFragment;
 struct BoundCountPlan;
 struct ParallelCountFragment;
-struct CountZone;
-CountZone * scheduled_count_zone(BoundFlashDagSettings, bool, BoundFlashMessage);
-void scheduled_count_drop_zone(CountZone *);
 enum class CountKind : uint32_t
 {
-    Rows, Null, Column, Distinct, Subtotal, Min, Max, FirstRow, RawApproxDistinct, DecimalSum, SumInt,
+    Rows, Null, Column, Distinct, Subtotal, Min, Max, FirstRow, RawApproxDistinct, DecimalSum, SumInt, RealSum,
+    GroupConcat,
+};
+// How a GROUP_CONCAT cut at its byte limit reaches the host. A false `report`
+// ends the statement with the host's error.
+struct BoundConcatCut
+{
+    void * state;
+    void * (*retain)(void *);
+    bool (*report)(void *);
+    void (*release)(void *);
+};
+// The arguments of a GROUP_CONCAT are its values, then its ORDER BY keys.
+struct ConcatCall
+{
+    const char * separator;
+    size_t separator_len;
+    uint64_t max_len;
+    bool distinct;
+    const bool * descending;
+    size_t order_width;
+    BoundConcatCut cut;
 };
 struct CountCall
 {
-    CountKind kind;
-    const size_t * arguments;
-    size_t width;
+    CountKind kind = CountKind::Rows;
+    const size_t * arguments = nullptr;
+    size_t width = 0;
     BoundFlashType output_type{};
+    const ConcatCall * concat = nullptr;
 };
 struct NativeCountPlan
 {
@@ -53,7 +73,6 @@ struct NativeCountPlan
     size_t output_group_count;
     const CountCall * calls;
     size_t call_count;
-    const CountZone * zone;
     CountExecution execution;
     bool final_agg;
 };
@@ -184,6 +203,28 @@ struct Audit
     const char * failure_phase = nullptr;
 };
 
+// The host's own error of a running call. It wins over the bridge's text.
+class CallError
+{
+public:
+    void set(std::exception_ptr value)
+    {
+        std::lock_guard lock(mutex);
+        if (!error)
+            error = std::move(value);
+    }
+    std::exception_ptr get() const
+    {
+        std::lock_guard lock(mutex);
+        return error;
+    }
+
+private:
+    mutable std::mutex mutex;
+    std::exception_ptr error;
+};
+using CallErrorPtr = std::shared_ptr<CallError>;
+
 struct Run
 {
     Run(const Context & context, bool enabled_, bool traced_, size_t retain_page_)
@@ -216,7 +257,8 @@ struct Run
     std::shared_ptr<Audit> audit = std::make_shared<Audit>();
     std::shared_ptr<TiForthBound::FragmentBoundaryReceipt> boundary_receipt;
     Names input_names;
-    ColumnNumbers prehashed_input;
+    TiForthBound::RowHashes hashed_input;
+    CallErrorPtr call_error;
     std::unique_ptr<CountFragment, decltype(&scheduled_count_drop)> fragment{nullptr, scheduled_count_drop};
     std::unique_ptr<ParallelCountFragment, decltype(&scheduled_count_parallel_drop)> parallel_fragment{
         nullptr,

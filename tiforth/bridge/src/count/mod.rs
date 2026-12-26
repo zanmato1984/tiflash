@@ -2,6 +2,7 @@
 //! input terminal. TiFlash's build-complete event runs the frontend, and the
 //! dependent source pulls one page from the parked BP output task per read.
 
+mod concat;
 #[cfg(test)]
 mod decimal_extrema;
 mod driver;
@@ -28,13 +29,14 @@ use broken_pipeline::{
     CompileError, OpOutput, PipelineTypes, SharedPipeOp, SharedResumer, SharedSinkOp, SinkOperator,
     SourceOperator, TaskContext, TaskStatus,
 };
-use failure::{DeclineScope, FailureKind};
+use concat::ConcatCall;
+use failure::FailureKind;
 use native_host::FlashCountHost;
 use tiforth_functions::{
     aggregate::{
-        self as functions, Aggregate, AggregateCall, ApproxDistinctInput, ApproxDistinctOutput,
-        Binder, CountArgument, CountMode, DecimalAggregate, DecimalAggregateInput,
-        DecimalAggregateOutput, DistinctCountError,
+        AggregateCall, ApproxDistinctInput, ApproxDistinctOutput, CountArgument, CountMode,
+        DecimalAggregate, DecimalAggregateInput, DecimalAggregateOutput, DistinctCountError,
+        RealAggregate, RealAggregateInput, RealAggregateOutput,
     },
     cast::CivilTimeZone,
     sql_key::SqlKeyError,
@@ -66,12 +68,6 @@ pub(crate) enum Error {
     InvalidInput(&'static str),
     InvalidState(&'static str),
     Operator(AggregateError),
-    /// TiForth refused one step of binding a fragment, which binds `scope`
-    /// of the host's request.
-    Bind {
-        scope: DeclineScope,
-        error: AggregateError,
-    },
     Transport(String),
     Cancelled,
     /// BP's `compile` rejected a pipeline this driver built.
@@ -84,7 +80,7 @@ impl std::fmt::Display for Error {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::InvalidInput(message) | Self::InvalidState(message) => f.write_str(message),
-            Self::Operator(error) | Self::Bind { error, .. } => error.fmt(f),
+            Self::Operator(error) => error.fmt(f),
             Self::Transport(message) => f.write_str(message),
             Self::Cancelled => f.write_str("native pipeline stopped"),
             Self::Compile(error) => write!(f, "BP rejected the pipeline: {error}"),
@@ -98,16 +94,11 @@ impl Error {
         AggregateError::from(error).into()
     }
 
-    /// The error of a binding step for `scope` of the request.
-    fn bind(scope: DeclineScope) -> impl FnOnce(AggregateError) -> Self {
-        move |error| Self::Bind { scope, error }
-    }
-
     /// A native quota refusal, which the host classifies itself: TiForth's
     /// own, or one a key, a function state or an Arrow error carries.
     fn denied(&self) -> bool {
         match self {
-            Self::Operator(error) | Self::Bind { error, .. } => denied(error),
+            Self::Operator(error) => denied(error),
             _ => false,
         }
     }
@@ -186,10 +177,16 @@ pub struct CountCall {
     arguments: *const usize,
     width: usize,
     output_type: native_type::FieldType,
+    /// Set for a GROUP_CONCAT only.
+    concat: *const ConcatCall,
 }
 
 impl CountCall {
-    unsafe fn resolve(&self, mode: CountMode) -> Result<AggregateCall, Error> {
+    unsafe fn resolve(
+        &self,
+        mode: CountMode,
+        input: &[native_type::FieldType],
+    ) -> Result<AggregateCall, Error> {
         let arguments = unsafe { slice(self.arguments, self.width)? };
         let argument = match (self.kind, arguments) {
             (0, []) => CountArgument::Rows,
@@ -230,6 +227,21 @@ impl CountCall {
                     argument: *slot,
                     distinct: false,
                 });
+            }
+            (11, [slot]) => {
+                return Ok(AggregateCall::Real(RealAggregate {
+                    input: RealAggregateInput::Values(*slot),
+                    output: RealAggregateOutput::Sum,
+                    declaration: self.output_type.logical()?.sql_type,
+                }));
+            }
+            (12, [_, ..]) => {
+                let concat = unsafe { self.concat.as_ref() }
+                    .ok_or(Error::InvalidInput("missing GROUP_CONCAT declaration"))?;
+                let result = self.output_type.logical()?.sql_type;
+                return Ok(AggregateCall::GroupConcat(unsafe {
+                    concat.resolve(arguments, input, result)?
+                }));
             }
             _ => return Err(Error::InvalidInput("invalid native aggregate arguments")),
         };
@@ -373,26 +385,20 @@ fn ffi(f: impl FnOnce() -> ResultCode) -> i32 {
     }
 }
 
-/// How a fragment constructor's failure relates to the host's request,
-/// read only from TiForth's [`AggregateErrorKind`] and from the binding step
-/// that failed, never from the error's text. The host has already checked
-/// its plan, so a step TiForth reports `Unsupported` declines that step's
-/// [`DeclineScope`], and the host runs the aggregate natively. A memory
-/// refusal or a cancellation stays an error. Anything else breaks the host
-/// contract, including an error TiForth leaves `Other` or classifies in a
-/// way this bridge does not know, and an operator error outside a binding
-/// step: it is never a decline.
+/// How a fragment constructor's failure relates to the host's request, read
+/// from TiForth's [`AggregateErrorKind`], never from the error's text. An
+/// aggregate TiForth does not support, a memory refusal and a cancellation
+/// fail the statement. Anything else breaks the host contract, including an
+/// error TiForth leaves `Other`.
 fn construction_kind(error: &Error) -> FailureKind {
     match error {
-        Error::Bind { scope, error } if error.kind() == AggregateErrorKind::Unsupported => {
-            FailureKind::Decline(*scope)
-        }
-        Error::Bind { error, .. } | Error::Operator(error) if resource_failure(error) => {
+        Error::Operator(error)
+            if error.kind() == AggregateErrorKind::Unsupported || resource_failure(error) =>
+        {
             FailureKind::Error
         }
         Error::Cancelled => FailureKind::Error,
-        Error::Bind { .. }
-        | Error::Operator(_)
+        Error::Operator(_)
         | Error::InvalidInput(_)
         | Error::InvalidState(_)
         | Error::Transport(_)
@@ -414,7 +420,7 @@ fn resource_failure(error: &AggregateError) -> bool {
 }
 
 /// [`ffi`] for a fragment constructor: its failure also leaves the
-/// [`construction_kind`], which the host reads before committing a route.
+/// [`construction_kind`].
 fn construct(f: impl FnOnce() -> ResultCode) -> i32 {
     match catch_unwind(AssertUnwindSafe(f)) {
         Ok(Ok(rc)) => rc,
@@ -425,29 +431,6 @@ fn construct(f: impl FnOnce() -> ResultCode) -> i32 {
             FAILED,
         ),
         Err(panic) => failure::panicked(&*panic, FAILED),
-    }
-}
-
-/// Borrowed by each native lane only while constructing its fragment.
-pub struct CountZone(CivilTimeZone);
-
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn scheduled_count_zone(
-    dag: crate::dag::DagSettings,
-    needs_zone: bool,
-    msg: crate::bound::Message,
-) -> *mut CountZone {
-    msg.run_settings(|| {
-        let settings = unsafe { dag.settings(needs_zone) }?;
-        Ok(Box::into_raw(Box::new(CountZone(settings.time_zone))))
-    })
-    .unwrap_or(std::ptr::null_mut())
-}
-
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn scheduled_count_drop_zone(zone: *mut CountZone) {
-    if !zone.is_null() {
-        unsafe { drop(Box::from_raw(zone)) }
     }
 }
 
@@ -485,7 +468,7 @@ fn shape_hash(
         },
         ..HashAggShape::resident(input_lanes)
     };
-    plan.with_shape(shape).map_err(plan_step)
+    Ok(plan.with_shape(shape)?)
 }
 
 impl BoundCount {
@@ -504,9 +487,7 @@ impl BoundCount {
             BoundCountPlan::Scalar(plan) => {
                 let bound = plan.with_input_tasks(input_lanes);
                 let outputs = bound.output_tasks();
-                let sink = bound
-                    .sink_with_cancel::<Types>(memory.clone(), check)
-                    .map_err(phase_step)?;
+                let sink = bound.sink_with_cancel::<Types>(memory.clone(), check)?;
                 (CountOperator::Breaker(sink), outputs)
             }
             BoundCountPlan::Hash(plan, route) => {
@@ -514,25 +495,19 @@ impl BoundCount {
                 match route {
                     HashAggRoute::Resident => {
                         let outputs = bound.output_tasks();
-                        let sink = bound
-                            .sink_with_cancel::<Types>(memory.clone(), check)
-                            .map_err(phase_step)?;
+                        let sink = bound.sink_with_cancel::<Types>(memory.clone(), check)?;
                         (CountOperator::Breaker(sink), outputs)
                     }
                     HashAggRoute::Local => {
-                        let pipe = self
-                            .local_pipe(
-                                &bound,
-                                std::iter::repeat_n(memory.clone(), input_lanes.get()),
-                                check,
-                            )
-                            .map_err(phase_step)?;
+                        let pipe = self.local_pipe(
+                            &bound,
+                            std::iter::repeat_n(memory.clone(), input_lanes.get()),
+                            check,
+                        )?;
                         (CountOperator::Pipe(pipe), NonZeroUsize::MIN)
                     }
                     HashAggRoute::ForceStreaming => {
-                        let pipe = bound
-                            .force_streaming::<Types>(memory.clone(), check)
-                            .map_err(phase_step)?;
+                        let pipe = bound.force_streaming::<Types>(memory.clone(), check)?;
                         (CountOperator::Pipe(pipe), NonZeroUsize::MIN)
                     }
                     _ => {
@@ -604,8 +579,7 @@ impl BoundCount {
                     "COUNT group requires a native pipe route",
                 ));
             }
-        }
-        .map_err(phase_step)?;
+        }?;
         let terminals = Arc::new(Terminals::new(lanes, lanes));
         let tasks = Stage::compile_pipe(pipe, terminals.clone())?;
         Ok(memories
@@ -647,51 +621,7 @@ struct CountBinding<'a> {
     output_groups: &'a [usize],
     calls: &'a [CountCall],
     page_rows: NonZeroUsize,
-    zone: Option<&'a CountZone>,
     final_agg: bool,
-}
-
-/// Binds a call only to see whether TiForth binds it.
-struct Probe;
-
-impl Binder for Probe {
-    type Output = ();
-
-    fn bind<A: Aggregate>(self, _: A) {}
-}
-
-/// The part of the request a call is: COUNT and COUNT DISTINCT, or another
-/// aggregate function.
-fn call_scope(call: &AggregateCall) -> DeclineScope {
-    match call {
-        AggregateCall::Count { .. } | AggregateCall::CountDistinct { .. } => DeclineScope::Count,
-        _ => DeclineScope::Function,
-    }
-}
-
-/// The part of the request an operator refused once each call bound alone:
-/// a grouping key's encoding, or otherwise the plan's execution shape.
-fn plan_scope(error: &AggregateError) -> DeclineScope {
-    match error {
-        AggregateError::Key(_) => DeclineScope::Key,
-        _ => DeclineScope::Phase,
-    }
-}
-
-/// The error of binding `call` alone.
-fn call_step(call: &AggregateCall) -> impl FnOnce(functions::Error) -> Error {
-    let scope = call_scope(call);
-    move |error| Error::bind(scope)(error.into())
-}
-
-/// The error of an operator binding its plan.
-fn plan_step(error: AggregateError) -> Error {
-    Error::bind(plan_scope(&error))(error)
-}
-
-/// The error of a step that selects the native execution mode.
-fn phase_step(error: AggregateError) -> Error {
-    Error::bind(DeclineScope::Phase)(error)
 }
 
 /// Check native descriptors, call shapes and types before allocating any
@@ -703,7 +633,6 @@ unsafe fn bind_count(binding: CountBinding<'_>, execution: u32) -> Result<BoundC
         output_groups,
         calls: native_calls,
         page_rows,
-        zone,
         final_agg,
     } = binding;
     let mode = if final_agg {
@@ -713,7 +642,7 @@ unsafe fn bind_count(binding: CountBinding<'_>, execution: u32) -> Result<BoundC
     };
     let calls = native_calls
         .iter()
-        .map(|call| unsafe { call.resolve(mode) })
+        .map(|call| unsafe { call.resolve(mode, input) })
         .collect::<Result<Vec<_>, _>>()?;
     let outputs = output_groups
         .iter()
@@ -793,18 +722,6 @@ unsafe fn bind_count(binding: CountBinding<'_>, execution: u32) -> Result<BoundC
             .map(|slot| logical.arrow_field(slot).map_err(AggregateError::from))
             .collect::<Result<Vec<_>, _>>()?,
     ));
-    // Bind each call alone first, so a call TiForth does not bind declines
-    // as that call: a COUNT form or another aggregate function.
-    let emit_default = groups.is_empty() && final_agg;
-    for call in &calls {
-        functions::bind(
-            logical,
-            call.clone(),
-            functions::Binding { emit_default },
-            Probe,
-        )
-        .map_err(call_step(call))?;
-    }
     let (route, preaggregate_limit) = match execution {
         0 => (HashAggRoute::Resident, None),
         1 => (HashAggRoute::Local, None),
@@ -842,8 +759,7 @@ unsafe fn bind_count(binding: CountBinding<'_>, execution: u32) -> Result<BoundC
             logical,
             ScalarAggPlan { calls, outputs },
             empty_input,
-        )
-        .map_err(plan_step)?;
+        )?;
         BoundCountPlan::Scalar(bound)
     } else {
         let bound = HashAgg::bind_plan(
@@ -854,19 +770,25 @@ unsafe fn bind_count(binding: CountBinding<'_>, execution: u32) -> Result<BoundC
                 calls,
                 outputs,
             },
-            zone.ok_or(Error::InvalidInput("missing grouping time zone"))?
-                .0,
+            // A TIMESTAMP key arrives in the session's time zone, and Go groups
+            // it by that civil time: the repeated hour at the end of daylight
+            // saving time is one group.
+            CivilTimeZone::UTC,
             page_rows,
-        )
-        .map_err(plan_step)?;
-        // Refuse an incompatible SQL route before the host commits the
-        // fragment. Actual task counts are applied when it opens.
-        bound
-            .check_shape(HashAggShape {
-                route,
-                ..HashAggShape::resident(NonZeroUsize::MIN)
-            })
-            .map_err(phase_step)?;
+        )?;
+        // Auto emits partial rows before a group is complete, so like
+        // ForceStreaming it needs calls that a final phase can merge.
+        let checked = if preaggregate_limit.is_some() {
+            HashAggRoute::ForceStreaming
+        } else {
+            route
+        };
+        // Refuse an incompatible route while the plan is bound. Actual task
+        // counts are applied when it opens.
+        bound.check_shape(HashAggShape {
+            route: checked,
+            ..HashAggShape::resident(NonZeroUsize::MIN)
+        })?;
         BoundCountPlan::Hash(bound, route)
     };
     let output_types = match &plan {
@@ -907,7 +829,6 @@ pub struct NativeCountPlan {
     output_group_count: usize,
     calls: *const CountCall,
     call_count: usize,
-    zone: *const CountZone,
     execution: u32,
     final_agg: bool,
 }
@@ -921,7 +842,6 @@ impl NativeCountPlan {
             calls: unsafe { slice(self.calls, self.call_count)? },
             page_rows: NonZeroUsize::new(self.result_page_rows)
                 .ok_or(Error::InvalidInput("invalid native result page size"))?,
-            zone: unsafe { self.zone.as_ref() },
             final_agg: self.final_agg,
         };
         unsafe { bind_count(binding, self.execution) }
@@ -1309,19 +1229,17 @@ pub unsafe extern "C" fn scheduled_count_drop(fragment: *mut Fragment) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::dag::tests::request;
     use crate::failure::tests::{assert_failed, assert_failed_as, take_through_abi};
 
     unsafe extern "C" fn running(_: *mut c_void) -> bool {
         false
     }
 
-    /// Binding classifies its failure before the host commits a route:
-    /// an execution shape or a call TiForth does not bind declines with the
-    /// part of the request it is about, and a request the host should never
-    /// send breaks the contract.
+    /// An execution shape or a call TiForth does not bind is an error with
+    /// its reason, and a request the host should never send breaks the
+    /// contract.
     #[test]
-    fn a_failed_plan_binding_says_whether_it_declined() {
+    fn a_failed_plan_binding_says_whose_fault_it_is() {
         let field = |tp, flags| native_type::FieldType {
             tp,
             flags,
@@ -1339,8 +1257,8 @@ mod tests {
             arguments: arguments.as_ptr(),
             width: 1,
             output_type: field(8, 0),
+            concat: std::ptr::null(),
         };
-        let zone = CountZone(CivilTimeZone::UTC);
         let bind = |calls: &[CountCall], execution| {
             crate::failure::take();
             let declarations = NativeCountPlan {
@@ -1353,7 +1271,6 @@ mod tests {
                 output_group_count: groups.len(),
                 calls: calls.as_ptr(),
                 call_count: calls.len(),
-                zone: &zone,
                 execution,
                 final_agg: false,
             };
@@ -1365,13 +1282,18 @@ mod tests {
             }
             status
         };
-        // Native ForceStreaming (2) passes any aggregate through; TiForth's
-        // streaming route handles COUNT subtotals, so a MAX declines.
-        assert_eq!(bind(&[call(6)], 2), FAILED);
-        assert_failed_as(
-            FailureKind::Decline(DeclineScope::Phase),
-            "ForceStreaming requires grouped scalar COUNT partial rows",
-        );
+        // ForceStreaming (2) and Auto (3) pass partial rows to a final phase.
+        // A COUNT(DISTINCT) has none, so it needs every row of its group.
+        for execution in [2, 3] {
+            assert_eq!(bind(&[call(3)], execution), FAILED);
+            assert_failed_as(
+                FailureKind::Mismatch,
+                "ForceStreaming requires calls with a single-column subtotal",
+            );
+        }
+        // Any other subtotal streams.
+        assert_eq!(bind(&[call(6), call(10)], 2), 0);
+        assert_eq!(bind(&[call(6), call(10)], 3), 0);
         // The same MAX binds in a blocking aggregate.
         assert_eq!(bind(&[call(6)], 0), 0);
         assert_eq!(take_through_abi(), None);
@@ -1380,7 +1302,7 @@ mod tests {
         for execution in [0, 2] {
             assert_eq!(bind(&[call(8)], execution), FAILED);
             assert_failed_as(
-                FailureKind::Decline(DeclineScope::Function),
+                FailureKind::Error,
                 "raw approximate DISTINCT requires a byte column",
             );
         }
@@ -1399,82 +1321,49 @@ mod tests {
             arguments: missing.as_ptr(),
             width: 1,
             output_type: field(8, 0),
+            concat: std::ptr::null(),
         };
         assert_eq!(bind(&[max_of_missing], 0), FAILED);
         assert_failed_as(FailureKind::Mismatch, "MIN/MAX argument is out of range");
     }
 
-    /// The kind comes from TiForth's classification and the binding step,
-    /// so two errors with the same text classify by those alone.
+    /// The kind comes from TiForth's classification, so two errors with the
+    /// same text classify by that alone.
     #[test]
-    fn construction_kinds_follow_the_tiforth_kind_and_the_step() {
+    fn construction_kinds_follow_the_tiforth_kind() {
         use tiforth_collation::CollationError;
-        let pinyin = || {
-            AggregateError::Key(SqlKeyError::Collation(
-                CollationError::UnimplementedPinyinKey,
-            ))
-        };
-        assert_eq!(pinyin().kind(), AggregateErrorKind::Unsupported);
-        for scope in [
-            DeclineScope::Phase,
-            DeclineScope::Key,
-            DeclineScope::Function,
-            DeclineScope::Count,
-        ] {
-            let bind = |error| construction_kind(&Error::bind(scope)(error));
-            assert_eq!(bind(pinyin()), FailureKind::Decline(scope));
-            // A contract error, or one TiForth leaves Other, never declines.
-            assert_eq!(
-                bind(AggregateError::Input(
-                    tiforth_types::ErrorCode::TypeLayoutMismatch
-                )),
-                FailureKind::Mismatch
-            );
-            assert_eq!(
-                bind(AggregateError::Input(
-                    tiforth_types::ErrorCode::IntegerOutOfRange
-                )),
-                FailureKind::Mismatch
-            );
-            assert_eq!(
-                bind(AggregateError::DecimalResultTruncated),
-                FailureKind::Mismatch
-            );
-            // Memory and cancellation stay errors.
-            assert_eq!(
-                bind(AggregateError::Memory(MemoryError::HostClosing)),
-                FailureKind::Error
-            );
-            assert_eq!(
-                bind(AggregateError::Arrow(
-                    arrow_schema::ArrowError::ComputeError(
-                        "native Pipeline cancelled HashAgg".into()
-                    )
-                )),
-                FailureKind::Error
-            );
-        }
-        // Outside a binding step even an unsupported error is no decline.
-        assert_eq!(
-            construction_kind(&Error::Operator(pinyin())),
-            FailureKind::Mismatch
-        );
-        // The same text as a ForceStreaming refusal, but TiForth's kind is
-        // Contract: the text does not decide.
-        let text = "ForceStreaming requires grouped scalar COUNT partial rows";
+        let kind = |error| construction_kind(&Error::Operator(error));
+        let pinyin = AggregateError::Key(SqlKeyError::Collation(
+            CollationError::UnimplementedPinyinKey,
+        ));
+        assert_eq!(pinyin.kind(), AggregateErrorKind::Unsupported);
+        let text = pinyin.to_string();
+        assert_eq!(kind(pinyin), FailureKind::Error);
         let lookalike = AggregateError::PlanField {
-            message: text,
+            message: text.leak(),
             cause: tiforth_types::ErrorCode::TypeLayoutMismatch,
         };
-        assert!(lookalike.to_string().contains(text));
+        assert_eq!(kind(lookalike), FailureKind::Mismatch);
         assert_eq!(
-            construction_kind(&Error::bind(DeclineScope::Phase)(lookalike)),
+            kind(AggregateError::Input(
+                tiforth_types::ErrorCode::IntegerOutOfRange
+            )),
             FailureKind::Mismatch
+        );
+        assert_eq!(
+            kind(AggregateError::DecimalResultTruncated),
+            FailureKind::Mismatch
+        );
+        assert_eq!(
+            kind(AggregateError::Arrow(
+                arrow_schema::ArrowError::ComputeError("native Pipeline cancelled HashAgg".into())
+            )),
+            FailureKind::Error
         );
         for error in [
             Error::InvalidInput("missing fragment destination"),
             Error::InvalidState("COUNT requires a blocking sink"),
-            Error::Transport("unsupported bound TiFlash field type 245".into()),
+            Error::Transport("unsupported bound TiFlash field type 247".into()),
             Error::Protocol("a sink returned a page".into()),
         ] {
             assert_eq!(construction_kind(&error), FailureKind::Mismatch, "{error}");
@@ -1501,7 +1390,6 @@ mod tests {
             array: 0,
         };
         let groups = [0];
-        let zone = CountZone(CivilTimeZone::UTC);
         let bound = unsafe {
             bind_count(
                 CountBinding {
@@ -1513,8 +1401,8 @@ mod tests {
                         arguments: std::ptr::null(),
                         width: 0,
                         output_type: field,
+                        concat: std::ptr::null(),
                     }],
-                    zone: Some(&zone),
                     page_rows: NonZeroUsize::MIN,
                     final_agg: false,
                 },
@@ -1591,7 +1479,6 @@ mod tests {
         use std::collections::BTreeMap;
 
         let groups = [0];
-        let zone = CountZone(CivilTimeZone::UTC);
         let count = count_test_call(0, &[]);
         let bound = unsafe {
             bind_count(
@@ -1600,7 +1487,6 @@ mod tests {
                     groups: &groups,
                     output_groups: &groups,
                     calls: &[count],
-                    zone: Some(&zone),
                     page_rows: NonZeroUsize::new(2).unwrap(),
                     final_agg: false,
                 },
@@ -1666,6 +1552,7 @@ mod tests {
             arguments: arguments.as_ptr(),
             width: arguments.len(),
             output_type: NOT_NULL_BIGINT,
+            concat: std::ptr::null(),
         }
     }
 
@@ -1676,7 +1563,6 @@ mod tests {
         filter_null: bool,
     ) -> Result<Vec<Option<arrow_buffer::i256>>, String> {
         let fields = vec![NOT_NULL_BIGINT; columns.len()];
-        let zone = CountZone(CivilTimeZone::UTC);
         let grouped = !groups.is_empty();
         let bound = unsafe {
             bind_count(
@@ -1685,7 +1571,6 @@ mod tests {
                     groups,
                     output_groups: groups,
                     calls,
-                    zone: Some(&zone),
                     page_rows: NonZeroUsize::new(8).unwrap(),
                     final_agg: false,
                 },
@@ -1904,39 +1789,6 @@ mod tests {
     }
 
     #[test]
-    fn a_call_declines_as_a_count_or_as_a_function() {
-        assert_eq!(
-            call_scope(&AggregateCall::Count {
-                mode: CountMode::Partial1,
-                argument: CountArgument::Rows,
-            }),
-            DeclineScope::Count
-        );
-        assert_eq!(
-            call_scope(&AggregateCall::CountDistinct { arguments: vec![0] }),
-            DeclineScope::Count
-        );
-        for call in [
-            AggregateCall::Max { argument: 0 },
-            AggregateCall::FirstRow { argument: 0 },
-            AggregateCall::SumInt {
-                argument: 0,
-                distinct: false,
-            },
-        ] {
-            assert_eq!(call_scope(&call), DeclineScope::Function);
-        }
-        assert_eq!(
-            plan_scope(&AggregateError::Key(SqlKeyError::BadNumber)),
-            DeclineScope::Key
-        );
-        assert_eq!(
-            plan_scope(&AggregateError::Plan("grouping keys are required")),
-            DeclineScope::Phase
-        );
-    }
-
-    #[test]
     fn an_empty_scalar_aggregate_fails_at_plan_binding() {
         let declarations = NativeCountPlan {
             result_page_rows: 1,
@@ -1948,7 +1800,6 @@ mod tests {
             output_group_count: 0,
             calls: std::ptr::null(),
             call_count: 0,
-            zone: std::ptr::null(),
             execution: 0,
             final_agg: false,
         };
@@ -1976,7 +1827,6 @@ mod tests {
                 output_group_count: 0,
                 calls: calls.as_ptr(),
                 call_count: calls.len(),
-                zone: std::ptr::null(),
                 execution: 0,
                 final_agg: true,
             }
@@ -2014,6 +1864,7 @@ mod tests {
         let refusals = [
             AggregateError::Key(SqlKeyError::Memory(MemoryError::Denied)),
             AggregateError::Distinct(DistinctCountError::Memory(MemoryError::Denied)),
+            AggregateError::Memory(MemoryError::Denied),
             external(Box::new(MemoryError::Denied)),
             external(Box::new(AggregateError::Key(SqlKeyError::Memory(
                 MemoryError::Denied,
@@ -2052,8 +1903,8 @@ mod tests {
             arguments: arguments.as_ptr(),
             width: 1,
             output_type: field(246, 0, 65, 0),
+            concat: std::ptr::null(),
         }];
-        let zone = CountZone(CivilTimeZone::UTC);
         for (groups, final_agg) in [
             (&[0usize][..], true),
             (&[0], false),
@@ -2073,7 +1924,6 @@ mod tests {
                     output_group_count: groups.len(),
                     calls: calls.as_ptr(),
                     call_count: calls.len(),
-                    zone: &zone,
                     execution: 0,
                     final_agg,
                 }
@@ -2086,51 +1936,6 @@ mod tests {
             );
             unsafe { scheduled_count_drop(fragment) };
         }
-    }
-
-    #[test]
-    fn grouped_count_resolves_zone_before_any_lane_is_created() {
-        use crate::bound::Message;
-        use tiforth_host_binding::Decline;
-        let bind = |dag, needs_zone| {
-            let mut error = String::new();
-            let msg = Message::capture_settings_error(&mut error);
-            let zone = unsafe { scheduled_count_zone(dag, needs_zone, msg) };
-            let value = unsafe { zone.as_ref() }.map(|zone| zone.0);
-            unsafe { scheduled_count_drop_zone(zone) };
-            match value {
-                Some(zone) => {
-                    assert!(error.is_empty());
-                    Ok(zone)
-                }
-                None => Err(error),
-            }
-        };
-        assert_eq!(
-            bind(request(b"America/New_York", 0), true),
-            Ok(CivilTimeZone::named("America/New_York").unwrap())
-        );
-        assert_eq!(
-            bind(request(b"", 20_700), true),
-            Ok(CivilTimeZone::fixed(20_700).unwrap())
-        );
-        for (dag, key) in [
-            (request(b"UTC\0tail", 0), "time zone name"),
-            (request(b"", i64::MAX), "time zone offset"),
-        ] {
-            assert_eq!(
-                bind(dag, true),
-                Err(format!("statement_settings {}", Decline::Statement(key)))
-            );
-        }
-        assert!(bind(request(b"UTC\0tail", 0), false).is_ok());
-        assert_eq!(
-            bind(crate::dag::tests::invalid_precision(), false),
-            Err(format!(
-                "statement_settings {}",
-                Decline::Statement("div_precision_increment")
-            ))
-        );
     }
 
     /// With the receipt (plan #190 §10), exporting a result page stamps the

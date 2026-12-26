@@ -17,7 +17,6 @@
 #include <Operators/BlockInputStreamSourceOp.h>
 #include <TiDB/Collation/Collator.h>
 #include <TiDB/Schema/TiDB.h>
-#include <city.h>
 #include <common/logger_useful.h>
 
 #include <algorithm>
@@ -30,24 +29,19 @@
 
 #include "../tiflash-bound/BoundDiagnostic.h"
 #include "../tiflash-bound/BoundPlan.h"
-#include "../tiflash-bound/DagSettings.h"
 #include "../tiflash-bound/FoldedProfile.h"
 #include "../tiflash-bound/NativeBlock.h"
 #include "../tiflash-bound/RouteLog.h"
 #include "../tiflash/BridgeFailure.h"
 #include "../tiflash/QueryAllocator.h"
 #include "../tiflash/RetainedTrackerChain.h"
+#include "Binding.h"
 #include "State.h"
 
 namespace DB::TiForthCount
 {
 namespace
 {
-UInt32 nativeUnaryValueHash(StringRef bytes)
-{
-    return static_cast<UInt32>(CityHash_v1_0_2::CityHash64(bytes.data, bytes.size));
-}
-
 struct QueryRun
 {
     Run & run;
@@ -237,10 +231,16 @@ void close(Run & run)
     throw std::runtime_error(
         TiForthBridge::describeFailure(std::string("scheduled grouped COUNT failed at ") + phase, reason));
 }
+void rethrowCallError(const Run & run)
+{
+    if (auto error = run.call_error ? run.call_error->get() : nullptr)
+        std::rethrow_exception(error);
+}
 [[noreturn]] void failBridge(Run & run, int rc, const char * phase, const std::optional<std::string> & reason)
 {
     run.audit->failure_phase = phase;
     close(run);
+    rethrowCallError(run);
     failBridge(*run.audit, rc, phase, reason);
 }
 void checkBridge(Run & run, int rc, const char * phase)
@@ -274,7 +274,7 @@ void writeInput(Run & run, Block && block, bool transform, TiForthBound::Boundar
     const UInt64 arrived = lane ? lane->arrival() : 0;
     auto owner = std::make_unique<TiForthBound::NativePage>();
     owner->block = std::move(block);
-    const auto page = owner->describe(run.input_names, run.prehashed_input, nativeUnaryValueHash, lane);
+    const auto page = owner->describe(run.input_names, run.hashed_input, lane);
     owner->release_context = run.audit;
 #ifdef TIFORTH_COUNT_GTEST_ACCOUNT
     owner->released = dropInput<true>;
@@ -463,6 +463,7 @@ void calledParallelExpression(void * state, size_t lane, BoundFlashPipeCall call
         error = parallelError(*static_cast<ParallelCountOrigin *>(run.parallel_origin));
     if (error)
         std::rethrow_exception(error);
+    rethrowCallError(run);
     if (!reason)
         throw std::logic_error(
             "internal error: TiForth multi-lane COUNT bridge returned " + std::to_string(status) + " at " + phase
@@ -518,7 +519,7 @@ public:
         const UInt64 arrived = metered ? metered->arrival() : 0;
         auto owner = std::make_unique<TiForthBound::NativePage>();
         owner->block = std::move(block);
-        const auto page = owner->describe(run.input_names, run.prehashed_input, nativeUnaryValueHash, metered);
+        const auto page = owner->describe(run.input_names, run.hashed_input, metered);
         owner.release();
         if (metered)
             metered->beforeImport();
@@ -606,46 +607,7 @@ bool isProjection(const ExpressionActionsPtr & actions)
 ColumnPtr materialize(const BoundFlashOutput & input, const DataTypePtr & type, size_t rows)
 {
     auto result = type->createColumn();
-    // Grouping keys arrive at their declared width and COUNT values as 64-bit
-    // words. Both are copied into the native ColumnVector in bulk, nulls included.
-    if (TiForthBound::appendIntegers(input, *result, rows)
-        || TiForthBound::appendDecimals(input, type, *result, rows))
-        return result;
-    const bool unsigned_type = removeNullable(type)->isUnsignedInteger();
-    const auto valid = [&](size_t row) {
-        return !input.validity || (input.validity[row / 8] & (1 << (row % 8)));
-    };
-    for (size_t row = 0; row < rows; ++row)
-    {
-        if (!valid(row + input.valid_offset))
-        {
-            result->insertDefault();
-            continue;
-        }
-        if (auto value = TiForthBound::integerField(input, row))
-        {
-            if (unsigned_type && value->getType() == Field::Types::Int64)
-                value = Field(static_cast<UInt64>(value->get<Int64>()));
-            result->insert(*value);
-            continue;
-        }
-        switch (input.kind)
-        {
-            case 3:
-                result->insert(Field(static_cast<const Float64 *>(input.values)[row]));
-                break;
-            case 12:
-                result->insert(Field(static_cast<Float64>(static_cast<const Float32 *>(input.values)[row])));
-                break;
-            case 4: {
-                const auto start = input.offsets[row], end = input.offsets[row + 1];
-                result->insert(Field(String(static_cast<const char *>(input.values) + start, end - start)));
-                break;
-            }
-            default:
-                throw std::logic_error("invalid physical HashAgg output column");
-        }
-    }
+    TiForthBound::appendResult(input, type, *result, rows);
     return result;
 }
 
@@ -814,9 +776,7 @@ public:
         PipelineExecutorContext & exec,
         const String & req,
         const Context & ctx,
-        const Block & result,
-        const Names & input,
-        const ColumnNumbers & prehashed_input,
+        const Prepared & plan,
         TransformLane && lane,
         CountExecution execution_,
         bool scalar_,
@@ -831,9 +791,10 @@ public:
         boundary = TiForthBound::boundaryLane(ctx, executor_id, getName(), index, log);
         if (boundary)
             boundary->attachFragment(receipt);
-        run.input_names = input;
-        run.prehashed_input = prehashed_input;
-        run.aggregate_header = result;
+        run.input_names = plan.input;
+        run.hashed_input = plan.hashed_input;
+        run.call_error = plan.error;
+        run.aggregate_header = plan.output;
         run.audit = std::move(lane.audit);
         run.fragment = std::move(lane.fragment);
     }
@@ -954,343 +915,13 @@ std::optional<size_t> projectBuildKey(
         return {};
     return slot;
 }
-constexpr int32_t binary_collation = TiDB::ITiDBCollator::BINARY;
-
-int32_t boundCollation(TiDB::TiDBCollatorPtr collator)
+// An aggregate that TiForth has no service for. TiFlash runs it, and its route
+// record names the inventory code and the cause.
+struct RouteDecline
 {
-    // Native descriptors carry a collator only in the new TiDB collation mode.
-    return collator ? -collator->getCollatorId() : binary_collation;
-}
-
-std::optional<BoundFlashType> nativeType(const DataTypePtr & type, int32_t collation)
-{
-    const auto inner = removeNullable(type);
-    const int32_t flags = (type->isNullable() ? 0 : TiDB::ColumnFlagNotNull)
-        | (inner->isUnsignedInteger() ? TiDB::ColumnFlagUnsigned : 0);
-    int32_t tp;
-    switch (inner->getTypeId())
-    {
-        case TypeIndex::Int8: case TypeIndex::UInt8: tp = TiDB::TypeTiny; break;
-        case TypeIndex::Int16: case TypeIndex::UInt16: tp = TiDB::TypeShort; break;
-        case TypeIndex::Int32: case TypeIndex::UInt32: tp = TiDB::TypeLong; break;
-        case TypeIndex::Int64: case TypeIndex::UInt64: tp = TiDB::TypeLongLong; break;
-        case TypeIndex::Float32: tp = TiDB::TypeFloat; break;
-        case TypeIndex::Float64: tp = TiDB::TypeDouble; break;
-        case TypeIndex::MyDate:
-        case TypeIndex::MyDateTime:
-            // Native GROUP BY compares packed civil words. Carry those words
-            // losslessly, including values already materialized by the host.
-            return BoundFlashType{TiDB::TypeLongLong, flags | TiDB::ColumnFlagUnsigned, -1, -1, 0, 0};
-        case TypeIndex::String:
-            return BoundFlashType{TiDB::TypeVarString, flags, -1, 0, collation, 0};
-        case TypeIndex::Decimal32: case TypeIndex::Decimal64: case TypeIndex::Decimal128: case TypeIndex::Decimal256:
-            return BoundFlashType{TiDB::TypeNewDecimal, flags,
-                static_cast<int32_t>(getDecimalPrecision(*inner, 0)), static_cast<int32_t>(getDecimalScale(*inner, 0)),
-                0, 0};
-        case TypeIndex::Nothing: tp = TiDB::TypeNull; break;
-        default: return {};
-    }
-    return BoundFlashType{tp, flags, -1, -1, 0, 0};
-}
-
-// A capability TiFlash runs but this adapter or TiForth does not bind, found
-// before the aggregate's route is committed. It never fails the statement:
-// the binding entry catches it, records the inventory code and the cause
-// "<source>: <text>" on the native route record, and the aggregate runs
-// natively. binding_gate.py (TiForth CI) checks that every raising function
-// runs before the route is committed.
-struct BindingDecline : std::exception
-{
-    BindingDecline(const char * code_, String source_, String text_)
-        : code(code_)
-        , source(std::move(source_))
-        , text(std::move(text_))
-    {}
-    const char * what() const noexcept override
-    {
-        return "TiForth aggregate binding decline escaped its route decision";
-    }
     const char * code;
-    String source, text;
+    String text;
 };
-
-void declineBinding(bool condition, const char * code, const char * reason)
-{
-    if (!condition)
-        throw BindingDecline(code, "tiflash_aggregate_binding", reason);
-}
-
-// A contract between TiFlash's planner and this adapter that does not hold.
-// It is not a missing capability, so neither a decline nor a SQL rejection:
-// an internal error that names the check.
-void bindingInvariant(bool condition, const char * check)
-{
-    if (!condition)
-        throw std::logic_error(String("internal error: TiForth aggregate binding: ") + check);
-}
-
-// TiDB describes the final stage of an MPP COUNT as a SUM over its
-// non-null signed BIGINT subtotal. Ordinary SQL SUM has a different
-// result contract, including nullable or DECIMAL output.
-std::optional<size_t> finalCountDescriptor(
-    const tipb::Expr & expr, const Block & original_input, const AggregateDescriptions & aggregates, bool grouped)
-{
-    const auto signed_count = [](const tipb::FieldType & field) {
-        return field.tp() == TiDB::TypeLongLong
-            && (field.flag() & TiDB::ColumnFlagNotNull)
-            && !(field.flag() & TiDB::ColumnFlagUnsigned);
-    };
-    if (expr.tp() != tipb::Sum || !expr.has_aggfuncmode() || expr.aggfuncmode() != tipb::AggFunctionMode::FinalMode
-        || expr.has_distinct() || expr.order_by_size() != 0 || expr.children_size() != 1
-        || !expr.has_field_type() || !signed_count(expr.field_type()))
-        return {};
-    const auto & argument = expr.children(0);
-    if (argument.tp() != tipb::ColumnRef || !argument.has_field_type() || !signed_count(argument.field_type()))
-        return {};
-    const auto slot = decodeDAGInt64(argument.val());
-    if (slot < 0 || size_t(slot) >= original_input.columns())
-        return {};
-    const auto & subtotal = original_input.getByPosition(slot);
-    if (subtotal.type->getTypeId() != TypeIndex::Int64)
-        return {};
-
-    const String native_name = grouped ? "sumWithOverflow" : "countSecondStage";
-    const auto name = genFuncString(native_name, {subtotal.name}, {nullptr});
-    const auto descriptor = std::find_if(aggregates.begin(), aggregates.end(), [&](const auto & candidate) {
-        return candidate.column_name == name && candidate.function->getName() == native_name
-            && candidate.function->getReturnType()->getTypeId() == TypeIndex::Int64;
-    });
-    if (descriptor == aggregates.end())
-        return {};
-    return descriptor - aggregates.begin();
-}
-
-bool valueSumDescriptor(const AggregateDescription & descriptor)
-{
-    const auto name = descriptor.function->getName();
-    const auto result = removeNullable(descriptor.function->getReturnType());
-    return (name == "sum" || name == "sumWithOverflow")
-        && (result->isDecimal() || result->getTypeId() == TypeIndex::Int64 || result->getTypeId() == TypeIndex::UInt64);
-}
-
-bool hasUnboundFinalSum(
-    const tipb::Aggregation & original,
-    const Block & original_input,
-    const AggregateDescriptions & aggregates,
-    const Names & aggregate_call_names)
-{
-    for (int i = 0; i < original.agg_func_size(); ++i)
-    {
-        const auto & expr = original.agg_func(i);
-        if (expr.tp() != tipb::Sum || !expr.has_aggfuncmode() || expr.aggfuncmode() != tipb::AggFunctionMode::FinalMode
-            || finalCountDescriptor(expr, original_input, aggregates, original.group_by_size() != 0))
-            continue;
-        if (size_t(i) >= aggregate_call_names.size())
-            return true;
-        const auto & name = aggregate_call_names[i];
-        const auto descriptor = std::find_if(aggregates.begin(), aggregates.end(),
-            [&](const auto & candidate) { return candidate.column_name == name; });
-        if (descriptor == aggregates.end() || !valueSumDescriptor(*descriptor))
-            return true;
-    }
-    return false;
-}
-
-std::vector<CountCall> bindAggregates(
-    const tipb::Aggregation & original, const Block & original_input, const Block & input,
-    const Names & keys, const AggregateDescriptions & aggregates, const KeyRefAggFuncMap & key_aliases,
-    const AggFuncRefKeyMap & aliases, bool final, const Names & aggregate_call_names,
-    std::vector<int32_t> & argument_collations)
-{
-    bindingInvariant(aggregate_call_names.size() == size_t(original.agg_func_size()),
-        "a different number of native aggregate calls");
-    const auto find_descriptor = [&](const String & name) -> std::optional<size_t> {
-        const auto match = std::find_if(aggregates.begin(), aggregates.end(),
-            [&](const auto & desc) { return desc.column_name == name; });
-        if (match == aggregates.end())
-            return {};
-        return size_t(match - aggregates.begin());
-    };
-    // The planner names each call's descriptor: one it did not create breaks
-    // the contract.
-    const auto descriptor_index = [&](const String & name) {
-        const auto index = find_descriptor(name);
-        bindingInvariant(index.has_value(), "a missing native aggregate descriptor");
-        return *index;
-    };
-    std::vector<std::optional<CountCall>> bound(aggregates.size());
-    const auto bind_first_row = [&](size_t index) {
-        const auto & desc = aggregates[index];
-        declineBinding(desc.function->getName() == "first_row" && desc.arguments.size() == 1,
-            "F23", "an unsupported native FIRST_ROW descriptor");
-        bound[index] = CountCall{CountKind::FirstRow, desc.arguments.data(), 1};
-    };
-    std::unordered_set<String> used_aliases;
-    const auto mode = final ? tipb::AggFunctionMode::CompleteMode : tipb::AggFunctionMode::Partial1Mode;
-    for (int call_index = 0; call_index < original.agg_func_size(); ++call_index)
-    {
-        const auto & expr = original.agg_func(call_index);
-        const auto & native_name = aggregate_call_names.at(call_index);
-        if (final)
-        {
-            if (const auto index = finalCountDescriptor(expr, original_input, aggregates, !keys.empty()))
-            {
-                const auto & arguments = aggregates[*index].arguments;
-                declineBinding(arguments.size() == 1
-                        && input.getByPosition(arguments.front()).type->getTypeId() == TypeIndex::Int64,
-                    "F21", "an invalid signed COUNT subtotal");
-                bound[*index] = CountCall{CountKind::Subtotal, arguments.data(), arguments.size()};
-                continue;
-            }
-        }
-
-        if (expr.tp() == tipb::Sum)
-        {
-            const auto index = descriptor_index(native_name);
-            const auto & desc = aggregates[index];
-            declineBinding(!expr.has_distinct() && expr.order_by_size() == 0 && expr.children_size() == 1
-                    && expr.aggfuncmode() != tipb::AggFunctionMode::DedupMode
-                    && valueSumDescriptor(desc) && desc.arguments.size() == 1,
-                "F23", "a SUM declaration without the native value carrier");
-            const auto argument = removeNullable(input.getByPosition(desc.arguments.front()).type);
-            const auto result = removeNullable(desc.function->getReturnType());
-            if (result->isDecimal())
-            {
-                const auto output_type = nativeType(desc.function->getReturnType(), binary_collation);
-                declineBinding(argument->isDecimal() && output_type.has_value(),
-                    "F23", "a DECIMAL SUM with a different input carrier");
-                bound[index] = CountCall{CountKind::DecimalSum, desc.arguments.data(), 1, *output_type};
-            }
-            else
-            {
-                declineBinding(argument->isInteger() && argument->isUnsignedInteger() == result->isUnsignedInteger(),
-                    "F23", "a BIGINT SUM with a different input carrier");
-                bound[index] = CountCall{CountKind::SumInt, desc.arguments.data(), 1};
-            }
-            continue;
-        }
-        if (expr.tp() == tipb::Min || expr.tp() == tipb::Max)
-        {
-            const size_t index = descriptor_index(native_name);
-            const auto & desc = aggregates[index];
-            const bool is_min = expr.tp() == tipb::Min;
-            declineBinding(!expr.has_distinct() && expr.order_by_size() == 0
-                    && expr.aggfuncmode() != tipb::AggFunctionMode::DedupMode
-                    && expr.children_size() == 1 && desc.arguments.size() == 1
-                    && desc.function->getName() == (is_min ? "min" : "max"),
-                "F23", "an unsupported native MIN/MAX descriptor");
-            // The partial, final and complete MIN/MAX state has the same value
-            // type, and TiForth orders exactly the values the bridge carries:
-            // integers, strings under their collation, FLOAT and DOUBLE,
-            // DECIMAL of any width by value (as working words), and DATE and
-            // DATETIME by their packed civil words, as native MIN/MAX does.
-            const auto type = removeNullable(input.getByPosition(desc.arguments.front()).type);
-            const auto id = type->getTypeId();
-            declineBinding((type->isInteger() || type->isString() || type->isDecimal() || id == TypeIndex::Float32
-                               || id == TypeIndex::Float64 || id == TypeIndex::MyDate || id == TypeIndex::MyDateTime)
-                    && type->equals(*removeNullable(desc.function->getReturnType())),
-                "F23", "a MIN/MAX value without a bound native ordering");
-            if (type->isString())
-                argument_collations[index] = boundCollation(getCollatorFromExpr(expr.children(0)));
-            const auto kind = is_min ? CountKind::Min : CountKind::Max;
-            declineBinding(!bound[index] || bound[index]->kind == kind,
-                "F23", "deduplicated native MIN/MAX descriptors with different operations");
-            bound[index] = CountCall{kind, desc.arguments.data(), 1};
-            continue;
-        }
-
-        if (expr.tp() == tipb::First && aliases.find(native_name) == aliases.end())
-        {
-            declineBinding(!expr.has_distinct() && expr.order_by_size() == 0 && expr.children_size() == 1
-                    && expr.aggfuncmode() != tipb::AggFunctionMode::DedupMode,
-                "F23", "an unsupported native FIRST_ROW declaration");
-            bind_first_row(descriptor_index(native_name));
-            continue;
-        }
-
-        if (expr.tp() == tipb::ApproxCountDistinct)
-        {
-            const auto index = descriptor_index(native_name);
-            const auto & desc = aggregates[index];
-            declineBinding(!expr.has_distinct() && expr.order_by_size() == 0 && expr.children_size() == 1
-                    && expr.aggfuncmode() != tipb::AggFunctionMode::DedupMode
-                    && desc.function->getName() == "uniqRawRes" && desc.arguments.size() == 1,
-                "F23", "a raw approximate DISTINCT call without its native unary value");
-            declineBinding(removeNullable(input.getByPosition(desc.arguments.front()).type)->isString()
-                    && !getCollatorFromExpr(expr.children(0)) && desc.function->getReturnType()->isString(),
-                "F23", "a raw approximate DISTINCT argument outside the native binary hash domain");
-            bound[index] = CountCall{CountKind::RawApproxDistinct, desc.arguments.data(), 1};
-            continue;
-        }
-
-        // The native COUNT descriptor determines whether the input is raw.
-        // FinalMode alone does not make this a merge of COUNT subtotals.
-        declineBinding(
-            (expr.tp() == tipb::Count || expr.aggfuncmode() == mode
-                || (final && expr.tp() == tipb::First && expr.aggfuncmode() == tipb::AggFunctionMode::FinalMode))
-                && expr.order_by_size() == 0 && (final || !expr.has_distinct()),
-            "F21", "a native phase or ordering requiring a different carrier");
-        if (expr.tp() == tipb::First)
-        {
-            declineBinding(!expr.has_distinct() && expr.children_size() == 1 && expr.children(0).tp() == tipb::ColumnRef,
-                "F23", "an aggregate other than COUNT or a projected group");
-            // Native analysis proves this alias by comparing resolved
-            // arguments. The input pipeline can reorder protobuf slots.
-            const auto & alias_name = native_name;
-            const auto alias = aliases.find(alias_name);
-            declineBinding(alias != aliases.end() && std::find(keys.begin(), keys.end(), alias->second) != keys.end(),
-                "F23", "a FIRST_ROW alias without its native grouping key");
-            used_aliases.insert(alias_name);
-            continue;
-        }
-        declineBinding(expr.tp() == tipb::Count, "F23", "an unresolved native aggregate function");
-        const auto index = descriptor_index(native_name);
-        bindingInvariant(index < aggregates.size(), "a missing native COUNT descriptor");
-        const auto & desc = aggregates[index];
-        const auto & arguments = desc.arguments;
-        const auto function = desc.function->getName();
-        CountCall call{};
-        if (expr.has_distinct())
-        {
-            declineBinding(function == "uniqExact" && !arguments.empty() && size_t(expr.children_size()) == arguments.size(),
-                "F25", "a DISTINCT implementation other than bound exact COUNT");
-            for (const auto slot : arguments)
-                declineBinding(removeNullable(input.getByPosition(slot).type)->isInteger(),
-                    "F25", "a DISTINCT key type without a native equality proof");
-            call = CountCall{CountKind::Distinct, arguments.data(), arguments.size()};
-        }
-        else
-        {
-            declineBinding(function == "count" && expr.children_size() <= 1 && arguments.size() <= 1,
-                "F25", "a different native COUNT argument shape");
-            const bool null_literal = expr.children_size() == 1 && expr.children(0).tp() == tipb::Null;
-            call = null_literal ? CountCall{CountKind::Null, nullptr, 0}
-                : arguments.empty() ? CountCall{CountKind::Rows, nullptr, 0}
-                                    : CountCall{CountKind::Column, arguments.data(), 1};
-        }
-        // A deduplicated native descriptor must keep the same COUNT
-        // semantics for each original declaration that references it.
-        declineBinding(!bound[index] || bound[index]->kind == call.kind,
-            "F24", "deduplicated native COUNT descriptors with different operands");
-        bound[index] = call;
-    }
-    declineBinding(aliases.size() == used_aliases.size(), "F23", "unverified native FIRST_ROW aliases");
-    for (const auto & [key, result] : key_aliases)
-    {
-        const size_t index = descriptor_index(result);
-        declineBinding(aggregates[index].argument_names.size() == 1 && aggregates[index].argument_names[0] == key,
-            "F22", "a collated grouping key with a different native representative");
-        bind_first_row(index);
-    }
-    std::vector<CountCall> calls;
-    calls.reserve(bound.size());
-    for (const auto & call : bound)
-    {
-        bindingInvariant(call.has_value(), "a physical aggregate without a matching original call");
-        calls.push_back(*call);
-    }
-    return calls;
-}
 
 const tipb::Aggregation & originalAggregation(const Context & ctx, const String & executor_id)
 {
@@ -1302,160 +933,6 @@ const tipb::Aggregation & originalAggregation(const Context & ctx, const String 
     });
     bindingInvariant(original != nullptr, "missing original aggregate executor");
     return *original;
-}
-
-struct Prepared
-{
-    ColumnNumbers groups;
-    ColumnNumbers output_groups;
-    ColumnNumbers prehashed_input;
-    std::vector<CountCall> calls;
-    // CountCall borrows these slots until the bridge constructs the fragment.
-    ColumnNumbers arguments;
-    std::vector<BoundFlashType> fields;
-    Names input;
-    Block output;
-};
-
-// Each lane copies the resolved zone. Only TIMESTAMP keys require a
-// civil-to-UTC conversion. Scalar COUNT has no grouping zone.
-using ZonePtr = std::unique_ptr<CountZone, decltype(&scheduled_count_drop_zone)>;
-ZonePtr bindZone(const Context & ctx, const Prepared & plan)
-{
-    CountZone * zone = nullptr;
-    if (!plan.groups.empty())
-    {
-        const bool needs_zone = std::any_of(plan.groups.begin(), plan.groups.end(),
-            [&](size_t index) { return plan.fields.at(index).tp == TiDB::TypeTimestamp; });
-        const auto dag = TiForthBound::dagSettings(*ctx.getDAGContext()->dag_request);
-        TiForthBound::Failure failure;
-        zone = scheduled_count_zone(dag, needs_zone, failure.receiver());
-        failure.check(zone != nullptr);
-    }
-    return ZonePtr(zone, scheduled_count_drop_zone);
-}
-
-Prepared bindPrepared(
-    const Context & ctx, const tipb::Aggregation & original, CountExecution execution, bool final,
-    const Block & original_input, const Block & input, const Names & keys, const AggregateDescriptions & aggregates,
-    const std::unordered_map<String, TiDB::TiDBCollatorPtr> & collators, const KeyRefAggFuncMap & key_ref_agg_func,
-    const AggFuncRefKeyMap & agg_func_ref_key, const Names & aggregate_call_names)
-{
-    // A blocking COUNT can produce Partial1 subtotals or final rows.
-    // The native Local and ForceStreaming routes still have distinct phase contracts.
-    const bool compatible_phase = execution == CountExecution::Breaker
-        || (keys.empty() ? execution == CountExecution::Local
-                         : final == (execution == CountExecution::Local));
-    declineBinding(compatible_phase, "F21", "a native execution phase that uses a different carrier");
-    declineBinding(ctx.getSettingsRef().max_bytes_before_external_group_by == 0,
-        "F21", "native external aggregation storage without a bound spill service");
-    // In particular, COUNT(unknown) must not bind as COUNT(NULL) just
-    // because an unknown tp reads back as the default enum value.
-    for (const auto & expr : original.agg_func())
-    {
-        if (const auto id = TiForthBound::unknownExprId(expr))
-            throw BindingDecline("F38", id->source, std::to_string(id->raw));
-        for (const auto & arg : expr.children())
-            if (const auto id = TiForthBound::unknownExprId(arg))
-                throw BindingDecline("F38", id->source, std::to_string(id->raw));
-    }
-    for (const auto & key : original.group_by())
-    {
-        if (const auto id = TiForthBound::unknownExprId(key))
-            throw BindingDecline("F38", id->source, std::to_string(id->raw));
-        declineBinding(!key.has_field_type() || key.field_type().tp() != TiDB::TypeTimestamp,
-            "F22", "a TIMESTAMP grouping key without a bound UTC carrier");
-    }
-    Prepared bound;
-    bound.groups.reserve(keys.size());
-    for (const auto & key : keys)
-    {
-        const auto type = removeNullable(input.getByName(key).type);
-        const auto id = type->getTypeId();
-        declineBinding(type->isInteger() || type->isString() || id == TypeIndex::Float32 || id == TypeIndex::Float64
-                || id == TypeIndex::MyDate || id == TypeIndex::MyDateTime,
-            "F22", "a grouping key without bound native equality");
-        if (!key_ref_agg_func.count(key))
-            bound.output_groups.push_back(bound.groups.size());
-        bound.groups.push_back(input.getPositionByName(key));
-    }
-    std::vector<int32_t> argument_collations(aggregates.size(), binary_collation);
-    bound.calls = bindAggregates(
-        original, original_input, input, keys, aggregates, key_ref_agg_func, agg_func_ref_key, final,
-        aggregate_call_names, argument_collations);
-    // Planning samples can declare a grouping column without holding a column object.
-    Block header_input = input;
-    for (const auto key_slot : bound.groups)
-    {
-        auto & key = header_input.getByPosition(key_slot);
-        if (!key.column)
-            key.column = key.type->createColumn();
-    }
-    bound.output = Aggregator::Params::getHeader(header_input, bound.groups, aggregates, key_ref_agg_func, true);
-    bindingInvariant(bound.output.columns() == bound.output_groups.size() + bound.calls.size(),
-        "a different native result width");
-    for (size_t i = 0; i < bound.calls.size(); ++i)
-    {
-        auto & call = bound.calls[i];
-        const auto & result_type = bound.output.getByPosition(bound.output_groups.size() + i).type;
-        // The native receiver's declaration can be stricter than the core's
-        // result type, for example MAX on a declared NOT NULL argument.
-        if (result_type->isNullable())
-            call.output_type.flags &= ~TiDB::ColumnFlagNotNull;
-        else
-            call.output_type.flags |= TiDB::ColumnFlagNotNull;
-        const auto kind = call.kind;
-        if (kind == CountKind::Min || kind == CountKind::Max || kind == CountKind::FirstRow
-            || kind == CountKind::RawApproxDistinct || kind == CountKind::DecimalSum || kind == CountKind::SumInt)
-            continue;
-        const auto expected = kind == CountKind::Subtotal ? TypeIndex::Int64 : TypeIndex::UInt64;
-        declineBinding(result_type->getTypeId() == expected, "F22", "a COUNT value outside its native output type");
-    }
-    // The native output header uses native input slots. The bridge receives
-    // only group keys and aggregate arguments, in its own dense slot order.
-    constexpr size_t missing = std::numeric_limits<size_t>::max();
-    ColumnNumbers slots(input.columns(), missing);
-    // The same physical string can have different comparison semantics
-    // in its GROUP BY key and in calls that read it.
-    std::map<std::tuple<size_t, int32_t, bool>, size_t> adjusted_slots;
-    const auto read_slot = [&](size_t native_slot, int32_t collation, bool prehashed = false) {
-        auto & slot = collation == binary_collation && !prehashed
-            ? slots.at(native_slot)
-            : adjusted_slots.try_emplace({native_slot, collation, prehashed}, missing).first->second;
-        if (slot != missing)
-            return slot;
-        const auto & field = input.getByPosition(native_slot);
-        const auto type = nativeType(field.type, collation);
-        declineBinding(type.has_value(), "F22", "a native input type without a bound Arrow carrier");
-        slot = bound.fields.size();
-        if (prehashed)
-            bound.prehashed_input.push_back(slot);
-        bound.fields.push_back(*type);
-        bound.input.push_back(field.name);
-        return slot;
-    };
-    for (size_t i = 0; i < bound.groups.size(); ++i)
-        bound.groups[i] = read_slot(bound.groups[i], boundCollation(collators.at(keys[i])));
-
-    size_t argument_count = 0;
-    for (const auto & call : bound.calls)
-        argument_count += call.width;
-    bound.arguments.resize(argument_count);
-    size_t next_argument = 0;
-    for (size_t i = 0; i < bound.calls.size(); ++i)
-    {
-        auto & call = bound.calls[i];
-        if (call.width == 0)
-            continue;
-        auto * arguments = bound.arguments.data() + next_argument;
-        std::transform(call.arguments, call.arguments + call.width, arguments,
-            [&](size_t slot) {
-                return read_slot(slot, argument_collations[i], call.kind == CountKind::RawApproxDistinct);
-            });
-        call.arguments = arguments;
-        next_argument += call.width;
-    }
-    return bound;
 }
 
 // Pending failure reasons belong to the calling thread. Read them before
@@ -1472,28 +949,6 @@ std::optional<std::string> takeBindingFailure(int status)
     auto failure = takeFailureForStatus(status);
     if (!failure)
         return {};
-    if (failure->kind == TiForthBridge::FailureKind::Decline)
-    {
-        const String source = "tiforth_aggregate_decline";
-        const String reason = failure->reason.empty()
-            ? "the bridge declined a construction whose reason could not be copied"
-            : failure->reason;
-        switch (failure->scope)
-        {
-            case TiForthBridge::DeclineScope::Phase:
-                throw BindingDecline("F21", source, reason);
-            case TiForthBridge::DeclineScope::Key:
-                throw BindingDecline("F22", source, reason);
-            case TiForthBridge::DeclineScope::Function:
-                throw BindingDecline("F23", source, reason);
-            case TiForthBridge::DeclineScope::Count:
-                throw BindingDecline("F25", source, reason);
-            case TiForthBridge::DeclineScope::None:
-                break;
-        }
-        throw std::logic_error(
-            "internal error: TiForth aggregate bridge binding decline without a scope: " + failure->reason);
-    }
     if (failure->kind == TiForthBridge::FailureKind::Mismatch)
         throw std::logic_error(
             "internal error: TiForth aggregate bridge contract mismatch at binding: " + failure->reason);
@@ -1507,9 +962,6 @@ std::optional<std::string> takeOpenFailure(int status, bool host_error, const ch
     auto failure = takeFailureForStatus(status);
     if (!failure)
         return {};
-    if (!host_error && failure->kind == TiForthBridge::FailureKind::Decline)
-        throw std::logic_error(
-            "TiForth aggregate planned for this route refused the runtime shape: " + failure->reason);
     if (!host_error && failure->kind == TiForthBridge::FailureKind::Mismatch)
         throw std::logic_error(
             "internal error: TiForth aggregate bridge contract mismatch at " + std::string(phase) + ": "
@@ -1526,7 +978,6 @@ BoundCountPtr bindBridgePlan(
     bool final,
     int & status)
 {
-    const auto zone = bindZone(ctx, plan);
     const NativeCountPlan declarations{
         ctx.getSettingsRef().max_block_size,
         plan.fields.data(),
@@ -1537,7 +988,6 @@ BoundCountPtr bindBridgePlan(
         plan.output_groups.size(),
         plan.calls.data(),
         plan.calls.size(),
-        zone.get(),
         execution,
         final,
     };
@@ -1551,10 +1001,11 @@ BoundCountPtr bindBridgePlan(
 // natively, and its route record carries the inventory code and the cause
 // (RouteLog.cpp, routes.md).
 void declineRoute(
-    Run & run, const Context & ctx, const LoggerPtr & log, const String & executor_id, const BindingDecline & decline)
+    Run & run, const Context & ctx, const LoggerPtr & log, const String & executor_id, const RouteDecline & decline)
 {
-    const auto cause = TiForthBound::declineCause(decline.source, decline.text);
-    TiForthBound::declineStage(ctx, executor_id, decline.source, decline.text, decline.code);
+    const String source = "tiflash_aggregate_binding";
+    const auto cause = TiForthBound::declineCause(source, decline.text);
+    TiForthBound::declineStage(ctx, executor_id, source, decline.text, decline.code);
     ++run.native_aggregates;
     run.native_aggregate_ids.push_back(executor_id);
     run.declines.push_back({executor_id, decline.code, cause});
@@ -1574,12 +1025,18 @@ void declineRoute(
     LOG_INFO(log, "TiForth executor decline {}", line.str());
 }
 
-// TiForth binds no spill service for a native aggregate that may spill. TiDB
-// sends a spill ratio with every request, but the query is in auto spill mode
-// only when it also has a memory limit (prepareQueryLevelMemoryTracker).
-bool spillRequested(const Context & ctx)
+// TiForth binds no spill service, so TiFlash runs an aggregate that may spill.
+// TiDB sends a spill ratio with every request, but the query is in auto spill
+// mode only when it also has a memory limit (prepareQueryLevelMemoryTracker).
+std::optional<RouteDecline> declineSpill(const Context & ctx, CountExecution execution)
 {
-    return ctx.getSettingsRef().max_bytes_before_external_group_by != 0 || ctx.getDAGContext()->isInAutoSpillMode();
+    const bool automatic = ctx.getDAGContext()->isInAutoSpillMode();
+    if (ctx.getSettingsRef().max_bytes_before_external_group_by != 0
+        || (automatic && execution == CountExecution::Breaker))
+        return RouteDecline{"F21", "native aggregation spill without a bound spill service"};
+    if (automatic && execution != CountExecution::Streaming)
+        return RouteDecline{"F21", "local native automatic spill without a bound spill service"};
+    return {};
 }
 
 } // namespace
@@ -1598,12 +1055,15 @@ struct PreparedCount
     const CountExecution execution;
     std::optional<Prepared> descriptor;
     BoundCountPtr bound{nullptr, scheduled_count_drop_plan};
-    std::optional<BindingDecline> decline;
+    std::optional<RouteDecline> decline;
     std::optional<Prefix> prefix;
 };
 
 PhysicalPlanNodePtr fragmentSource(const PreparedCount * prepared)
 { return prepared && prepared->prefix ? prepared->prefix->expressions.source : nullptr; }
+
+Names aggregateInputs(const PreparedCount * prepared)
+{ return prepared && prepared->descriptor ? prepared->descriptor->input : Names{}; }
 
 namespace
 {
@@ -1613,7 +1073,7 @@ std::optional<PreparedCount::Prefix> preparePrefix(
     const PhysicalPlanNodePtr & child,
     const ExpressionActionsPtr & actions)
 {
-    if (!aggregate.prehashed_input.empty() || !actions)
+    if (!aggregate.hashed_input.empty() || !actions)
         return {};
     // COUNT of a literal may leave its constant in the host's sample block
     // even after binding has removed the argument slot. Such an unused
@@ -1696,61 +1156,35 @@ std::shared_ptr<const PreparedCount> prepareAggregate(
     if (classic ? !fixture->enabled : !TiForthBound::registered(ctx))
         return {};
 
-    const auto & original_input = child->getSampleBlock();
-    const auto & input = before_aggregate->getSampleBlock();
     const Names * call_names = &planner_call_names;
 #ifdef TIFORTH_COUNT_GTEST_ACCOUNT
     if (classic && fixture->planner_call_names)
         call_names = &*fixture->planner_call_names;
 #endif
     const auto & aggregate_call_names = *call_names;
-    if (!classic && final && hasUnboundFinalSum(aggregation, original_input, aggregates, aggregate_call_names))
-    {
-        LOG_INFO(dag->log, "TiForth F17: adapter does not bind Sum/FinalMode, executor {}", executor_id);
-        return {};
-    }
-
     auto plan = std::make_shared<PreparedCount>(execution);
-    try
+    plan->decline = declineSpill(ctx, execution);
+    if (plan->decline)
+        return plan;
+    // TiDB marks no phase on an aggregate without functions. Its groups are
+    // the same rows in either phase, and only a partial one passes them through.
+    const bool final_calls = final && aggregation.agg_func_size() != 0;
+    auto numbered = aggregates;
+    AggregationInterpreterHelper::fillArgColumnNumbers(numbered, before_aggregate->getSampleBlock());
+    plan->descriptor.emplace(
+        Binder(ctx, executor_id, aggregation, child->getSampleBlock(), *before_aggregate, numbered, final_calls)
+            .bind(execution, keys, collators, key_ref_agg_func, agg_func_ref_key, aggregate_call_names));
+    int status = 0;
+    plan->bound = bindBridgePlan(ctx, *plan->descriptor, execution, final_calls, status);
+    if (status != 0)
+        failBridge(Audit{}, status, "binding", takeBindingFailure(status));
+    if (execution == CountExecution::Breaker && !classic)
     {
-        if (execution == CountExecution::Breaker)
-            declineBinding(!spillRequested(ctx), "F21", "native aggregation spill without a bound spill service");
-        if (execution == CountExecution::Local || execution == CountExecution::Auto)
-            declineBinding(
-                !dag->isInAutoSpillMode(),
-                "F21",
-                "local native automatic spill without a bound spill service");
-        auto numbered = aggregates;
-        AggregationInterpreterHelper::fillArgColumnNumbers(numbered, input);
-        plan->descriptor.emplace(bindPrepared(
-            ctx,
-            aggregation,
-            execution,
-            final,
-            original_input,
-            input,
-            keys,
-            numbered,
-            collators,
-            key_ref_agg_func,
-            agg_func_ref_key,
-            aggregate_call_names));
-        int status = 0;
-        plan->bound = bindBridgePlan(ctx, *plan->descriptor, execution, final, status);
-        if (status != 0)
-            failBridge(Audit{}, status, "binding", takeBindingFailure(status));
-        if (execution == CountExecution::Breaker && !classic)
-        {
-            plan->prefix = preparePrefix(plan->bound.get(), *plan->descriptor, child, before_aggregate);
-            if (plan->prefix)
-                TiForthBound::recordFoldedInput(ctx, executor_id, plan->prefix->expressions.members);
-            else
-                TiForthBound::recordSegmentCut(ctx, executor_id, child);
-        }
-    }
-    catch (const BindingDecline & decline)
-    {
-        plan->decline = decline;
+        plan->prefix = preparePrefix(plan->bound.get(), *plan->descriptor, child, before_aggregate);
+        if (plan->prefix)
+            TiForthBound::recordFoldedInput(ctx, executor_id, plan->prefix->expressions.members);
+        else
+            TiForthBound::recordSegmentCut(ctx, executor_id, child);
     }
     return plan;
 }
@@ -1891,10 +1325,7 @@ bool installBuild(
             ctx,
             log,
             executor_id,
-            BindingDecline(
-                "F19",
-                "tiflash_aggregate_binding",
-                "a native concurrency that requires multiple build lanes"));
+            {"F19", "a native concurrency that requires multiple build lanes"});
         return false;
     }
     if (prepared->decline)
@@ -1968,7 +1399,7 @@ bool installBuild(
         failure = takeOpenFailure(status, static_cast<bool>(run->audit->error), "build initialization");
     }
 
-    // Commit the route. Nothing from here on may decline (binding_gate.py).
+    // Commit the route.
     run->exec = &exec;
     run->route = Route::Unsupported;
     ++run->bind_attempts;
@@ -1977,7 +1408,8 @@ bool installBuild(
     run->boundary_receipt = TiForthBound::fragmentBoundaryReceipt(ctx, executor_id, log->identifier());
     run->aggregate_header = plan.output;
     run->input_names = plan.input;
-    run->prehashed_input = plan.prehashed_input;
+    run->hashed_input = plan.hashed_input;
+    run->call_error = plan.error;
     run->scalar_count_layout = plan.groups.size() == 1 && plan.output_groups.size() == 1 && plan.calls.size() == 1
         && removeNullable(input_header.getByName(run->input_names[plan.groups[0]]).type)->getTypeId()
             == TypeIndex::Int64;
@@ -2101,7 +1533,7 @@ bool bindBuild(
         input_header = group.getCurrentHeader();
     }
     AggregationInterpreterHelper::fillArgColumnNumbers(aggregates, input_header);
-    // A declined binding returns false like any native route: the host then
+    // A declined route returns false like any native one: the host then
     // applies the projection it left unapplied.
     const bool selected = installBuild(
         run,
@@ -2165,7 +1597,7 @@ bool bindTransform(
 #endif
     );
 
-    // Commit the route. Nothing from here on may decline (binding_gate.py).
+    // Commit the route.
     if (query)
     {
         auto transform = std::make_unique<Run>(ctx, true, false, 0);
@@ -2191,9 +1623,7 @@ bool bindTransform(
             exec,
             log->identifier(),
             ctx,
-            plan.output,
-            plan.input,
-            plan.prehashed_input,
+            plan,
             std::move(started.lanes.at(index)),
             execution,
             plan.groups.empty(),

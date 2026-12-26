@@ -152,10 +152,11 @@ struct BoundFlashOutput
 {
     // 0 Int64, 1 UInt64, 2 Boolean, 3 Float64, 4 bytes, 5 DATETIME, then the
     // narrower declared integer widths: 6 Int8, 7 Int16, 8 Int32, 9 UInt8,
-    // 10 UInt16, 11 UInt32.
+    // 10 UInt16, 11 UInt32. 12 Float32, 13 Decimal128, 14 Decimal256, 15 VECTOR
+    // as Float32 elements, 16 NULL in every row. TIME is Int64 nanoseconds.
     uint32_t kind;
     const void * values;
-    const int32_t * offsets;
+    const int32_t * offsets; // of bytes, or of a VECTOR's elements
     const uint8_t * validity;
     size_t bit_offset, valid_offset;
 };

@@ -7,8 +7,9 @@ use arrow_array::{
     FixedSizeBinaryArray, Float32Array, ListArray, NullArray, PrimitiveArray, RecordBatch,
     StructArray, UInt8Array, UInt64Array,
     types::{
-        Decimal128Type, Decimal256Type, DecimalType, Float32Type, Float64Type, Int8Type, Int16Type,
-        Int32Type, Int64Type, UInt8Type, UInt16Type, UInt32Type, UInt64Type,
+        Decimal128Type, Decimal256Type, DecimalType, DurationNanosecondType, Float32Type,
+        Float64Type, Int8Type, Int16Type, Int32Type, Int64Type, UInt8Type, UInt16Type, UInt32Type,
+        UInt64Type,
     },
 };
 use arrow_buffer::{BooleanBuffer, Buffer, NullBuffer, OffsetBuffer, ScalarBuffer, i256};
@@ -589,7 +590,7 @@ fn convert_page(
 }
 #[repr(C)]
 pub struct Output {
-    kind: u32,
+    pub(super) kind: u32,
     values: *const c_void,
     offsets: *const i32,
     validity: *const u8,
@@ -641,6 +642,10 @@ pub(crate) fn fit_aggregate_decimals(
     })
 }
 
+/// Go's largest declared precision (mysql.MaxDecimalWidth). It caps a result's
+/// declaration, not its value: a SUM or a product declared DECIMAL(65,s) may
+/// have more digits, which a native Decimal256 column holds up to 256 bits.
+const DECIMAL_CAP: u8 = 65;
 /// Aggregate results fitted to their declared DECIMAL.
 const AGGREGATE_FIT_SITE: SiteId = SiteId::host(0x5185);
 /// Projection results narrowed from working words to their declared DECIMAL.
@@ -654,8 +659,8 @@ const OUTPUT_NARROW_SITE: SiteId = SiteId::host(0x5186);
 /// at 455ad14a). The result scale is the declared one, or a larger one under
 /// a constant that Go sends with more digits than it declares (a folded 1/3 is
 /// 0.333333333 declared DECIMAL(6,4)). A value with a smaller result scale, or
-/// whose rounded coefficient exceeds the declared precision, is an internal
-/// error, never a truncation. Working values between TiForth operators keep
+/// whose rounded coefficient exceeds a declared precision below Go's cap, is an
+/// internal error, never a truncation. Working values between TiForth operators keep
 /// their words.
 pub(crate) fn narrow_output_decimals(
     batch: &RecordBatch,
@@ -699,7 +704,7 @@ fn narrow_output(
     let limit = i256::from_i128(10)
         .checked_pow(u32::from(precision))
         .ok_or_else(|| NativeError::transport("DECIMAL precision beyond the native carrier"))?;
-    if coefficient >= limit || coefficient <= -limit {
+    if precision < DECIMAL_CAP && (coefficient >= limit || coefficient <= -limit) {
         return Err(NativeError::transport(format!(
             "a working DECIMAL result is outside DECIMAL({precision},{scale})"
         )));
@@ -795,9 +800,11 @@ fn fit_decimal<T: DecimalType>(
     let array = PrimitiveArray::<T>::new(stored.freeze(), values.nulls().cloned())
         .with_precision_and_scale(precision, scale)
         .map_err(NativeError::transport)?;
-    array
-        .validate_decimal_precision(precision)
-        .map_err(NativeError::transport)?;
+    if precision < DECIMAL_CAP {
+        array
+            .validate_decimal_precision(precision)
+            .map_err(NativeError::transport)?;
+    }
     Ok(Arc::new(array))
 }
 
@@ -812,14 +819,20 @@ fn primitive_values<T: ArrowPrimitiveType>(array: &ArrayRef) -> *const c_void {
 }
 /// `BoundFlashOutput::kind`: 0 Int64, 1 UInt64, 2 Boolean, 3 Float64, 4 bytes,
 /// 5 DATETIME; 6..=11 the narrower declared integer storages Int8, Int16,
-/// Int32, UInt8, UInt16, UInt32, which the host copies in bulk, 12 Float32,
-/// and 13/14 for packed Decimal128/Decimal256 coefficients in the native Arrow layout.
+/// Int32, UInt8, UInt16, UInt32, 12 Float32, 13/14 for packed
+/// Decimal128/Decimal256 coefficients in the native Arrow layout, 15 VECTOR as
+/// Float32 elements with their offsets, 16 NULL in every row. TIME crosses as
+/// Int64 nanoseconds.
 pub fn output(array: &ArrayRef) -> Result<Output, NativeError> {
     let word = |kind: u32, values: *const c_void| -> (u32, *const c_void, *const i32, usize) {
         (kind, values, std::ptr::null(), 0)
     };
     let (kind, values, offsets, bit_offset) = match array.data_type() {
         DataType::Int64 => word(0, primitive_values::<Int64Type>(array)),
+        DataType::Duration(TimeUnit::Nanosecond) => {
+            word(0, primitive_values::<DurationNanosecondType>(array))
+        }
+        DataType::Null => word(16, std::ptr::null()),
         DataType::UInt64 => word(1, primitive_values::<UInt64Type>(array)),
         DataType::Int8 => word(6, primitive_values::<Int8Type>(array)),
         DataType::Int16 => word(7, primitive_values::<Int16Type>(array)),
@@ -849,6 +862,15 @@ pub fn output(array: &ArrayRef) -> Result<Output, NativeError> {
             (
                 4,
                 v.value_data().as_ptr().cast(),
+                v.value_offsets().as_ptr(),
+                0,
+            )
+        }
+        DataType::List(item) if item.data_type() == &DataType::Float32 => {
+            let v = array.as_any().downcast_ref::<ListArray>().unwrap();
+            (
+                15,
+                primitive_values::<Float32Type>(v.values()),
                 v.value_offsets().as_ptr(),
                 0,
             )
@@ -935,6 +957,21 @@ pub(crate) mod testing {
             offsets: ptr::null(),
             nulls: nulls.map_or(ptr::null(), <[u8]>::as_ptr),
             bytes: 0,
+            integer: 0,
+            decimal: 0,
+            coefficients: None,
+            constant: false,
+        }
+    }
+
+    /// A string column as NativeBlock.h converts it: Arrow Binary offsets and
+    /// payload.
+    pub(crate) fn strings(bytes: &[u8], offsets: &[i32], nulls: Option<&[u8]>) -> Column {
+        Column {
+            values: bytes.as_ptr().cast(),
+            offsets: offsets.as_ptr(),
+            nulls: nulls.map_or(ptr::null(), <[u8]>::as_ptr),
+            bytes: bytes.len(),
             integer: 0,
             decimal: 0,
             coefficients: None,
@@ -1563,6 +1600,44 @@ mod tests {
         assert_eq!(host.stats().live_bytes, 0);
     }
 
+    /// Go caps the declaration at 65 digits and returns the longer value.
+    #[test]
+    fn a_result_declared_at_the_cap_keeps_more_digits() {
+        let host = TestHost::new(1 << 20);
+        // 1999...999.80: 64 integer digits, 66 in all.
+        let coefficient =
+            i256::from_i128(2) * i256::from_i128(10).checked_pow(65).unwrap() - i256::from_i128(20);
+        let value = |coefficient| {
+            DecimalIntermediate::from_fitted(coefficient, 2, DecimalIntermediateLayout::Words)
+        };
+        let batch = working_batch(
+            decimal_type(65, 2),
+            &[
+                Some(value(coefficient).unwrap()),
+                None,
+                Some(value(-coefficient).unwrap()),
+            ],
+        );
+        for native in [
+            fit_aggregate_decimals(&batch, &host.memory()).unwrap(),
+            narrow_output_decimals(&batch, &host.memory())
+                .unwrap()
+                .unwrap(),
+        ] {
+            let values = native.column(0).as_primitive::<Decimal256Type>();
+            assert_eq!(values.value(0), coefficient);
+            assert!(values.is_null(1));
+            assert_eq!(values.value(2), -coefficient);
+        }
+        // Go's words hold 81 digits, the native column 256 bits.
+        let batch = working_batch(
+            decimal_type(65, 0),
+            &[Some(words(false, 81, 0, 0, &[999_999_999; 9]))],
+        );
+        assert!(fit_aggregate_decimals(&batch, &host.memory()).is_err());
+        assert_eq!(host.stats().live_bytes, 0);
+    }
+
     /// A Projection's working results, in Go's word images, narrowed at the
     /// native boundary.
     fn working_batch(
@@ -1755,5 +1830,37 @@ mod tests {
             assert_eq!(out.values, array.to_data().buffers()[0].as_ptr().cast());
             assert!(out.offsets.is_null() && out.validity.is_null());
         }
+    }
+
+    #[test]
+    fn time_vector_and_null_results_cross_in_their_own_buffers() {
+        let time = DurationNanosecondArray::from(vec![Some(-1_500_000_000), None]);
+        let out = output(&(Arc::new(time.clone()) as ArrayRef)).unwrap();
+        assert_eq!((out.kind, out.values), (0, time.values().as_ptr().cast()));
+        assert!(!out.validity.is_null());
+
+        // A sliced VECTOR keeps offsets into the whole element buffer.
+        let item = Arc::new(Field::new("item", DataType::Float32, false));
+        let elements = Arc::new(Float32Array::from(vec![1.0, 2.0, 3.0]));
+        let vectors = ListArray::new(
+            item,
+            OffsetBuffer::new(vec![0, 1, 1, 3].into()),
+            elements.clone(),
+            None,
+        );
+        let tail = vectors.slice(1, 2);
+        let out = output(&(Arc::new(tail) as ArrayRef)).unwrap();
+        assert_eq!(
+            (out.kind, out.values),
+            (15, elements.values().as_ptr().cast())
+        );
+        assert_eq!(
+            unsafe { std::slice::from_raw_parts(out.offsets, 3) },
+            [1, 1, 3]
+        );
+
+        let out = output(&(Arc::new(NullArray::new(2)) as ArrayRef)).unwrap();
+        assert_eq!(out.kind, 16);
+        assert!(out.values.is_null() && out.validity.is_null());
     }
 }
