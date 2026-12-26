@@ -23,47 +23,41 @@ bool bit(const uint8_t * p, size_t n)
 { return p[n / 8] & (1 << (n % 8)); }
 using RunPtr = std::shared_ptr<BoundFlashRun>;
 
-// The rows of one host block that a fragment kept, over the outputs of a push.
+// The rows of one host block that one page of a fragment's output kept.
 class KeptRows
 {
 public:
     void reset(size_t offered_)
     {
         offered = offered_;
-        first = count = end = 0;
+        first = count = 0;
         mask.clear();
     }
     size_t size() const { return count; }
-    // Computed results are appended in the order their rows arrive, and a host
-    // column is cut or filtered in its own. They agree only if rows ascend.
-    void add(const BoundFlashKeptRows & rows)
+    // Computed results keep the order their rows arrive in, and a host column
+    // is cut or filtered in its own. They agree only if rows ascend.
+    void set(const BoundFlashKeptRows & rows)
     {
-        if (!rows.rows)
-            return;
-        const size_t next = rows.indices ? rows.indices[0] : rows.first;
-        const bool contiguous = !rows.indices && mask.empty() && (!count || first + count == next);
-        if (contiguous)
+        if (!rows.indices)
         {
-            if (!count)
-                first = next;
-            end = next + rows.rows;
-            TiForthBlocks::require(end <= offered, "a kept row is outside its block");
-            count += rows.rows;
-            return;
+            TiForthBlocks::require(
+                rows.first <= offered && rows.rows <= offered - rows.first,
+                "a kept row is outside its block");
         }
-        if (mask.empty())
+        else
         {
             mask.resize_fill(offered, 0);
-            std::fill_n(mask.begin() + first, count, 1);
+            size_t end = 0;
+            for (size_t i = 0; i < rows.rows; ++i)
+            {
+                const size_t row = rows.indices[i];
+                TiForthBlocks::require(row >= end && row < offered, "a kept row is outside its block or out of order");
+                mask[row] = 1;
+                end = row + 1;
+            }
         }
-        for (size_t i = 0; i < rows.rows; ++i)
-        {
-            const size_t row = rows.indices ? rows.indices[i] : rows.first + i;
-            TiForthBlocks::require(row >= end && row < offered, "a kept row is outside its block or out of order");
-            mask[row] = 1;
-            end = row + 1;
-        }
-        count += rows.rows;
+        first = rows.first;
+        count = rows.rows;
     }
     // Shares a column whose rows were all kept.
     ColumnPtr apply(const ColumnPtr & column) const
@@ -77,8 +71,6 @@ private:
     size_t offered = 0;
     // The rows from `first` on, unless `mask` marks them.
     size_t first = 0, count = 0;
-    // After the last kept row.
-    size_t end = 0;
     IColumn::Filter mask;
 };
 
@@ -155,6 +147,18 @@ public:
     OperatorStatus tryOutputImpl(Block & block) override
     {
         const BoundaryLane::Call call(boundary.get());
+        // The other pages of the last block, which a LIMIT below them does not
+        // end.
+        if (more)
+        {
+            const auto status = resume(block);
+            if (status != OperatorStatus::HAS_OUTPUT || block.rows())
+                return status;
+            block = {};
+        }
+        // An empty Block ends the stream, after the lane's last page.
+        if (ended)
+            return OperatorStatus::HAS_OUTPUT;
         // Stop before the source reads another block.
         if (tiflash_limit_satisfied(run.get()))
             return finish(block);
@@ -181,27 +185,50 @@ private:
     OperatorStatus finish(Block & block)
     {
         pending = {};
-        block = {};
-        if (!checkPush(tiflash_push_plan(run.get(), task_id, nullptr, failure.receiver())))
-            return OperatorStatus::CANCELLED;
-        return OperatorStatus::HAS_OUTPUT;
+        offered = {};
+        ended = true;
+        expectPage();
+        return takePage(tiflash_push_plan(run.get(), task_id, nullptr, failure.receiver()), block);
     }
 
     OperatorStatus transformBlock(Block & block)
     {
-        kept.reset(block.rows());
+        offered = std::move(block);
+        expectPage();
+        return takePage(push(), block);
+    }
+
+    OperatorStatus resume(Block & block)
+    {
+        expectPage();
+        return takePage(tiflash_resume_plan(run.get(), task_id, failure.receiver()), block);
+    }
+
+    // Each call of the bridge writes at most one page, which becomes one Block.
+    void expectPage()
+    {
+        kept.reset(offered.rows());
         output.clear();
         for (const auto slot : computed)
             output.push_back(result.getByPosition(slot).type->createColumn());
-        if (!push(block))
+    }
+
+    // The page a call of the bridge wrote. Without one, `block` has no rows,
+    // and no columns either once the lane has ended.
+    OperatorStatus takePage(int rc, Block & block)
+    {
+        if (!checkPush(rc))
             return OperatorStatus::CANCELLED;
-        block = finishOutput(block);
+        more = rc == bound_flash_more;
+        block = ended && !kept.size() ? Block{} : finishOutput();
+        if (!more)
+            offered = {};
         return OperatorStatus::HAS_OUTPUT;
     }
 
     // The result of the kept rows of `offered`: the host's own columns, which
     // TiForth never saw or only read, and the results it wrote.
-    Block finishOutput(const Block & offered)
+    Block finishOutput()
     {
         const UInt64 since = boundary ? boundary->now() : 0;
         ColumnsWithTypeAndName placed;
@@ -286,15 +313,15 @@ private:
         return OperatorStatus::NEED_INPUT;
     }
 
-    // The bridge borrows the columns, which `block` also holds.
-    bool push(const Block & block)
+    // The bridge borrows the columns, which `offered` also holds.
+    int push()
     {
         auto * lane = boundary.get();
         const UInt64 arrived = lane ? lane->arrival() : 0;
         if (audit.on_input)
-            audit.on_input(log->identifier(), block, block.getNames());
+            audit.on_input(log->identifier(), offered, offered.getNames());
         auto owner = std::make_unique<NativePage>();
-        owner->block = block;
+        owner->block = offered;
         const auto page = owner->describe(columns->input_names, {}, nullptr, lane);
         owner.release();
         audit.source_rows += page.rows;
@@ -303,7 +330,7 @@ private:
         const int rc = tiflash_push_plan(run.get(), task_id, &page, failure.receiver());
         if (lane)
             lane->imported(arrived);
-        return checkPush(rc);
+        return rc;
     }
     bool checkPush(int rc)
     {
@@ -313,7 +340,7 @@ private:
             std::rethrow_exception(callback_error);
         if (rc == bound_flash_cancelled)
             return false;
-        if (rc)
+        if (rc && rc != bound_flash_more)
         {
             audit.recordFailure(failure);
             failure.check(false);
@@ -341,6 +368,7 @@ private:
             };
             const size_t before = self.boundary ? native_bytes() : 0;
             TiForthBlocks::require(width == self.output.size(), "bound output width changed");
+            TiForthBlocks::require(!self.kept.size(), "a second page in one call of the bridge");
             for (size_t j = 0; j < width; ++j)
             {
                 const auto & c = cols[j];
@@ -348,7 +376,7 @@ private:
                 const auto & type = self.result.getByPosition(self.computed[j]).type;
                 // One value of a constant result makes the whole native column.
                 const auto & sample = self.result.getByPosition(self.computed[j]).column;
-                const size_t written = sample && sample->isColumnConst() ? std::min<size_t>(rows, dest.empty()) : rows;
+                const size_t written = sample && sample->isColumnConst() ? 1 : rows;
                 // Integer and DECIMAL results are copied into the native column
                 // in bulk.
                 if (appendIntegers(c, dest, written) || appendDecimals(c, type, dest, written))
@@ -392,7 +420,7 @@ private:
                     }
                 }
             }
-            self.kept.add(kept_rows);
+            self.kept.set(kept_rows);
             self.audit.result_rows += rows;
             if (self.boundary)
                 self.boundary->written(native_bytes() - before, rows);
@@ -449,6 +477,9 @@ private:
     bool split_oversized_input;
     Block pending;
     size_t next_row = 0;
+    Block offered; // while the bridge owes pages of it
+    bool more = false; // the bridge owes a page
+    bool ended = false; // the bridge has the end of the lane's input
     Observation & audit;
     size_t task_id;
     FoldedProfile folded;

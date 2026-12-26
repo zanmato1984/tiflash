@@ -223,9 +223,15 @@ BoundFlashRun * tiflash_start_expression_fragment(
     BoundFlashMessage);
 // Non-null page transfers its owner regardless of outcome. A null page signals EOF.
 // A fragment that reads no column takes pages of none.
-// Returns 0 on success, 1 for a new error, 2 when a sibling has already failed.
+// A call writes at most one page of output. Returns 0 when the lane is ready for
+// the next page of input, 1 for a new error, 2 when a sibling has already failed,
+// 3 when the call wrote a page and the lane must be resumed before the next push.
 inline constexpr int bound_flash_cancelled = 2;
+inline constexpr int bound_flash_more = 3;
 int tiflash_push_plan(const BoundFlashRun *, size_t task, const BoundFlashPage *, BoundFlashMessage);
+// Continue after bound_flash_more, with the same results as a push. The last call
+// may write no page.
+int tiflash_resume_plan(const BoundFlashRun *, size_t task, BoundFlashMessage);
 // A LIMIT of the run has all its rows. Signal EOF on each lane without
 // offering another page.
 bool tiflash_limit_satisfied(const BoundFlashRun *);

@@ -1051,15 +1051,13 @@ mod tests {
     /// Rows before an evaluation error at a pushed-down host (TiForth #237,
     /// `docs/requirements.md`): row 2 of the native block overflows BIGINT.
     /// The bridge writes rows 0 and 1 back, then reports the rendered 1690
-    /// to the native boundary and fails the block. Native TiFlash discards
-    /// that half-written block: `tiforth/native/tiflash-bound/
-    /// BoundTransform.cpp` appends written rows to its pending output
-    /// (`write`, :258), the error condition becomes `callback_error` (:365),
-    /// `checkPush` rethrows it (:247) inside `push` (:127), so the transform
-    /// never reaches `finishOutput` (:129) and the client receives no row of
-    /// the failing block, as with native TiFlash. Which earlier blocks
-    /// reached the client depends on paging, not on TiForth (#refine:#237
-    /// msg=86525c2f).
+    /// to the native boundary and fails the block. TiFlash discards that
+    /// half-written page: in `tiforth/native/tiflash-bound/BoundTransform.cpp`
+    /// `write` fills the columns of the page, `condition` keeps the error,
+    /// and `checkPush` throws it before `takePage` makes a Block, so the
+    /// client receives no row of the failing block, as with native TiFlash.
+    /// Which earlier blocks reached the client depends on paging, not on
+    /// TiForth (#refine:#237 msg=86525c2f).
     #[test]
     fn an_overflowing_row_writes_the_prefix_then_fails_its_block() {
         let source = [bigint(1)];

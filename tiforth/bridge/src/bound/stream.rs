@@ -227,7 +227,14 @@ struct Lane {
     sink: Sink,
     offered: Mutex<Option<Option<Batch>>>,
     boundary: AtomicPtr<Boundary>,
+    /// The host has no further block for this lane.
+    ended: AtomicBool,
+    /// The lane has no more rows of the offered block.
     done: AtomicBool,
+    /// The host received a page during this call.
+    written: AtomicBool,
+    /// The last call left pages behind, which the host takes one by one.
+    more: AtomicBool,
     /// The pipes BP still has to resume for this lane, upstream first. BP
     /// resumes the last one next.
     pending: Mutex<Vec<Pending>>,
@@ -251,7 +258,10 @@ impl From<HostLane> for Lane {
             sink: host.sink,
             offered: Mutex::default(),
             boundary: AtomicPtr::default(),
+            ended: AtomicBool::new(false),
             done: AtomicBool::new(false),
+            written: AtomicBool::new(false),
+            more: AtomicBool::new(false),
             pending: Mutex::default(),
         }
     }
@@ -388,6 +398,7 @@ impl SinkOperator<TiForthTypes> for End {
         if unsafe { (lane.sink.write)(lane.sink.state, cols.as_ptr(), cols.len(), kept) } != 0 {
             return Err(invalid("native output failed"));
         }
+        lane.written.store(true, Ordering::Relaxed);
         Ok(OpOutput::PipeSinkNeedsMore)
     }
 }
@@ -400,9 +411,39 @@ struct Pipe {
     forwards_errors: bool,
 }
 
+impl Pipe {
+    /// Report a call that began at `since`, and raise the error its output
+    /// carries unless the next pipe takes it.
+    fn finish(&self, lane: &Lane, since: Instant, out: Step) -> Step {
+        unsafe { (lane.sink.pipe)(lane.sink.state, PipeCall::new(self.index, since, &out)) };
+        let out = out?;
+        match deferred_error(&out) {
+            Some(error) if !self.forwards_errors => Err(error.take()),
+            _ => Ok(out),
+        }
+    }
+}
+
+fn deferred_error(out: &OpOutput<Batch>) -> Option<&DeferredError> {
+    match out {
+        OpOutput::PipeEven(batch) | OpOutput::SourcePipeHasMore(batch) => batch.deferred_error(),
+        _ => None,
+    }
+}
+
 impl PipeOperator<TiForthTypes> for Pipe {
     fn name(&self) -> &str {
         self.inner.name()
+    }
+
+    fn has_drain(&self) -> bool {
+        self.inner.has_drain()
+    }
+
+    fn drain(&self, ctx: &Ctx, tid: usize) -> Step {
+        let lane = self.end.lane(tid)?;
+        let since = Instant::now();
+        self.finish(lane, since, self.inner.drain(ctx, tid))
     }
 
     fn pipe(&self, ctx: &Ctx, tid: usize, input: Option<Batch>) -> Step {
@@ -417,23 +458,12 @@ impl PipeOperator<TiForthTypes> for Pipe {
                     .input_error
             }
         };
-        let out = self.inner.pipe(ctx, tid, input);
-        unsafe { (lane.sink.pipe)(lane.sink.state, PipeCall::new(self.index, since, &out)) };
-        let out = out?;
-        let deferred = match &out {
-            OpOutput::PipeEven(batch) | OpOutput::SourcePipeHasMore(batch) => {
-                batch.deferred_error()
-            }
-            _ => None,
-        };
-        if let Some(error) = deferred.filter(|_| !self.forwards_errors) {
-            return Err(error.take());
-        }
+        let out = self.finish(lane, since, self.inner.pipe(ctx, tid, input))?;
         let mut pending = lane.pending.lock().unwrap();
         if matches!(out, OpOutput::SourcePipeHasMore(_)) {
             // An operator that fails on an earlier row settles its input's
             // error. Until then the output forwards that error.
-            let raises = deferred
+            let raises = deferred_error(&out)
                 .filter(|_| input_error.as_ref().is_none_or(DeferredError::is_settled))
                 .cloned();
             pending.push(Pending {
@@ -442,11 +472,11 @@ impl PipeOperator<TiForthTypes> for Pipe {
                 raises,
             });
         }
-        // Rows handed on ahead of a row's error end this push: the host
-        // emits them as this block's output, and the next push raises the
-        // error (#187). Failing this push would discard the rows the sink
-        // already wrote. Any other pending pipe still has rows to deliver
-        // from the same native block.
+        // Rows handed on ahead of a row's error are the last page of their
+        // block: the host emits them, and the next push raises the error
+        // (#187). Failing this call would discard the page the sink already
+        // wrote. Any other pending pipe still has rows to deliver from the
+        // same native block.
         lane.done.store(
             lane.offered.lock().unwrap().is_none()
                 && pending.last().is_none_or(|pipe| pipe.raises.is_some()),
@@ -596,8 +626,11 @@ fn stage(
 #[repr(i32)]
 #[derive(Debug, PartialEq, Eq)]
 pub(super) enum PushStatus {
+    /// The lane takes the next block. The host may have received a page.
     Complete = 0,
     Cancelled = 2,
+    /// The host received a page, and resumes the lane for the next one.
+    More = 3,
 }
 
 /// A LIMIT and its position in the fragment, counted from the source.
@@ -900,10 +933,62 @@ impl Run {
             fsp,
         })
     }
+    /// Offer a native block, or the end of the lane's input, and run to the
+    /// first page of output. The host's own columns belong to one block, so
+    /// it takes all pages of a block before it offers the next.
     pub(super) fn push(
         &self,
         task: usize,
         input: Option<arrays::Page>,
+    ) -> Result<PushStatus, Failure> {
+        self.enter(task, |lane| {
+            if lane.more.load(Ordering::Relaxed) {
+                return Err(Failure::protocol(
+                    "a TiFlash block ahead of the pages of the last one",
+                ));
+            }
+            self.settle_beyond_limit(lane);
+            if let Some(page) = &input {
+                lane.boundary.store(page.boundary(), Ordering::Relaxed);
+            }
+            let batch = input
+                .map(|p| {
+                    arrays::import(Arc::new(p), &self.schema, &self.memory, &self.fsp)
+                        .map(Batch::input)
+                })
+                .transpose()?;
+            lane.ended.store(batch.is_none(), Ordering::Relaxed);
+            *lane.offered.lock().unwrap() = Some(batch);
+            lane.done.store(false, Ordering::Relaxed);
+            self.advance(task, lane)
+        })
+    }
+
+    /// Run on to the next page of output after [`PushStatus::More`].
+    pub(super) fn resume(&self, task: usize) -> Result<PushStatus, Failure> {
+        self.enter(task, |lane| {
+            if !lane.more.load(Ordering::Relaxed) {
+                return Err(Failure::protocol("a TiFlash lane without a page to resume"));
+            }
+            self.settle_beyond_limit(lane);
+            self.advance(task, lane)
+        })
+    }
+
+    /// Push, and resume the lane until it takes the next block.
+    #[cfg(test)]
+    fn push_all_pages(&self, task: usize, input: Option<arrays::Page>) -> Result<(), Failure> {
+        let mut status = self.push(task, input)?;
+        while status == PushStatus::More {
+            status = self.resume(task)?;
+        }
+        Ok(())
+    }
+
+    fn enter(
+        &self,
+        task: usize,
+        call: impl FnOnce(&Lane) -> Result<PushStatus, Failure>,
     ) -> Result<PushStatus, Failure> {
         let lane = self.input.lanes.get(task).ok_or_else(|| {
             Failure::transport_text(format!("invalid TiFlash expression task {task}"))
@@ -913,28 +998,18 @@ impl Run {
                 slot,
                 previous: slot.replace(Some(lane.clone())),
             };
-            self.push_lane(task, lane, input)
+            let status = call(lane)?;
+            lane.more
+                .store(status == PushStatus::More, Ordering::Relaxed);
+            Ok(status)
         })
     }
 
-    fn push_lane(
-        &self,
-        task: usize,
-        lane: &Lane,
-        input: Option<arrays::Page>,
-    ) -> Result<PushStatus, Failure> {
-        let eof = input.is_none();
-        self.settle_beyond_limit(lane);
-        if let Some(page) = &input {
-            lane.boundary.store(page.boundary(), Ordering::Relaxed);
-        }
-        let batch = input
-            .map(|p| {
-                arrays::import(Arc::new(p), &self.schema, &self.memory, &self.fsp).map(Batch::input)
-            })
-            .transpose()?;
-        *lane.offered.lock().unwrap() = Some(batch);
-        lane.done.store(false, Ordering::Relaxed);
+    /// Run the lane until the host has a page or the lane needs input. One BP
+    /// step hands at most one page to the sink.
+    fn advance(&self, task: usize, lane: &Lane) -> Result<PushStatus, Failure> {
+        let eof = lane.ended.load(Ordering::Relaxed);
+        lane.written.store(false, Ordering::Relaxed);
         loop {
             match self
                 .task
@@ -944,6 +1019,9 @@ impl Run {
                 TaskStatus::Finished if eof => return Ok(PushStatus::Complete),
                 TaskStatus::Continue if !eof && lane.done.load(Ordering::Relaxed) => {
                     return Ok(PushStatus::Complete);
+                }
+                TaskStatus::Continue if lane.written.load(Ordering::Relaxed) => {
+                    return Ok(PushStatus::More);
                 }
                 TaskStatus::Cancelled => return Ok(PushStatus::Cancelled),
                 TaskStatus::Continue => {}
@@ -1066,8 +1144,8 @@ pub(super) fn execute_fragment_written(
                 sink,
             }],
         )?;
-        run.push(0, Some(arrays::native::page(columns, rows)))?;
-        run.push(0, None)?;
+        run.push_all_pages(0, Some(arrays::native::page(columns, rows)))?;
+        run.push_all_pages(0, None)?;
         drop(run);
         Ok::<_, Failure>(())
     })()
@@ -1110,8 +1188,8 @@ pub(super) fn kept_rows(
         sink,
     };
     let run = Run::start_fragment(members, columns.len(), &[], vec![lane])?;
-    run.push(0, Some(arrays::native::page(columns, rows)))?;
-    run.push(0, None)?;
+    run.push_all_pages(0, Some(arrays::native::page(columns, rows)))?;
+    run.push_all_pages(0, None)?;
     drop(run);
     Ok(received)
 }
@@ -1339,6 +1417,27 @@ mod tests {
 
     /// Each page fails after `ahead` rows; `limit` counts over all lanes.
     fn failing_run_under(ahead: usize, limit: Option<u64>, written: &mut [&mut Rows]) -> Run {
+        let mut pipes: Vec<SharedPipeOp<TiForthTypes>> = vec![fails_after(ahead, written.len())];
+        let mut limits = Vec::new();
+        if let Some(rows) = limit {
+            let limit = Arc::new(Limit::new(0, rows));
+            pipes.push(limit.clone());
+            limits.push(PlacedLimit(1, limit));
+        }
+        one_column_run(pipes, limits, written)
+    }
+
+    fn fails_after(ahead: usize, lanes: usize) -> Arc<FailsAfter> {
+        let pending = (0..lanes).map(|_| Mutex::default()).collect();
+        Arc::new(FailsAfter { ahead, pending })
+    }
+
+    /// Passes one BIGINT column through `pipes`, on a lane for each `written`.
+    fn one_column_run(
+        pipes: Vec<SharedPipeOp<TiForthTypes>>,
+        limits: Vec<PlacedLimit>,
+        written: &mut [&mut Rows],
+    ) -> Run {
         let schema = Arc::new(Schema::new(vec![Field::new("0", DataType::Int64, true)]));
         let memory = HostMemory::new(Arc::new(LaneMemory::default()));
         let lanes = written
@@ -1352,17 +1451,6 @@ mod tests {
                 },
             })
             .collect();
-        let inner = Arc::new(FailsAfter {
-            ahead,
-            pending: (0..written.len()).map(|_| Mutex::default()).collect(),
-        });
-        let mut pipes: Vec<SharedPipeOp<TiForthTypes>> = vec![inner];
-        let mut limits = Vec::new();
-        if let Some(rows) = limit {
-            let limit = Arc::new(Limit::new(0, rows));
-            pipes.push(limit.clone());
-            limits.push(PlacedLimit(1, limit));
-        }
         Run::assemble(pipes, limits, one_column(schema), memory, lanes)
             .unwrap_or_else(|failure| panic!("{failure:?}"))
     }
@@ -1537,22 +1625,115 @@ mod tests {
         }
     }
 
-    /// Passes each batch on with its error, in two pieces.
-    struct Halves(Mutex<Option<Batch>>);
-    impl PipeOperator<TiForthTypes> for Halves {
-        fn name(&self) -> &str {
-            "halves"
+    /// Passes each batch on with its error, in pages of two rows. A pipe that
+    /// waits `at_end` keeps its only batch until its lane has no more input.
+    struct Pairs {
+        at_end: bool,
+        rest: Box<[Mutex<Option<Batch>>]>,
+    }
+    impl Pairs {
+        fn new(at_end: bool, lanes: usize) -> Arc<Self> {
+            let rest = (0..lanes).map(|_| Mutex::default()).collect();
+            Arc::new(Self { at_end, rest })
         }
-        fn pipe(&self, _: &Ctx, _: usize, input: Option<Batch>) -> Step {
-            let mut rest = self.0.lock().unwrap();
-            let Some(batch) = input else {
-                return Ok(OpOutput::PipeEven(rest.take().unwrap()));
-            };
-            let half = batch.len() / 2;
-            *rest = Some(batch.narrow(half, batch.len() - half).map_err(invalid)?);
+    }
+    impl PipeOperator<TiForthTypes> for Pairs {
+        fn name(&self) -> &str {
+            "pairs"
+        }
+        fn pipe(&self, _: &Ctx, task: usize, input: Option<Batch>) -> Step {
+            let mut rest = self.rest[task].lock().unwrap();
+            if self.at_end {
+                assert!(rest.is_none());
+                *rest = input;
+                return Ok(OpOutput::PipeSinkNeedsMore);
+            }
+            let batch = input.or_else(|| rest.take()).unwrap();
+            if batch.len() <= 2 {
+                return Ok(OpOutput::PipeEven(batch));
+            }
+            *rest = Some(batch.narrow(2, batch.len() - 2).map_err(invalid)?);
             Ok(OpOutput::SourcePipeHasMore(
-                batch.narrow(0, half).map_err(invalid)?,
+                batch.narrow(0, 2).map_err(invalid)?,
             ))
+        }
+        fn has_drain(&self) -> bool {
+            self.at_end
+        }
+        fn drain(&self, _: &Ctx, task: usize) -> Step {
+            let mut rest = self.rest[task].lock().unwrap();
+            let Some(batch) = rest.take().filter(|batch| !batch.is_empty()) else {
+                return Ok(OpOutput::Finished(None));
+            };
+            let pair = batch.len().min(2);
+            *rest = Some(batch.narrow(pair, batch.len() - pair).map_err(invalid)?);
+            Ok(OpOutput::SourcePipeHasMore(
+                batch.narrow(0, pair).map_err(invalid)?,
+            ))
+        }
+    }
+
+    /// The host makes one Block of each page, so a call ends at each. It may
+    /// neither offer a block ahead of the last one's pages nor resume a lane
+    /// that owes none.
+    #[test]
+    fn a_block_gives_one_page_for_each_call() {
+        let mut written = Rows::new();
+        let run = one_column_run(vec![Pairs::new(false, 1)], Vec::new(), &mut [&mut written]);
+        assert_eq!(push(&run, 0, &[1, 2, 3, 4, 5]).unwrap(), PushStatus::More);
+        for early in [push(&run, 0, &[6]), run.push(0, None)] {
+            assert_eq!(early.unwrap_err().origin, b"tiforth_protocol\0");
+        }
+        assert_eq!(run.resume(0).unwrap(), PushStatus::More);
+        assert_eq!(run.resume(0).unwrap(), PushStatus::Complete);
+        assert_eq!(run.resume(0).unwrap_err().origin, b"tiforth_protocol\0");
+        assert_eq!(push(&run, 0, &[6]).unwrap(), PushStatus::Complete);
+        assert_eq!(run.push(0, None).unwrap(), PushStatus::Complete);
+        drop(run);
+        let pages = [&[1, 2][..], &[3, 4], &[5], &[6]];
+        assert_eq!(written, pages.map(values));
+    }
+
+    /// The end of a lane's input gives pages in the same way, and its last
+    /// call none.
+    #[test]
+    fn the_end_of_a_lane_gives_one_page_for_each_call() {
+        let mut written = Rows::new();
+        let run = one_column_run(vec![Pairs::new(true, 1)], Vec::new(), &mut [&mut written]);
+        assert_eq!(push(&run, 0, &[1, 2, 3]).unwrap(), PushStatus::Complete);
+        assert_eq!(run.push(0, None).unwrap(), PushStatus::More);
+        assert_eq!(run.resume(0).unwrap(), PushStatus::More);
+        assert_eq!(run.resume(0).unwrap(), PushStatus::Complete);
+        drop(run);
+        assert_eq!(written, [values(&[1, 2]), values(&[3])]);
+    }
+
+    /// Below the pipe with several pages a satisfied LIMIT ends the input, but
+    /// not the pages of the rows it passed. Above that pipe it cuts them.
+    #[test]
+    fn a_satisfied_limit_ends_only_the_pages_below_it() {
+        for limit_first in [true, false] {
+            let limit = Arc::new(Limit::new(0, 3));
+            let mut pipes: Vec<SharedPipeOp<TiForthTypes>> = vec![Pairs::new(false, 1)];
+            let at = usize::from(!limit_first);
+            pipes.insert(at, limit.clone());
+            let mut written = Rows::new();
+            let run = one_column_run(pipes, vec![PlacedLimit(at, limit)], &mut [&mut written]);
+            let offered = [1, 2, 3, 4, 5, 6, 7];
+            assert_eq!(push(&run, 0, &offered).unwrap(), PushStatus::More);
+            assert_eq!(run.limit_satisfied(), limit_first);
+            let second = run.resume(0).unwrap();
+            assert!(run.limit_satisfied());
+            if limit_first {
+                assert_eq!(second, PushStatus::Complete);
+            } else {
+                // The pipe still hands on rows, which the LIMIT drops.
+                assert_eq!(second, PushStatus::More);
+                assert_eq!(run.resume(0).unwrap(), PushStatus::Complete);
+            }
+            assert_eq!(run.push(0, None).unwrap(), PushStatus::Complete);
+            drop(run);
+            assert_eq!(written, [values(&[1, 2]), values(&[3])]);
         }
     }
 
@@ -1560,35 +1741,50 @@ mod tests {
     /// that input's rows, and they precede the error.
     #[test]
     fn a_forwarded_error_waits_for_the_rows_ahead_of_it() {
-        let schema = Arc::new(Schema::new(vec![Field::new("0", DataType::Int64, true)]));
         let limit = Arc::new(Limit::new(0, 9));
         let mut written = Rows::new();
-        let run = Run::assemble(
-            vec![
-                Arc::new(FailsAfter {
-                    ahead: 4,
-                    pending: [Mutex::default()].into(),
-                }) as _,
-                Arc::new(Halves(Mutex::default())) as _,
-                limit.clone() as _,
-            ],
+        let run = one_column_run(
+            vec![fails_after(4, 1), Pairs::new(false, 1), limit.clone()],
             vec![PlacedLimit(2, limit)],
-            one_column(schema),
-            HostMemory::new(Arc::new(LaneMemory::default())),
-            vec![HostLane {
-                memory: FlashMemory::system(),
-                sink: Sink {
-                    state: std::ptr::from_mut(&mut written).cast(),
-                    write: record,
-                    ..Sink::DETACHED
-                },
-            }],
-        )
-        .unwrap();
-        push(&run, 0, &[1, 2, 3, 4, 5]).unwrap();
+            &mut [&mut written],
+        );
+        assert_eq!(push(&run, 0, &[1, 2, 3, 4, 5]).unwrap(), PushStatus::More);
+        assert_eq!(run.resume(0).unwrap(), PushStatus::Complete);
         assert_row_error(run.push(0, None));
         drop(run);
         assert_eq!(written, [values(&[1, 2]), values(&[3, 4])]);
+    }
+
+    /// Between two pages of a lane another one can take the last rows of a
+    /// LIMIT, which settles the first lane's error, or fail.
+    #[test]
+    fn another_lane_acts_between_two_pages() {
+        for (rows, satisfied) in [(6, true), (7, false)] {
+            let limit = Arc::new(Limit::new(0, rows));
+            let mut first = Rows::new();
+            let mut second = Rows::new();
+            let run = one_column_run(
+                vec![fails_after(4, 2), Pairs::new(false, 2), limit.clone()],
+                vec![PlacedLimit(2, limit)],
+                &mut [&mut first, &mut second],
+            );
+            let offered = [1, 2, 3, 4, 5];
+            assert_eq!(push(&run, 0, &offered).unwrap(), PushStatus::More);
+            assert_eq!(push(&run, 1, &offered).unwrap(), PushStatus::More);
+            assert_eq!(run.resume(1).unwrap(), PushStatus::Complete);
+            assert_eq!(run.limit_satisfied(), satisfied);
+            if satisfied {
+                assert_eq!(run.resume(0).unwrap(), PushStatus::Complete);
+                assert_eq!(run.push(0, None).unwrap(), PushStatus::Complete);
+                assert_eq!(run.push(1, None).unwrap(), PushStatus::Complete);
+            } else {
+                assert_row_error(run.push(1, None));
+                assert_eq!(run.resume(0).unwrap(), PushStatus::Cancelled);
+            }
+            drop(run);
+            assert_eq!(first, [values(&[1, 2])]);
+            assert_eq!(second, [values(&[1, 2]), values(&[3, 4])]);
+        }
     }
 
     /// A fragment of LIMITs reads no column: a page is its row count, and the

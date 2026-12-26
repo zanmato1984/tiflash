@@ -366,6 +366,19 @@ pub unsafe extern "C" fn tiflash_push_plan(
     .map_or(1, |status| status as i32)
 }
 #[unsafe(no_mangle)]
+pub unsafe extern "C" fn tiflash_resume_plan(
+    p: *const stream::Run,
+    task: usize,
+    msg: Message,
+) -> i32 {
+    msg.run(|| {
+        unsafe { p.as_ref() }
+            .ok_or_else(|| Failure::transport_text("missing TiFlash expression run".into()))?
+            .resume(task)
+    })
+    .map_or(1, |status| status as i32)
+}
+#[unsafe(no_mangle)]
 pub extern "C" fn tiflash_limit_satisfied(run: &stream::Run) -> bool {
     run.limit_satisfied()
 }
