@@ -30,6 +30,7 @@
 #include <cstdlib>
 #include <deque>
 #include <limits>
+#include <set>
 #include <sstream>
 #include <string_view>
 
@@ -126,40 +127,13 @@ BoundFlashField describeField(const tipb::FieldType & f)
 // signature, declarations and raw metadata and derives every option itself.
 struct Encoding
 {
+    // The child slots the expressions read, ascending, and their declarations.
+    // The program sees these columns alone, in this order.
+    std::vector<size_t> slots;
     std::vector<BoundFlashType> fields;
-    std::vector<bool> copied_civil;
     std::vector<BoundFlashExpr> exprs;
     std::deque<std::vector<size_t>> children;
     std::optional<UnknownExprId> unknown;
-
-    // Keep referenced input slots in native order. All expressions and their
-    // result columns stay in the program, including those that report errors.
-    std::optional<std::vector<size_t>> pruneInputs()
-    {
-        std::vector<bool> used(fields.size());
-        for (const auto & expr : exprs)
-            if (expr.tag == 0)
-                used[expr.number] = true;
-        if (std::all_of(used.begin(), used.end(), [](bool keep) { return keep; }))
-            return {};
-
-        std::vector<size_t> inputs;
-        std::vector<size_t> remap(fields.size());
-        std::vector<BoundFlashType> compact;
-        for (size_t slot = 0; slot < fields.size(); ++slot)
-        {
-            if (!used[slot])
-                continue;
-            remap[slot] = inputs.size();
-            inputs.push_back(slot);
-            compact.push_back(fields[slot]);
-        }
-        for (auto & expr : exprs)
-            if (expr.tag == 0)
-                expr.number = remap[expr.number];
-        fields = std::move(compact);
-        return inputs;
-    }
 
     std::optional<size_t> add(const tipb::Expr & e)
     {
@@ -182,20 +156,17 @@ struct Encoding
         {
         case tipb::ColumnRef:
             item.tag = 0;
-            item.number = decodeDAGInt64(e.val());
-            if (item.number >= fields.size())
+        {
+            const auto referenced = static_cast<size_t>(decodeDAGInt64(e.val()));
+            const auto slot = std::lower_bound(slots.begin(), slots.end(), referenced);
+            if (slot == slots.end() || *slot != referenced)
                 throw std::logic_error("bound column index is outside the TiFlash child schema");
+            item.number = slot - slots.begin();
             // A reference without its own declaration reads the child slot's.
             if (!e.has_field_type())
                 item.field = {fields[item.number], "", 0};
-            else if (!copied_civil.empty() && copied_civil[item.number])
-            {
-                auto carrier = fields[item.number];
-                carrier.flags = (carrier.flags & ~TiDB::ColumnFlagNotNull)
-                    | (static_cast<int32_t>(e.field_type().flag()) & TiDB::ColumnFlagNotNull);
-                item.field = {carrier, "", 0};
-            }
             break;
+        }
         case tipb::Int64:
             item.tag = 1;
             item.number = decodeDAGInt64(e.val());
@@ -369,54 +340,90 @@ bool captureTypes(const tipb::Expr & e, const NamesAndTypes & schema, std::vecto
     return std::all_of(e.children().begin(), e.children().end(),
         [&](const auto & child) { return captureTypes(child, schema, source); });
 }
+void readSlots(const tipb::Expr & e, std::set<size_t> & slots)
+{
+    if (e.tp() == tipb::ColumnRef)
+        slots.insert(static_cast<size_t>(decodeDAGInt64(e.val())));
+    for (const auto & child : e.children())
+        readSlots(child, slots);
+}
+// The child slot that a Projection output passes on unchanged. TiForth never
+// reads it: the host's own column becomes the output.
+std::optional<size_t> carriedSlot(const tipb::Expr & e, const NamesAndTypes & schema)
+{
+    if (e.tp() != tipb::ColumnRef)
+        return {};
+    const auto slot = static_cast<size_t>(decodeDAGInt64(e.val()));
+    if (slot >= schema.size())
+        return {};
+    try
+    {
+        if (getDataTypeByFieldTypeForComputingLayer(e.field_type())->equals(*schema[slot].type))
+            return slot;
+    }
+    catch (const DB::Exception &)
+    {
+        // plan() declines this output type.
+    }
+    return {};
+}
+// Whether one import of a host column serves programs that declare it as `a`
+// and as `b`.
+bool sameImport(const BoundFlashType & a, const BoundFlashType & b)
+{
+    return bindingLayout(a) == bindingLayout(b) && declaredInteger(a) == declaredInteger(b)
+        && compatibleDeclarations(a, b) && !((a.flags ^ b.flags) & TiDB::ColumnFlagNotNull);
+}
 class PhysicalBound final : public PhysicalUnary
 {
 public:
+    // The child slots a program reads, and how it declares them.
+    struct Reads
+    {
+        std::vector<size_t> slots;
+        std::vector<BoundFlashType> fields;
+    };
+    // For each output of a Projection, the child slot it passes on; nothing for
+    // a result of the program.
+    using Outputs = std::vector<std::optional<size_t>>;
+    // A Projection with `outputs_`, otherwise a Filter.
     PhysicalBound(
         const String & id,
         const String & req,
         const PhysicalPlanNodePtr & child_,
         Block output,
         PlanPtr plan_,
-        std::optional<std::vector<size_t>> input_slots_,
-        bool filter,
+        Reads reads_,
+        std::optional<Outputs> outputs_,
         Observation & observation_)
         : PhysicalUnary(
               id,
-              filter ? PlanType::Filter : PlanType::Projection,
-              output.getNamesAndTypes(),
+              outputs_ ? PlanType::Projection : PlanType::Filter,
+              outputs_ ? output.getNamesAndTypes() : child_->getSchema(),
               child_->getFineGrainedShuffle(),
               req,
               child_)
         , sample(std::move(output))
         , plan(std::move(plan_))
-        , input_slots(std::move(input_slots_))
-        , carries_row_count(!sample.columns())
+        , reads(std::move(reads_))
+        , outputs(std::move(outputs_))
         , observation(observation_)
     {
-        if (input_slots)
-        {
-            const auto & schema = child->getSchema();
-            for (const auto slot : *input_slots)
-                input_names.emplace_back(schema[slot].name);
-        }
-        else
-            for (const auto & field : child->getSchema())
-                input_names.emplace_back(field.name);
         // A TiFlash Block with no columns signals EOF. Keep an internal
         // column for row counts without advertising it as a logical field.
-        if (carries_row_count)
+        if (outputs && outputs->empty())
         {
             auto type = std::make_shared<DataTypeUInt8>();
             sample.insert({type->createColumn(), type, "tiforth_" + id + "_row_count"});
         }
+        overSource();
         // Each operator evaluates a whole input block. A row's error fails its
         // block before any of its rows reach the parent, as natively and as a
         // TiDB chunk does; the client sees a prefix of the reference rows.
         if (tiflash_plan_may_report(plan.get()))
             guardOversizedInputs();
     }
-    // A LIMIT computes nothing. On its own it keeps the child's columns.
+    // A LIMIT computes nothing.
     PhysicalBound(
         const String & id,
         const String & req,
@@ -424,9 +431,12 @@ public:
         UInt64 rows,
         Observation & observation_)
         : PhysicalUnary(id, PlanType::Limit, child_->getSchema(), child_->getFineGrainedShuffle(), req, child_)
+        , sample(child_->getSampleBlock().cloneEmpty())
         , limit(rows)
         , observation(observation_)
-    {}
+    {
+        overSource();
+    }
     void allowFullReadWarnings(DAGContext & dag, const FullReadWarnings & full_read)
     {
         if (tp() != PlanType::Projection || !dag.isCop())
@@ -478,21 +488,19 @@ public:
         auto predecessor = std::dynamic_pointer_cast<PhysicalBound>(child);
         if (!predecessor)
             return;
-        // The first expression decides which columns the fragment reads.
-        if (predecessor->readsColumns())
-            input_names = predecessor->input_names;
-        if (limit)
-        {
-            sample = predecessor->sample;
-            carries_row_count = predecessor->carries_row_count;
-        }
         child = predecessor->child;
         folded = std::move(predecessor->folded);
-        folded.push_back(std::move(predecessor));
+        folded.push_back(predecessor);
+        if (!outputs)
+        {
+            sample = predecessor->sample;
+            results = predecessor->results;
+        }
+        resolve(predecessor->columns);
         // Boundaries between the stages retain the layout and row order of
         // the offered page. Splitting a whole block could reorder errors,
         // except under a LIMIT, where the first failing row's error counts.
-        split_oversized_input = hasLimit() && readsColumns();
+        split_oversized_input = hasLimit();
         if (routeReceipt(ctx))
         {
             observation.folded_routes.erase(folded.back()->execId());
@@ -501,70 +509,189 @@ public:
                 routes.emplace_back(member->execId(), member->tp().toString());
         }
     }
-    const Block & getSampleBlock() const override { return readsColumns() ? sample : child->getSampleBlock(); }
+    const Block & getSampleBlock() const override { return sample; }
     void finalizeImpl(const Names & required) override
     {
-        if (!readsColumns())
-        {
-            child->finalize(required);
-            return;
-        }
         FinalizeHelper::checkSampleBlockContainsParentRequire(sample, required);
-        if (input_names.empty() && child->getSampleBlock().columns())
-            child->finalize({child->getSampleBlock().getByPosition(0).name});
-        else
-            child->finalize(input_names);
+        // A host column that nothing above reads stays below, unless it is the
+        // last one: a Block of no columns signals EOF.
+        const NameSet kept(required.begin(), required.end());
+        for (size_t slot = results.size(); slot-- > 0 && results.size() > 1;)
+        {
+            if (results[slot].kind != ResultColumn::Kind::Host || kept.count(sample.getByPosition(slot).name))
+                continue;
+            results.erase(results.begin() + slot);
+            sample.erase(slot);
+        }
+        Names names;
+        NameSet seen;
+        const auto require = [&](const std::vector<ResultColumn> & from) {
+            for (const auto & column : from)
+                if (column.kind == ResultColumn::Kind::Host && seen.insert(column.host).second)
+                    names.push_back(column.host);
+        };
+        for (const auto * member : members())
+            require(member->inputs);
+        require(results);
+        if (names.empty() && child->getSampleBlock().columns())
+            names.push_back(child->getSampleBlock().getByPosition(0).name);
+        child->finalize(names);
     }
 
-    std::optional<ExpressionInput> fragmentInput() const
+    bool feedsAggregation() const { return !hasLimit() && !split_oversized_input; }
+    std::optional<ExpressionInput> fragmentInput(std::span<const size_t> slots) const
     {
-        if (hasLimit() || split_oversized_input)
-            return {};
-        FoldedRoutes members;
-        members.reserve(folded.size() + 1);
-        for (const auto & member : folded)
-            members.emplace_back(member->execId(), member->tp().toString());
-        members.emplace_back(execId(), tp().toString());
-        return ExpressionInput{child, input_names, fragmentPipes(), std::move(members)};
+        std::vector<ResultColumn> wanted;
+        wanted.reserve(slots.size());
+        for (const auto slot : slots)
+        {
+            if (results[slot].kind == ResultColumn::Kind::RowCount)
+                return {};
+            wanted.push_back(results[slot]);
+        }
+        FoldedRoutes routes;
+        for (const auto * member : members())
+            routes.emplace_back(member->execId(), member->tp().toString());
+        auto columns = placeColumns(wanted);
+        auto pipes = fragmentPipes(*columns);
+        return ExpressionInput{child, std::move(columns), std::move(pipes), std::move(routes)};
     }
     bool hasLimit() const
     {
-        return anyMember([](const PhysicalBound & member) { return member.limit.has_value(); });
+        const auto all = members();
+        return std::any_of(all.begin(), all.end(), [](const auto * member) { return member->limit.has_value(); });
     }
 
 private:
-    template <typename Predicate>
-    bool anyMember(Predicate && predicate) const
+    // The fragment's executors from its source upward.
+    std::vector<const PhysicalBound *> members() const
     {
-        return predicate(*this)
-            || std::any_of(folded.begin(), folded.end(), [&](const auto & member) { return predicate(*member); });
+        std::vector<const PhysicalBound *> all;
+        all.reserve(folded.size() + 1);
+        for (const auto & member : folded)
+            all.push_back(member.get());
+        all.push_back(this);
+        return all;
     }
-    // Without an expression TiForth only counts the rows of the host's block.
-    bool readsColumns() const
+    static ResultColumn hostColumn(const String & name)
     {
-        return anyMember([](const PhysicalBound & member) { return member.plan != nullptr; });
+        return {.kind = ResultColumn::Kind::Host, .host = name};
     }
-    std::vector<BoundFlashFragmentPipe> fragmentPipes() const
+    // Before folding, every column of the child is the host's.
+    void overSource()
+    {
+        std::vector<ResultColumn> below;
+        for (const auto & field : child->getSchema())
+            below.push_back(hostColumn(field.name));
+        if (!outputs)
+            for (const auto & column : sample)
+                results.push_back(hostColumn(column.name));
+        resolve(below);
+    }
+    // Find this executor's columns among `below`, the columns of its child's schema.
+    void resolve(const std::vector<ResultColumn> & below)
+    {
+        inputs.clear();
+        for (const auto slot : reads.slots)
+            inputs.push_back(below[slot]);
+        if (!outputs)
+        {
+            columns = below;
+            return;
+        }
+        columns.clear();
+        size_t computed = 0;
+        for (const auto & carried : *outputs)
+            columns.push_back(
+                carried ? below[*carried]
+                        : ResultColumn{.kind = ResultColumn::Kind::Computed, .pipe = folded.size(), .index = computed++});
+        results = columns;
+        if (results.empty())
+            results.push_back({.kind = ResultColumn::Kind::RowCount});
+    }
+    // Take the host columns that the expressions, or `wanted`, read. Between
+    // the pipes a Projection keeps only what a later pipe or `wanted` reads.
+    FragmentColumnsPtr placeColumns(const std::vector<ResultColumn> & wanted) const
+    {
+        // {0, position in the host's page} or {pipe + 1, result of the pipe}.
+        using PageColumn = std::pair<size_t, size_t>;
+        const auto pipes = members();
+        auto placed = std::make_shared<FragmentColumns>();
+        std::vector<const BoundFlashType *> declared;
+        const auto place = [&](const ResultColumn & column, const BoundFlashType * type) -> PageColumn {
+            if (column.kind == ResultColumn::Kind::Computed)
+                return {column.pipe + 1, column.index};
+            auto & names = placed->input_names;
+            for (size_t i = 0; i < names.size(); ++i)
+                if (names[i] == column.host && declared[i] && (!type || sameImport(*declared[i], *type)))
+                    return {0, i};
+            names.push_back(column.host);
+            declared.push_back(type);
+            return {0, names.size() - 1};
+        };
+        std::vector<std::vector<PageColumn>> read(pipes.size());
+        for (size_t pipe = 0; pipe < pipes.size(); ++pipe)
+            for (size_t i = 0; i < pipes[pipe]->inputs.size(); ++i)
+                read[pipe].push_back(place(pipes[pipe]->inputs[i], &pipes[pipe]->reads.fields[i]));
+        std::vector<PageColumn> exported;
+        for (const auto & column : wanted)
+            exported.push_back(place(column, nullptr));
+
+        std::set<PageColumn> live(exported.begin(), exported.end());
+        std::vector<std::set<PageColumn>> live_after(pipes.size());
+        for (size_t pipe = pipes.size(); pipe-- > 0;)
+        {
+            live_after[pipe] = live;
+            live.insert(read[pipe].begin(), read[pipe].end());
+        }
+        std::vector<PageColumn> page;
+        for (size_t i = 0; i < placed->input_names.size(); ++i)
+            page.emplace_back(0, i);
+        const auto position = [&page](const PageColumn & column) {
+            const auto found = std::find(page.begin(), page.end(), column);
+            RUNTIME_CHECK(found != page.end());
+            return static_cast<size_t>(found - page.begin());
+        };
+        for (size_t pipe = 0; pipe < pipes.size(); ++pipe)
+        {
+            auto & slots = placed->pipes.emplace_back();
+            for (const auto & column : read[pipe])
+                slots.reads.push_back(position(column));
+            const auto & projected = pipes[pipe]->outputs;
+            if (!projected)
+                continue;
+            std::vector<PageColumn> next;
+            for (size_t i = 0; i < page.size(); ++i)
+                if (live_after[pipe].count(page[i]))
+                {
+                    slots.carried.push_back(i);
+                    next.push_back(page[i]);
+                }
+            const size_t computed = std::count(projected->begin(), projected->end(), std::nullopt);
+            for (size_t i = 0; i < computed; ++i)
+                next.emplace_back(pipe + 1, i);
+            page = std::move(next);
+        }
+        for (const auto & column : exported)
+            placed->exports.push_back(position(column));
+        return placed;
+    }
+    std::vector<BoundFlashFragmentPipe> fragmentPipes(const FragmentColumns & placed) const
     {
         std::vector<BoundFlashFragmentPipe> pipes;
-        pipes.reserve(folded.size() + 1);
-        bool first_expression = true;
-        const auto append = [&](const PhysicalBound & member) {
-            // NativePage already uses the first program's selected input names.
-            const bool prune = !first_expression && member.input_slots.has_value();
-            first_expression &= !member.plan;
+        for (const auto * member : members())
+        {
+            const auto & slots = placed.pipes[pipes.size()];
             pipes.push_back({
-                member.plan.get(),
-                member.warning_budget ? &*member.warning_budget : nullptr,
-                prune ? member.input_slots->data() : nullptr,
-                prune ? member.input_slots->size() : 0,
-                prune,
-                member.limit ? &*member.limit : nullptr,
+                member->plan.get(),
+                member->warning_budget ? &*member->warning_budget : nullptr,
+                slots.reads.data(),
+                slots.reads.size(),
+                slots.carried.data(),
+                slots.carried.size(),
+                member->limit ? &*member->limit : nullptr,
             });
-        };
-        for (const auto & member : folded)
-            append(*member);
-        append(*this);
+        }
         return pipes;
     }
     void guardOversizedInputs()
@@ -581,7 +708,12 @@ private:
         Context & ctx,
         size_t) override
     {
-        const auto pipes = fragmentPipes();
+        std::vector<ResultColumn> computed;
+        std::copy_if(results.begin(), results.end(), std::back_inserter(computed), [](const auto & column) {
+            return column.kind == ResultColumn::Kind::Computed;
+        });
+        const auto placed = placeColumns(computed);
+        const auto pipes = fragmentPipes(*placed);
         Names folded_ids;
         folded_ids.reserve(folded.size());
         for (const auto & member : folded)
@@ -594,22 +726,23 @@ private:
             execId(),
             folded_ids,
             pipes,
-            input_names,
-            getSampleBlock(),
-            readsColumns(),
-            carries_row_count,
+            placed,
+            sample,
+            results,
             split_oversized_input,
             observation);
     }
     Block sample;
+    std::vector<ResultColumn> results; // of `sample`
+    std::vector<ResultColumn> columns; // of the schema
+    std::vector<ResultColumn> inputs; // of `reads`
     PlanPtr plan;
-    std::optional<std::vector<size_t>> input_slots;
+    Reads reads;
+    std::optional<Outputs> outputs;
     std::optional<UInt64> limit;
     std::vector<std::shared_ptr<PhysicalBound>> folded;
-    bool carries_row_count = false;
     bool split_oversized_input = false;
     std::optional<BoundFlashWarningBudget> warning_budget;
-    Names input_names;
     Observation & observation;
 };
 
@@ -637,8 +770,7 @@ PhysicalPlanNodePtr plan(
     const auto & child_schema = child->getSchema();
     std::vector<std::optional<BoundFlashType>> source(child_schema.size());
     bool mismatched_scan_width = false;
-    // The scan is the authoritative declaration for all its slots, including
-    // columns not referenced by this operator but carried by the native page.
+    // The scan is the authoritative declaration for all its slots.
     dag.traverse([&](const tipb::Executor & op) {
         if (op.executor_id() == child->execId() && op.has_tbl_scan())
         {
@@ -658,30 +790,29 @@ PhysicalPlanNodePtr plan(
         audit->recordStage(id, {.native_reason = "F06"});
         return {};
     }
-    auto fields = resolveInputFields(child_schema, std::move(source), roots);
+    // The roots TiForth evaluates.
+    const Expressions * computed = &roots;
+    Expressions projected;
+    std::optional<PhysicalBound::Outputs> outputs;
+    if (!filter)
+    {
+        computed = &projected;
+        outputs.emplace();
+        for (const auto & e : roots)
+            if (!outputs->emplace_back(carriedSlot(e, child_schema)))
+                *projected.Add() = e;
+    }
+    std::set<size_t> slots;
+    for (const auto & e : *computed)
+        readSlots(e, slots);
+    encoded.slots.assign(slots.begin(), slots.end());
+    auto fields = resolveInputFields(child_schema, std::move(source), *computed, encoded.slots);
     if (!fields)
     {
         audit->recordStage(id, {.native_reason = "F07"});
         return {};
     }
     encoded.fields = std::move(*fields);
-    if (!filter && std::all_of(roots.begin(), roots.end(), [](const auto & expr) { return expr.tp() == tipb::ColumnRef; }))
-    {
-        // A projection of column references only copies native words. Keep
-        // its SQL result types below, and use UInt64 to transport civil words
-        // without decoding them as calendar values.
-        encoded.copied_civil.resize(encoded.fields.size());
-        for (size_t i = 0; i < encoded.fields.size(); ++i)
-        {
-            auto & field = encoded.fields[i];
-            if (field.tp == TiDB::TypeDate || field.tp == TiDB::TypeDatetime || field.tp == TiDB::TypeTimestamp)
-            {
-                encoded.copied_civil[i] = true;
-                const int32_t flags = (field.flags & TiDB::ColumnFlagNotNull) | TiDB::ColumnFlagUnsigned;
-                field = {TiDB::TypeLongLong, flags, -1, -1, 0, 0};
-            }
-        }
-    }
     audit->recordStage(id, {.submissions = 1});
     ++audit->submissions;
     audit->plans.push_back(wire);
@@ -691,15 +822,15 @@ PhysicalPlanNodePtr plan(
         audit->recordStage(id, {.catalog_decline = reason, .decline_source = source, .native_reason = inventory});
         return PhysicalPlanNodePtr{};
     };
-    std::vector<size_t> outputs;
+    std::vector<size_t> programs;
     try
     {
-        for (const auto & e : roots)
+        for (const auto & e : *computed)
         {
             const auto index = encoded.add(e);
             if (!index)
                 return decline(encoded.unknown->source, std::to_string(encoded.unknown->raw), "F38");
-            outputs.push_back(*index);
+            programs.push_back(*index);
         }
     }
     catch (const std::logic_error & e)
@@ -724,19 +855,14 @@ PhysicalPlanNodePtr plan(
             return decline("host_result_type", e.message(), "F09");
         }
     }
-    std::optional<std::vector<size_t>> input_slots;
-#ifdef TIFORTH_SERVER_ADAPTER
-    if (!filter)
-        input_slots = encoded.pruneInputs();
-#endif
     Failure failure;
     auto handle = tiflash_bind_plan(
         encoded.fields.data(),
         encoded.fields.size(),
         encoded.exprs.data(),
         encoded.exprs.size(),
-        outputs.data(),
-        outputs.size(),
+        programs.data(),
+        programs.size(),
         filter,
         dagSettings(*dag),
         failure.receiver());
@@ -754,7 +880,7 @@ PhysicalPlanNodePtr plan(
         ++probe->expression_binds;
     Block result;
     if (filter)
-        result = child_schema.empty() ? Block{} : child->getSampleBlock().cloneEmpty();
+        result = child->getSampleBlock().cloneEmpty();
     else
     {
         // Preserve real TiFlash field names when the stock analyzer knows the operation.
@@ -788,8 +914,15 @@ PhysicalPlanNodePtr plan(
             result.insert({std::move(column), type, name});
         }
     }
-    auto physical = std::make_shared<
-        PhysicalBound>(id, req, child, std::move(result), std::move(bound), std::move(input_slots), filter, *audit);
+    auto physical = std::make_shared<PhysicalBound>(
+        id,
+        req,
+        child,
+        std::move(result),
+        std::move(bound),
+        PhysicalBound::Reads{std::move(encoded.slots), std::move(encoded.fields)},
+        std::move(outputs),
+        *audit);
     if (full_read)
         physical->allowFullReadWarnings(*ctx.getDAGContext(), *full_read);
 #ifdef TIFORTH_SERVER_ADAPTER
@@ -807,7 +940,10 @@ IntegerHandoff integerHandoff(const DataTypePtr & native, const BoundFlashType &
     return carrier == expected ? IntegerHandoff::Borrowed : IntegerHandoff::Converted;
 }
 std::optional<std::vector<BoundFlashType>> resolveInputFields(
-    const NamesAndTypes & schema, std::vector<std::optional<BoundFlashType>> source, const Expressions & roots)
+    const NamesAndTypes & schema,
+    std::vector<std::optional<BoundFlashType>> source,
+    const Expressions & roots,
+    std::span<const size_t> slots)
 {
     if (schema.size() != source.size())
         return {};
@@ -815,8 +951,8 @@ std::optional<std::vector<BoundFlashType>> resolveInputFields(
         if (!captureTypes(expression, schema, source))
             return {};
     std::vector<BoundFlashType> fields;
-    fields.reserve(schema.size());
-    for (size_t slot = 0; slot < schema.size(); ++slot)
+    fields.reserve(slots.size());
+    for (const auto slot : slots)
     {
         const auto & field = schema[slot];
         const auto native = removeNullable(field.type);
@@ -953,9 +1089,10 @@ BoundaryLane::BoundaryLane(
 // The lane's receipt record (plan #190 section 10). Times are ns and sizes
 // bytes. A crossing between adjacent TiForth operators is named round_trip_
 // instead of boundary_; repeat_decimal_ is the bridge's second DECIMAL
-// conversion; materialize_ns is the bridge gathering carried rows before
-// output, TiForth's execution like the native Filter's. tiforth_exec_ns is the
-// operator's time less its boundaries and includes both.
+// conversion; materialize_ns is the bridge gathering the results of the kept
+// rows and the host filtering its own columns, TiForth's execution like the
+// native Filter's. tiforth_exec_ns is the operator's time less its boundaries
+// and includes both.
 void Metered::recordOpen(const LoggerPtr & log) const
 {
     if (boundary)
@@ -1140,11 +1277,14 @@ FoldedRoutes foldedRoutes(const Context & ctx, const String & root_id)
     return found == routes.end() ? FoldedRoutes{} : found->second;
 }
 
-std::optional<ExpressionInput> expressionInput(const PhysicalPlanNodePtr & child)
+bool feedsAggregation(const PhysicalPlanNodePtr & child)
 {
     const auto * bound = dynamic_cast<const PhysicalBound *>(child.get());
-    return bound ? bound->fragmentInput() : std::nullopt;
+    return bound && bound->feedsAggregation();
 }
+
+std::optional<ExpressionInput> expressionInput(const PhysicalPlanNodePtr & child, std::span<const size_t> slots)
+{ return dynamic_cast<const PhysicalBound &>(*child).fragmentInput(slots); }
 
 void recordSegmentCut(const Context & ctx, const String & root_id, const PhysicalPlanNodePtr & child)
 {

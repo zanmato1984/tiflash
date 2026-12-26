@@ -1707,7 +1707,6 @@ struct PreparedCount
     struct Prefix
     {
         TiForthBound::ExpressionInput expressions;
-        ColumnNumbers slots;
         Block aggregate_input;
     };
     const CountExecution execution;
@@ -1740,8 +1739,7 @@ std::optional<PreparedCount::Prefix> preparePrefix(
     };
     if (!std::all_of(actions->getActions().begin(), actions->getActions().end(), position_only))
         return {};
-    auto expressions = TiForthBound::expressionInput(child);
-    if (!expressions)
+    if (!TiForthBound::feedsAggregation(child))
         return {};
 
     // Run only column aliases on distinct empty carriers to recover their
@@ -1765,10 +1763,20 @@ std::optional<PreparedCount::Prefix> preparePrefix(
             return {};
         slots.push_back(found->second);
     }
-    if (!scheduled_count_prefix_matches(bound, &expressions->pipes.back(), slots.data(), slots.size()))
+    auto expressions = TiForthBound::expressionInput(child, slots);
+    if (!expressions)
+        return {};
+    const auto & exports = expressions->columns->exports;
+    if (!scheduled_count_prefix_matches(
+            bound,
+            expressions->pipes.data(),
+            expressions->pipes.size(),
+            expressions->columns->input_names.size(),
+            exports.data(),
+            exports.size()))
         return {};
 
-    return PreparedCount::Prefix{std::move(*expressions), std::move(slots), actions->getSampleBlock()};
+    return PreparedCount::Prefix{std::move(*expressions), actions->getSampleBlock()};
 }
 } // namespace
 
@@ -2042,8 +2050,9 @@ bool installBuild(
                 NativeCountPrefix{
                     input.expressions.pipes.data(),
                     input.expressions.pipes.size(),
-                    input.slots.data(),
-                    input.slots.size(),
+                    input.expressions.columns->input_names.size(),
+                    input.expressions.columns->exports.data(),
+                    input.expressions.columns->exports.size(),
                     {parallel_origin.get(), reportParallelCondition, calledParallelExpression},
                 });
             const auto & members = input.expressions.members;
@@ -2091,7 +2100,7 @@ bool installBuild(
     if (projected_key)
         run->input_names[plan.groups.front()] = group.getCurrentHeader().getByPosition(*projected_key).name;
     if (prepared->prefix)
-        run->input_names = prepared->prefix->expressions.input_names;
+        run->input_names = prepared->prefix->expressions.columns->input_names;
 #ifdef TIFORTH_SERVER_ADAPTER
     if (parallel)
     {

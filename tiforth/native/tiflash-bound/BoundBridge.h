@@ -149,10 +149,18 @@ struct BoundFlashPipeCall
     size_t member, rows;
     uint64_t nanoseconds;
 };
+// The rows of the host's page that an output kept, ascending: `rows` positions
+// at `indices`, or when that is null the rows from `first` on. The host applies
+// them to the columns it did not hand over.
+struct BoundFlashKeptRows
+{
+    const uint32_t * indices;
+    size_t first, rows;
+};
 struct BoundFlashSink
 {
     void * state;
-    int (*write)(void *, const BoundFlashOutput *, size_t width, size_t rows);
+    int (*write)(void *, const BoundFlashOutput *, size_t width, BoundFlashKeptRows);
     void (*pipe)(void *, BoundFlashPipeCall);
     void (*condition)(void *, bool warning, uint16_t code, const char * state, const char * message, size_t bytes);
 };
@@ -169,11 +177,23 @@ struct BoundFlashFragmentPipe
 {
     const BoundFlashPlan * plan;
     const BoundFlashWarningBudget * warning_budget;
+    // The page columns the plan reads, in its slot order.
     const size_t * input_slots;
     size_t input_count;
-    bool prune_inputs;
+    // The page columns a Projection hands on ahead of its results. A Filter
+    // hands on its page.
+    const size_t * carried_slots;
+    size_t carried_count;
     // A LIMIT in place of a plan: the rows it passes over all lanes.
     const uint64_t * limit;
+};
+// The width of the host's pages, every column of which some pipe reads, and
+// the columns of the last pipe's page that the host receives.
+struct BoundFlashFragmentColumns
+{
+    size_t input_width;
+    const size_t * exports;
+    size_t export_count;
 };
 struct BoundFlashRun;
 // The pipe descriptors are borrowed for compilation. Lane memory leases transfer;
@@ -181,12 +201,12 @@ struct BoundFlashRun;
 BoundFlashRun * tiflash_start_expression_fragment(
     const BoundFlashFragmentPipe *,
     size_t pipe_count,
+    BoundFlashFragmentColumns,
     const BoundFlashLane *,
     size_t lane_count,
     BoundFlashMessage);
 // Non-null page transfers its owner regardless of outcome. A null page signals EOF.
-// A fragment of LIMITs alone takes pages of no columns; its write callback says
-// how many of the page's first rows pass.
+// A fragment that reads no column takes pages of none.
 // Returns 0 on success, 1 for a new error, 2 when a sibling has already failed.
 inline constexpr int bound_flash_cancelled = 2;
 int tiflash_push_plan(const BoundFlashRun *, size_t task, const BoundFlashPage *, BoundFlashMessage);

@@ -761,6 +761,73 @@ try
 }
 CATCH
 
+// A column that a fragment only passes on never enters TiForth. TiFlash applies
+// the rows the fragment kept to its own column, whatever its type.
+TEST_F(TiForthRouteReceiptTest, PassThroughColumnsStayWithTheHost)
+try
+{
+    enablePipeline(true);
+    const UInt64 was_enabled = context.context->getSettingsRef().tiforth_enabled;
+    const UInt64 was_receipt = context.context->getSettingsRef().tiforth_route_receipt;
+    SCOPE_EXIT({
+        context.context->setSetting("tiforth_enabled", Field(was_enabled));
+        context.context->setSetting("tiforth_route_receipt", Field(was_receipt));
+    });
+    const auto scan = [&] {
+        return context.scan("test_db", "boundary");
+    };
+    const auto above = [](Int64 value) {
+        return gt(col("a"), lit(Field(value)));
+    };
+    const auto next = plusInt(col("a"), lit(Field(Int64{1})));
+    const auto after = plusInt(col(next->getColumnName()), lit(Field(Int64{1})));
+    constexpr UInt64 a = 4 * 8, nullable_int = 8 + 1;
+    // The bytes TiForth reads of the 4 rows, and the bytes of the results it writes.
+    const std::vector<std::tuple<String, std::shared_ptr<tipb::DAGRequest>, UInt64, UInt64>> cases{
+        {"references", scan().project({col("s"), col("a")}).build(context), 0, 0},
+        {"references and a result", scan().project({col("s"), next, col("a")}).build(context), a, 4 * nullable_int},
+        {"every row", scan().filter(above(0)).build(context), a, 0},
+        {"no row", scan().filter(above(9)).build(context), a, 0},
+        {"last rows", scan().filter(above(2)).project({col("s"), next}).build(context), a, 2 * nullable_int},
+        {"scattered rows", scan().filter(Not_eq(col("a"), lit(Field(Int64{2})))).build(context), a, 0},
+        {"a kept result",
+         scan()
+             .filter(above(1))
+             .project({col("s"), next})
+             .project({after, col(next->getColumnName()), col("s")})
+             .build(context),
+         a,
+         2 * 3 * nullable_int},
+        {"a dropped result",
+         scan().filter(above(1)).project({col("s"), next}).project({col("s")}).build(context),
+         a,
+         0},
+        {"a limit", scan().filter(above(1)).project({col("s"), next}).limit(2).build(context), a, 2 * nullable_int},
+    };
+    for (const auto & [name, request, read, written] : cases)
+    {
+        SCOPED_TRACE(name);
+        likeTiDB(request);
+        const auto off = runArm(request, false, true);
+        const auto on = runArm(request, true, true);
+        ASSERT_COLUMNS_EQ_R(off.result, on.result);
+        for (const auto & [id, record] : byPlan(on.records))
+            EXPECT_NE(record->getValue<String>("engine"), "native") << id;
+        UInt64 borrowed = 0, converted = 0, results = 0;
+        for (const auto & line : on.boundaries)
+        {
+            const auto stats = Poco::JSON::Parser().parse(line).extract<Poco::JSON::Object::Ptr>();
+            borrowed += stats->getValue<Poco::UInt64>("boundary_in_borrowed_bytes");
+            converted += stats->getValue<Poco::UInt64>("boundary_in_converted_bytes");
+            results += stats->getValue<Poco::UInt64>("boundary_out_bytes");
+        }
+        EXPECT_EQ(borrowed, read);
+        EXPECT_EQ(converted, 0U);
+        EXPECT_EQ(results, written);
+    }
+}
+CATCH
+
 // The build tasks of an aggregation reach a LIMIT in no order, so it runs in
 // a fragment of its own, and the aggregation's record says so.
 TEST_F(TiForthRouteReceiptTest, AggregationEndsTheFragmentAtALimit)
@@ -1185,6 +1252,16 @@ TEST_F(TiForthRouteReceiptTest, ProjectionFeedsDecimalSumWithoutAnIntermediateBl
     EXPECT_EQ(close->getValue<String>("plan_id"), aggregate.executor_id());
     EXPECT_EQ(close->getValue<Poco::UInt64>("imports"), 1);
     EXPECT_EQ(close->getValue<Poco::UInt64>("exports"), 1);
+    // TiFlash packs each of the 8 values into 32 bytes.
+    UInt64 converted = 0, peak = 0;
+    for (const auto & line : selected.boundaries)
+    {
+        const auto stats = Poco::JSON::Parser().parse(line).extract<Poco::JSON::Object::Ptr>();
+        converted += stats->getValue<Poco::UInt64>("boundary_in_converted_bytes");
+        peak += stats->getValue<Poco::UInt64>("boundary_peak_overlap_bytes");
+    }
+    EXPECT_GE(converted, 8U * 32);
+    EXPECT_GE(peak, 8U * 32);
 }
 
 TEST_F(TiForthRouteReceiptTest, AutoAggregationFeedsFinalCount)
@@ -1294,19 +1371,17 @@ try
     EXPECT_EQ(filter->getValue<String>("operator"), "TiForthBoundExpressionTransformOp");
     EXPECT_EQ(value("lane"), 0U);
     // Input: 4 rows. a is a borrowed Int64 buffer; its null map has no NULL,
-    // so the bridge converts nothing. s is staged as 1 + 2 + 3 + 4 payload
-    // bytes and one Int32 offset per row plus one per block.
-    const auto blocks = value("boundary_in_blocks");
-    ASSERT_GE(blocks, 1U);
+    // so the bridge converts nothing. No expression reads s.
+    ASSERT_GE(value("boundary_in_blocks"), 1U);
     EXPECT_EQ(value("boundary_in_rows"), 4U);
     EXPECT_EQ(value("boundary_in_borrowed_bytes"), 4U * 8);
-    EXPECT_EQ(value("boundary_in_converted_bytes"), 10U + 4 * (4 + blocks));
+    EXPECT_EQ(value("boundary_in_converted_bytes"), 0U);
     EXPECT_EQ(value("repeat_decimal_bytes"), 0U);
     EXPECT_EQ(value("repeat_decimal_ns"), 0U);
-    // Output: rows 3 and 4 written to Nullable(Int64): 2 * 8 + 2 null bytes,
-    // and Nullable(String): "zzz\0wwww\0", 2 * 8 offset bytes, 2 null bytes.
+    // Output: the positions of rows 3 and 4, which TiFlash applies to its own
+    // columns.
     EXPECT_EQ(value("boundary_out_rows"), 2U);
-    EXPECT_EQ(value("boundary_out_bytes"), 18U + 27U);
+    EXPECT_EQ(value("boundary_out_bytes"), 0U);
     for (const auto * key : {"boundary_in_ns", "boundary_in_bridge_ns", "boundary_out_ns", "boundary_out_bridge_ns"})
         EXPECT_GT(value(key), 0U) << key;
     const auto in = value("boundary_in_ns"), out = value("boundary_out_ns");
@@ -1314,13 +1389,12 @@ try
     EXPECT_GE(out, value("boundary_out_bridge_ns"));
     EXPECT_GT(value("tiforth_exec_ns"), 0U);
     EXPECT_EQ(value("tiforth_exec_ns"), value("total_ns") - in - out);
-    // Gathering the two surviving rows before output is TiForth's execution,
-    // as the native Filter's own gathering is: reported apart, inside
-    // tiforth_exec_ns and outside the output boundary.
+    // Applying the two surviving rows is TiForth's execution, as it is the
+    // native Filter's: reported apart, inside tiforth_exec_ns and outside the
+    // output boundary.
     EXPECT_GT(value("materialize_ns"), 0U);
     EXPECT_LE(value("materialize_ns"), value("tiforth_exec_ns"));
-    EXPECT_GT(value("boundary_peak_overlap_bytes"), 0U);
-    EXPECT_LE(value("boundary_peak_overlap_bytes"), value("boundary_in_converted_bytes") + value("boundary_out_bytes"));
+    EXPECT_EQ(value("boundary_peak_overlap_bytes"), 0U);
     EXPECT_FALSE(filter->has("round_trip_in_ns") || filter->has("round_trip_out_ns"));
 
     const auto chain = likeTiDB(context.scan("test_db", "boundary")
@@ -1340,6 +1414,10 @@ try
     const auto & fragment = chained.at(projection.executor_id());
     EXPECT_EQ(fragment->getValue<Poco::UInt64>("boundary_in_rows"), 4U);
     EXPECT_EQ(fragment->getValue<Poco::UInt64>("boundary_out_rows"), 2U);
+    // a + 1 for rows 3 and 4 in Nullable(Int64): 2 * 8 + 2 null bytes.
+    EXPECT_EQ(fragment->getValue<Poco::UInt64>("boundary_in_borrowed_bytes"), 4U * 8);
+    EXPECT_EQ(fragment->getValue<Poco::UInt64>("boundary_out_bytes"), 18U);
+    EXPECT_GT(fragment->getValue<Poco::UInt64>("boundary_peak_overlap_bytes"), 0U);
     EXPECT_FALSE(fragment->has("round_trip_in_rows") || fragment->has("round_trip_out_rows"));
 
     const auto routes = byPlan(bound_chain.records);

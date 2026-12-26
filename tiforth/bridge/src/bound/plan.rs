@@ -10,6 +10,7 @@ use super::{
     stream::{self, Prepared},
 };
 use crate::dag::DagSettings;
+use arrow_schema::Schema;
 use std::ffi::{CStr, c_char};
 use std::sync::OnceLock;
 use tiforth_expression::BoundExpression;
@@ -19,7 +20,7 @@ use tiforth_host_binding::{
     HostBinding, HostTree, NodeBinding, NodeKind, ScalarSig, TreeError, WireField,
     semantics::{HostSemantics, NanSign},
 };
-use tiforth_operator::selection::SelectionPlan;
+use tiforth_operator::{TiForthTypes, projection::Projection, selection::SelectionPlan};
 use tiforth_types::{
     DateTimeValue, LogicalField, LogicalSchema, SqlKind, mysql::WireFieldType,
     statement::KnownSourceFlags,
@@ -105,6 +106,13 @@ pub struct Plan {
     pub output_nullable: Vec<bool>,
     /// Everything an execution needs that can fail, checked during planning.
     pub prepared: Prepared,
+}
+
+impl Plan {
+    /// The fields of a Projection's results inside a fragment.
+    pub(crate) fn result_schema(&self) -> Result<Schema, Failure> {
+        Projection::<TiForthTypes>::bound_output_schema(&self.outputs).map_err(Failure::transport)
+    }
 }
 
 fn fields(source: &[(String, ResultType)]) -> Vec<LogicalField<'_>> {
@@ -387,13 +395,6 @@ pub unsafe fn bind(
         outputs.push((i.to_string(), bound));
     }
     let selection = if filter {
-        // Selection survivors carry every input column back to TiFlash.
-        for t in source {
-            let field = wire_field(*t, "", 0);
-            binding
-                .check_output(&field, binding.column_layout(&field))
-                .map_err(declined)?;
-        }
         let predicates: Vec<_> = outputs
             .iter()
             .map(|(_, predicate)| predicate.clone())
@@ -414,6 +415,7 @@ pub unsafe fn bind(
 
 #[cfg(test)]
 mod tests {
+    use super::super::columns::Composition;
     use super::*;
     use arrow_schema::DataType;
     use tiforth_host_binding::ScalarSig as S;
@@ -573,16 +575,8 @@ mod tests {
         )];
         let output = stream::execute_fragment(
             &[
-                stream::PlannedPipe {
-                    plan: &first,
-                    budget: None,
-                    inputs: None,
-                },
-                stream::PlannedPipe {
-                    plan: &next,
-                    budget: None,
-                    inputs: None,
-                },
+                stream::PlannedPipe::over_whole_page(&first),
+                stream::PlannedPipe::over_whole_page(&next),
             ],
             &columns,
             values.len(),
@@ -602,11 +596,7 @@ mod tests {
             node(field, CALL, 0, S::PLUS_INT, &[0, 1]),
         ];
         let plan = unsafe { bind(&[field], &nodes, &[2], false, &dag()) }.unwrap();
-        let expression = stream::Member::Expression(stream::PlannedPipe {
-            plan: &plan,
-            budget: None,
-            inputs: None,
-        });
+        let expression = stream::Member::Expression(stream::PlannedPipe::over_whole_page(&plan));
         let values = [1_i64, 2, i64::MAX - 1, i64::MAX, 5];
         let columns = [crate::arrays::testing::bigints(&values, None)];
         let run = |members: &[stream::Member<'_>]| {
@@ -650,16 +640,8 @@ mod tests {
         let columns = [crate::arrays::testing::bigints(&values, Some(&nulls))];
         let output = stream::execute_fragment(
             &[
-                stream::PlannedPipe {
-                    plan: &first,
-                    budget: None,
-                    inputs: None,
-                },
-                stream::PlannedPipe {
-                    plan: &next,
-                    budget: None,
-                    inputs: None,
-                },
+                stream::PlannedPipe::over_whole_page(&first),
+                stream::PlannedPipe::over_whole_page(&next),
             ],
             &columns,
             2,
@@ -672,7 +654,7 @@ mod tests {
     fn fragment_prunes_column_slots_and_keeps_survivor_rows() {
         let field = bigint(0);
         let predicate = [node(field, COLUMN, 0, S::UNSPECIFIED, &[])];
-        let first = unsafe { bind(&[field, field], &predicate, &[0], true, &dag()) }.unwrap();
+        let first = unsafe { bind(&[field], &predicate, &[0], true, &dag()) }.unwrap();
         let reference = unsafe { bind(&[field], &predicate, &[0], false, &dag()) }.unwrap();
         let literal = [node(field, INT64, 7, S::UNSPECIFIED, &[])];
         let constant = unsafe { bind(&[], &literal, &[0], false, &dag()) }.unwrap();
@@ -682,29 +664,133 @@ mod tests {
             crate::arrays::testing::bigints(&flags, None),
             crate::arrays::testing::bigints(&values, None),
         ];
-        for (plan, kept, expected) in [
-            (&reference, &[1][..], [Some(9), Some(23)]),
-            (&constant, &[][..], [Some(7), Some(7)]),
+        // The host offers only the columns the fragment reads.
+        for (plan, kept, offered, expected) in [
+            (&reference, &[1][..], &columns[..], [Some(9), Some(23)]),
+            (&constant, &[][..], &columns[..1], [Some(7), Some(7)]),
         ] {
             let output = stream::execute_fragment(
                 &[
-                    stream::PlannedPipe {
-                        plan: &first,
-                        budget: None,
-                        inputs: None,
-                    },
+                    stream::PlannedPipe::over_whole_page(&first),
                     stream::PlannedPipe {
                         plan,
                         budget: None,
-                        inputs: Some(kept),
+                        inputs: kept,
+                        carried: &[],
                     },
                 ],
-                &columns,
+                offered,
                 flags.len(),
             )
             .unwrap();
             assert_eq!(output, [(0, written(&expected))]);
         }
+    }
+
+    /// `x + 1` over one BIGINT column.
+    fn plus_one() -> Plan {
+        let field = bigint(0);
+        let nodes = [
+            node(field, COLUMN, 0, S::UNSPECIFIED, &[]),
+            node(field, INT64, 1, S::UNSPECIFIED, &[]),
+            node(field, CALL, 0, S::PLUS_INT, &[0, 1]),
+        ];
+        unsafe { bind(&[field], &nodes, &[2], false, &dag()) }.unwrap()
+    }
+
+    /// A Projection keeps an earlier result for the rows it hands on itself:
+    /// after a Selection those are gathered, and ahead of an error a prefix.
+    #[test]
+    fn a_projection_keeps_earlier_results_for_its_own_rows() {
+        let field = bigint(0);
+        let predicate = [node(field, COLUMN, 0, S::UNSPECIFIED, &[])];
+        let filter = unsafe { bind(&[field], &predicate, &[0], true, &dag()) }.unwrap();
+        let plan = plus_one();
+        let member = |plan, inputs, carried| {
+            stream::Member::Expression(stream::PlannedPipe {
+                plan,
+                budget: None,
+                inputs,
+                carried,
+            })
+        };
+        let flags = [1_i64, 0, 1, 1, 1];
+        let first = [10_i64, 20, 30, 40, 50];
+        let second = [1_i64, i64::MAX, 3, i64::MAX, 5];
+        let columns = [
+            crate::arrays::testing::bigints(&flags, None),
+            crate::arrays::testing::bigints(&first, None),
+            crate::arrays::testing::bigints(&second, None),
+        ];
+        for (limit, rows, code) in [(2, 2, None), (3, 2, Some(1690))] {
+            let (output, conditions, failure) = stream::execute_fragment_written(
+                &[
+                    member(&filter, &[0], &[]),
+                    // Keeps `second`, which only the next member reads.
+                    member(&plan, &[1], &[2]),
+                    member(&plan, &[0], &[1]),
+                    stream::Member::Limit(limit),
+                ],
+                &columns,
+                flags.len(),
+            );
+            assert_eq!(failure.is_some(), code.is_some());
+            assert_eq!(conditions.first().map(|&(_, code, ..)| code), code);
+            assert_eq!(
+                output,
+                [
+                    (0, written(&[Some(11), Some(31)][..rows])),
+                    (0, written(&[Some(2), Some(4)][..rows])),
+                ]
+            );
+        }
+    }
+
+    /// The host asks for no column it has: a Selection reports the rows it
+    /// kept, by position in the host's block.
+    #[test]
+    fn a_selection_reports_the_rows_it_kept() {
+        let field = bigint(0);
+        let predicate = [node(field, COLUMN, 0, S::UNSPECIFIED, &[])];
+        let filter = unsafe { bind(&[field], &predicate, &[0], true, &dag()) }.unwrap();
+        let members = [
+            stream::Member::Expression(stream::PlannedPipe::over_whole_page(&filter)),
+            stream::Member::Limit(3),
+        ];
+        for (flags, kept) in [
+            (&[1_i64, 1, 1][..], vec![0, 1, 2]),
+            (&[0, 0, 5, 5, 0], vec![2, 3]),
+            (&[1, 0, 1, 0, 1, 1], vec![0, 2, 4]),
+            (&[0, 0], vec![]),
+        ] {
+            let columns = [crate::arrays::testing::bigints(flags, None)];
+            let rows = stream::kept_rows(&members, &columns, flags.len()).unwrap();
+            assert_eq!(rows, kept, "{flags:?}");
+        }
+    }
+
+    /// Slots come from the host, so a wrong one is refused before a run.
+    #[test]
+    fn slots_outside_the_page_are_refused() {
+        let plan = plus_one();
+        for (inputs, carried) in [
+            (&[1][..], &[][..]),
+            (&[0], &[1]),
+            (&[], &[]),
+            (&[0, 0], &[]),
+        ] {
+            let member = stream::Member::Expression(stream::PlannedPipe {
+                plan: &plan,
+                budget: None,
+                inputs,
+                carried,
+            });
+            let failure = Composition::new(1, &[member]).err().unwrap();
+            assert_eq!(failure.origin, b"tiforth_protocol\0");
+        }
+        let member = stream::Member::Expression(stream::PlannedPipe::over_whole_page(&plan));
+        let unread = Composition::new(2, &[member]).unwrap();
+        assert_eq!(unread.import().err().unwrap().origin, b"tiforth_protocol\0");
     }
 
     #[test]

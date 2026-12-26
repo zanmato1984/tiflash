@@ -11,14 +11,18 @@ use arrow_schema::{DataType, Field, Schema, SchemaRef};
 use broken_pipeline::{OpOutput, PipeOperator, SharedPipeOp, TaskContext};
 use tiforth_functions::scalar::{ConditionLevel, KernelError};
 use tiforth_memory::{HostMemory, ScalarLayout, SiteId};
-use tiforth_operator::expression_program::ProgramError;
+use tiforth_operator::{batch_rows::materialized, expression_program::ProgramError};
 use tiforth_types::{
     DecimalIntermediateLayout, IntegerStorage, IntegerWord, SqlKind, SqlType,
     record_batch_with_source_validity, statement::RenderedCondition, with_integer_storage,
 };
 
 use super::{Batch, BoundCount, Error, NativeInput, Types};
-use crate::{arrays::pack_decimal_intermediate, bound, native_error::slice};
+use crate::{
+    arrays::pack_decimal_intermediate,
+    bound::{self, Composition, HostField, PageColumn},
+    native_error::slice,
+};
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -69,6 +73,10 @@ impl Observer {
 pub struct NativeCountPrefix {
     pipes: *const bound::FragmentPipe,
     pipe_count: usize,
+    /// The columns of the host's pages, which the expressions or the
+    /// aggregate read.
+    input_width: usize,
+    /// The column of the last expression's page for each aggregate input.
     slots: *const usize,
     width: usize,
     observer: Observer,
@@ -78,7 +86,9 @@ pub struct NativeCountPrefix {
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn scheduled_count_prefix_matches(
     count: &BoundCount,
-    output: &bound::FragmentPipe,
+    pipes: *const bound::FragmentPipe,
+    pipe_count: usize,
+    input_width: usize,
     slots: *const usize,
     width: usize,
 ) -> bool {
@@ -86,10 +96,13 @@ pub unsafe extern "C" fn scheduled_count_prefix_matches(
         let Ok(slots) = (unsafe { slice(slots, width) }) else {
             return false;
         };
-        let Ok(output) = (unsafe { bound::prefix_output_schema(output) }) else {
+        let Ok(pipes) = (unsafe { slice(pipes, pipe_count) }) else {
             return false;
         };
-        prefix_columns(&output, &count.schema, slots).is_ok()
+        let Ok(mut prefix) = (unsafe { bound::prefix(pipes, input_width) }) else {
+            return false;
+        };
+        prefix_columns(&mut prefix.composition, &count.schema, &count.fsp, slots).is_ok()
     }))
     .unwrap_or(false)
 }
@@ -102,30 +115,26 @@ impl NativeCountPrefix {
     ) -> Result<Vec<SharedPipeOp<Types>>, Error> {
         let pipes = unsafe { slice(self.pipes, self.pipe_count)? };
         let slots = unsafe { slice(self.slots, self.width)? };
-        let last = pipes
-            .last()
-            .ok_or(Error::InvalidInput("empty aggregate input prefix"))?;
-        let output = unsafe { bound::prefix_output_schema(last) }
-            .map_err(|failure| Error::Transport(failure.to_string()))?;
-        let columns = prefix_columns(&output, &input.schema, slots)?;
+        let transport = |failure: bound::Failure| Error::Transport(failure.to_string());
+        let mut prefix = unsafe { bound::prefix(pipes, self.input_width) }.map_err(transport)?;
+        let columns = prefix_columns(&mut prefix.composition, &input.schema, &input.fsp, slots)?;
+        let (schema, fsp) = prefix.composition.import().map_err(transport)?;
         let observer = self.observer;
-        let mut prefix = unsafe {
-            bound::input_prefix::<Types>(
-                pipes,
-                input.memory.clone(),
-                lanes,
-                move |level, condition| observer.report(level, condition),
-                move |lane, call| observer.called(lane, call),
-            )
-        }
-        .map_err(|failure| Error::Transport(failure.to_string()))?;
-        prefix.pipes.push(Arc::new(AggregateInput {
-            schema: std::mem::replace(&mut input.schema, prefix.schema),
+        let mut pipes = bound::input_prefix::<Types>(
+            &prefix,
+            input.memory.clone(),
+            lanes,
+            move |level, condition| observer.report(level, condition),
+            move |lane, call| observer.called(lane, call),
+        )
+        .map_err(transport)?;
+        pipes.push(Arc::new(AggregateInput {
+            schema: std::mem::replace(&mut input.schema, schema),
             columns,
             memory: input.memory.clone(),
         }));
-        input.fsp = prefix.fsp;
-        Ok(prefix.pipes)
+        input.fsp = fsp.into();
+        Ok(pipes)
     }
 }
 
@@ -259,24 +268,42 @@ fn widen_boolean<T: IntegerWord>(
     )))
 }
 
+/// How each aggregate input is read from the expressions' last page. A host
+/// column that only the aggregate reads is imported as the aggregate declares
+/// it, as without the expressions.
 fn prefix_columns(
-    output: &Schema,
+    composition: &mut Composition<'_>,
     aggregate: &Schema,
+    fsp: &[u8],
     slots: &[usize],
 ) -> Result<Box<[(usize, Carrier)]>, Error> {
-    if slots.len() != aggregate.fields().len() {
+    if slots.len() != aggregate.fields().len() || slots.len() != fsp.len() {
         return Err(Error::InvalidInput("wrong aggregate prefix width"));
     }
+    let incompatible = || Error::InvalidInput("incompatible aggregate prefix carrier");
     slots
         .iter()
-        .zip(aggregate.fields())
-        .map(|(&slot, expected)| {
-            output
-                .fields()
-                .get(slot)
-                .and_then(|field| Carrier::plan(field, expected))
+        .zip(aggregate.fields().iter().zip(fsp))
+        .map(|(&slot, (expected, &fsp))| {
+            let carrier = match *composition.page.get(slot).ok_or_else(incompatible)? {
+                PageColumn::Host(host) => match &composition.hosts[host] {
+                    Some(read) => Carrier::plan(&read.field, expected),
+                    None => {
+                        composition.hosts[host] = Some(HostField {
+                            field: expected.clone(),
+                            fsp,
+                        });
+                        Some(Carrier::Shared)
+                    }
+                },
+                PageColumn::Result(plan, index) => {
+                    let results = plan.result_schema().map_err(|_| incompatible())?;
+                    Carrier::plan(results.field(index), expected)
+                }
+            };
+            carrier
                 .map(|carrier| (slot, carrier))
-                .ok_or(Error::InvalidInput("incompatible aggregate prefix carrier"))
+                .ok_or_else(incompatible)
         })
         .collect()
 }
@@ -300,7 +327,15 @@ impl PipeOperator<Types> for AggregateInput {
         _: usize,
         input: Option<Batch>,
     ) -> Result<OpOutput<Batch>, Error> {
-        let input = input.ok_or(Error::InvalidState("missing aggregate prefix page"))?;
+        let mut input = input.ok_or(Error::InvalidState("missing aggregate prefix page"))?;
+        // Convert only the rows the aggregate reads.
+        if self
+            .columns
+            .iter()
+            .any(|(_, carrier)| !matches!(carrier, Carrier::Shared))
+        {
+            input = materialized(input, &self.memory)?;
+        }
         let page = input.page();
         let columns = self
             .columns
@@ -329,6 +364,38 @@ mod tests {
     use tiforth_types::DecimalIntermediate;
 
     use super::*;
+
+    /// The aggregate's own declaration imports a host column that no
+    /// expression reads; one that is read keeps the expression's.
+    #[test]
+    fn a_column_only_the_aggregate_reads_is_imported_as_it_declares_it() {
+        let read = Arc::new(Field::new("0", DataType::Int64, true));
+        let expected = Arc::new(Field::new("sum", DataType::UInt64, false));
+        let page = vec![PageColumn::Host(0), PageColumn::Host(1)];
+        let compose = || Composition {
+            hosts: vec![
+                Some(HostField {
+                    field: read.clone(),
+                    fsp: 0,
+                }),
+                None,
+            ],
+            page: page.clone(),
+        };
+        let aggregate = Schema::new(vec![expected.clone(), read.clone()]);
+        let mut composition = compose();
+        let columns = prefix_columns(&mut composition, &aggregate, &[3, 0], &[1, 0]).unwrap();
+        assert!(matches!(
+            &columns[..],
+            [(1, Carrier::Shared), (0, Carrier::Shared)]
+        ));
+        let (schema, fsp) = composition.import().ok().unwrap();
+        assert_eq!(schema.fields()[..], [read.clone(), expected]);
+        assert_eq!(fsp, [0, 3]);
+        // The expression reads it with another layout.
+        assert!(prefix_columns(&mut compose(), &aggregate, &[3, 0], &[0, 1]).is_err());
+        assert!(prefix_columns(&mut compose(), &aggregate, &[3, 0], &[1, 2]).is_err());
+    }
 
     #[test]
     fn boolean_prefix_keeps_the_visible_validity_bits() {

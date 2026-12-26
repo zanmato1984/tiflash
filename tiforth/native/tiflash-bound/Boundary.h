@@ -136,6 +136,8 @@ public:
     }
     // Host placement of written columns into the result Block.
     void placed(UInt64 since) { out_span += now() - since; }
+    // The host applying the kept rows to its own columns, as its Filter does.
+    void filtered(UInt64 since) { exchange.materialize_ns += now() - since; }
 
     bool round_trip_in = false, round_trip_out = false;
 

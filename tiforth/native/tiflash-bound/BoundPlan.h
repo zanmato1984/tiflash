@@ -167,10 +167,13 @@ enum class IntegerHandoff
     Converted,
 };
 IntegerHandoff integerHandoff(const DataTypePtr & native, const BoundFlashType & declared);
+// The declarations of the input columns `slots`, the ones the expressions read.
+// Nothing when TiForth cannot read one as it is declared.
 std::optional<std::vector<BoundFlashType>> resolveInputFields(
     const NamesAndTypes &,
     std::vector<std::optional<BoundFlashType>>,
-    const google::protobuf::RepeatedPtrField<tipb::Expr> &);
+    const google::protobuf::RepeatedPtrField<tipb::Expr> &,
+    std::span<const size_t> slots);
 void nativeCompute(const Context &, const String & executor_id);
 PhysicalPlanNodePtr planProjection(
     const Context &,
@@ -200,14 +203,44 @@ PhysicalPlanNodePtr planLimit(
     const tipb::Limit &,
     const PhysicalPlanNodePtr &);
 using PlanPtr = std::shared_ptr<BoundFlashPlan>;
+// Which columns of the host's block a fragment takes, and where each of its
+// pipes finds the columns of its page. A column that no expression reads stays
+// with the host, which applies the rows the fragment kept to it.
+struct FragmentColumns
+{
+    struct Slots
+    {
+        std::vector<size_t> reads, carried;
+    };
+    Names input_names;
+    std::vector<Slots> pipes;
+    std::vector<size_t> exports;
+};
+using FragmentColumnsPtr = std::shared_ptr<const FragmentColumns>;
+// Where a column of a fragment's result comes from.
+struct ResultColumn
+{
+    enum class Kind
+    {
+        Host, // the column `host` of the source's block
+        Computed, // the result `index` of the pipe `pipe`
+        RowCount, // no logical column; keeps a Block of no columns from signalling EOF
+    };
+    Kind kind;
+    String host;
+    size_t pipe = 0, index = 0;
+};
 struct ExpressionInput
 {
     PhysicalPlanNodePtr source;
-    Names input_names;
-    std::vector<BoundFlashFragmentPipe> pipes;
+    FragmentColumnsPtr columns;
+    std::vector<BoundFlashFragmentPipe> pipes; // point into `columns`
     FoldedRoutes members;
 };
-std::optional<ExpressionInput> expressionInput(const PhysicalPlanNodePtr &);
+// Whether an aggregation can take `child`, a TiForth fragment, as its input.
+bool feedsAggregation(const PhysicalPlanNodePtr & child);
+// That input, exporting the columns `slots` of the child's sample block.
+std::optional<ExpressionInput> expressionInput(const PhysicalPlanNodePtr & child, std::span<const size_t> slots);
 // An aggregation ends the fragment below it at a LIMIT: its build tasks would
 // reach the LIMIT in no order, and the LIMIT ends their input early.
 void recordSegmentCut(const Context &, const String & root_id, const PhysicalPlanNodePtr & child);
@@ -223,10 +256,10 @@ void install(
     // The executors of every pipe but the last.
     std::span<const String> folded_ids,
     std::span<const BoundFlashFragmentPipe>,
-    const Names & input_names,
+    const FragmentColumnsPtr &,
+    // The result's columns and where each comes from.
     const Block & result,
-    bool reads_columns,
-    bool carries_row_count,
+    const std::vector<ResultColumn> &,
     bool split_oversized_input,
     Observation &);
 } // namespace DB::TiForthBound
