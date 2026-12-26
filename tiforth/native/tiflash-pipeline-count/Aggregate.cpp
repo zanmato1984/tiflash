@@ -23,7 +23,6 @@
 #include <algorithm>
 #include <limits>
 #include <map>
-#include <new>
 #include <sstream>
 #include <tuple>
 #include <unordered_set>
@@ -32,9 +31,11 @@
 #include "../tiflash-bound/BoundDiagnostic.h"
 #include "../tiflash-bound/BoundPlan.h"
 #include "../tiflash-bound/DagSettings.h"
+#include "../tiflash-bound/FoldedProfile.h"
 #include "../tiflash-bound/NativeBlock.h"
 #include "../tiflash-bound/RouteLog.h"
 #include "../tiflash/BridgeFailure.h"
+#include "../tiflash/QueryAllocator.h"
 #include "../tiflash/RetainedTrackerChain.h"
 #include "State.h"
 
@@ -118,24 +119,13 @@ int allocate(
 #endif
     try
     {
-        require(charge <= static_cast<size_t>(std::numeric_limits<Int64>::max()), "invalid native charge");
-        TemporarilyDisableMemoryTracker tls;
 #ifdef TIFORTH_COUNT_GTEST_ACCOUNT
         {
             std::lock_guard lock(grants.product_sites_mutex);
             grants.product_sites.try_emplace({version, site});
         }
 #endif
-        origin.tracker->alloc(static_cast<Int64>(charge));
-        try
-        {
-            *out = bytes ? Allocator<false>().alloc(bytes, align) : reinterpret_cast<void *>(align);
-        }
-        catch (...)
-        {
-            origin.tracker->free(charge);
-            throw;
-        }
+        *out = TiForthBridge::QueryAllocator::allocate(*origin.tracker, bytes, align, charge);
 #ifdef TIFORTH_COUNT_GTEST_ACCOUNT
         grants.grants.fetch_add(1, std::memory_order_relaxed);
         grants.live_grant_bytes.fetch_add(charge, std::memory_order_relaxed);
@@ -182,10 +172,7 @@ void release(
     [[maybe_unused]] uint16_t site) noexcept
 {
     auto & origin = *static_cast<Origin *>(ptr);
-    TemporarilyDisableMemoryTracker tls;
-    if (bytes)
-        Allocator<false>().free(data, bytes);
-    origin.tracker->free(charge);
+    TiForthBridge::QueryAllocator::release(*origin.tracker, data, bytes, charge);
 #ifdef TIFORTH_COUNT_GTEST_ACCOUNT
     auto & grants = origin.grantAudit();
     grants.releases.fetch_add(1, std::memory_order_relaxed);
@@ -338,68 +325,22 @@ public:
 };
 
 #ifdef TIFORTH_SERVER_ADAPTER
-enum class CountWorker
-{
-    Build,
-    Merge,
-    Result
-};
-
-// This identifies the worker making a grant. The allocation retains that
-// identity when another worker or the query teardown releases it.
-thread_local size_t count_worker = 0;
-
-class CountWorkerScope
-{
-public:
-    CountWorkerScope(size_t lanes, CountWorker phase, size_t lane)
-        : previous(std::exchange(count_worker, 1 + lanes * static_cast<size_t>(phase) + lane))
-    {}
-    ~CountWorkerScope() { count_worker = previous; }
-    CountWorkerScope(const CountWorkerScope &) = delete;
-    CountWorkerScope & operator=(const CountWorkerScope &) = delete;
-
-private:
-    const size_t previous;
-};
-
 struct ParallelCountOrigin
 {
-    struct Charge
-    {
-        std::atomic<size_t> granted = 0;
-        std::atomic<size_t> refunded = 0;
-    };
-
-    ParallelCountOrigin(PipelineExecutorContext & exec_, const Context & ctx_, const LoggerPtr & log_, size_t lanes_)
+    ParallelCountOrigin(PipelineExecutorContext & exec_, const Context & ctx_)
         : tracker(exec_.getMemoryTracker())
         , exec(exec_)
         , ctx(ctx_)
-        , log(log_)
-        , lanes(lanes_)
-        , charges(std::make_unique<Charge[]>(1 + 3 * lanes))
     {}
 
     MemoryTrackerPtr tracker;
     const PipelineExecutorContext & exec;
     const Context & ctx;
-    const LoggerPtr log;
-    const size_t lanes;
-    std::unique_ptr<Charge[]> charges;
+    // The input expressions of each build lane.
+    std::vector<TiForthBound::FoldedProfile> expressions;
     std::mutex error_mutex;
     std::exception_ptr error;
 };
-
-struct CountGrant
-{
-    size_t worker;
-    size_t prefix;
-};
-
-size_t grantPrefix(size_t alignment)
-{
-    return std::max(alignment, sizeof(CountGrant));
-}
 
 int allocateParallel(
     void * ptr,
@@ -413,30 +354,7 @@ int allocateParallel(
     auto & origin = **static_cast<std::shared_ptr<ParallelCountOrigin> *>(ptr);
     try
     {
-        const auto prefix = grantPrefix(alignment);
-        require(count_worker <= 3 * origin.lanes, "invalid COUNT memory worker");
-        require(
-            prefix <= std::numeric_limits<size_t>::max() - bytes
-                && charge <= static_cast<size_t>(std::numeric_limits<Int64>::max())
-                && prefix <= static_cast<size_t>(std::numeric_limits<Int64>::max()) - charge,
-            "invalid parallel COUNT allocation");
-        TemporarilyDisableMemoryTracker tls;
-        const auto charged = static_cast<Int64>(charge + prefix);
-        origin.tracker->alloc(charged);
-        try
-        {
-            auto * base = static_cast<char *>(
-                Allocator<false>().alloc(bytes + prefix, std::max(alignment, alignof(CountGrant))));
-            auto * data = base + prefix;
-            new (data - sizeof(CountGrant)) CountGrant{count_worker, prefix};
-            *out = data;
-        }
-        catch (...)
-        {
-            origin.tracker->free(charged);
-            throw;
-        }
-        origin.charges[count_worker].granted.fetch_add(charged, std::memory_order_relaxed);
+        *out = TiForthBridge::QueryAllocator::allocate(*origin.tracker, bytes, alignment, charge);
         return 0;
     }
     catch (...)
@@ -471,42 +389,12 @@ void releaseParallel(
     uint16_t) noexcept
 {
     auto & origin = **static_cast<std::shared_ptr<ParallelCountOrigin> *>(ptr);
-    auto * payload = static_cast<char *>(data);
-    const auto grant = *reinterpret_cast<const CountGrant *>(payload - sizeof(CountGrant));
-    auto * base = payload - grant.prefix;
-    TemporarilyDisableMemoryTracker tls;
-    Allocator<false>().free(base, bytes + grant.prefix);
-    const auto charged = static_cast<Int64>(charge + grant.prefix);
-    origin.tracker->free(charged);
-    origin.charges[grant.worker].refunded.fetch_add(charged, std::memory_order_relaxed);
+    TiForthBridge::QueryAllocator::release(*origin.tracker, data, bytes, charge);
 }
 
 bool cancelledParallel(void * ptr) noexcept
 {
     return (*static_cast<std::shared_ptr<ParallelCountOrigin> *>(ptr))->exec.isCancelled();
-}
-
-void releaseParallelOrigin(void * ptr) noexcept
-{
-    std::unique_ptr<ParallelCountOrigin> origin(static_cast<ParallelCountOrigin *>(ptr));
-    static constexpr const char * phases[] = {"build", "merge", "result"};
-    try
-    {
-        for (size_t worker = 1; worker < 1 + 3 * origin->lanes; ++worker)
-        {
-            const auto granted = origin->charges[worker].granted.load(std::memory_order_relaxed);
-            if (granted)
-                LOG_TRACE(
-                    origin->log,
-                    "TiForth COUNT memory phase={} lane={} granted={} refunded={}",
-                    phases[(worker - 1) / origin->lanes],
-                    (worker - 1) % origin->lanes,
-                    granted,
-                    origin->charges[worker].refunded.load(std::memory_order_relaxed));
-        }
-    }
-    catch (...)
-    {}
 }
 
 void dropParallelHandle(void * ptr) noexcept
@@ -555,6 +443,11 @@ int reportParallelCondition(
     }
 }
 
+void calledParallelExpression(void * state, size_t lane, BoundFlashPipeCall call) noexcept
+{
+    static_cast<ParallelCountOrigin *>(state)->expressions[lane].add(call);
+}
+
 // As failBridge, for a multi-lane fragment.
 [[noreturn]] void failParallel(
     const Run & run, int status, const char * phase, const std::optional<std::string> & reason)
@@ -600,10 +493,15 @@ public:
 
     String getName() const override { return "TiForthCountBuildSinkOp"; }
     void operatePrefixImpl() override { recordOpen(log); }
+    void operateSuffixImpl() override
+    {
+        const auto & origin = *static_cast<const ParallelCountOrigin *>(run.parallel_origin);
+        if (!origin.expressions.empty())
+            origin.expressions[lane].excludeFrom(profile_info);
+    }
 
     OperatorStatus writeImpl(Block && block) override
     {
-        const CountWorkerScope worker(run.parallel_inputs, CountWorker::Build, lane);
         const TiForthBound::BoundaryLane::Call call(boundary.get());
         if (!block)
         {
@@ -649,7 +547,6 @@ protected:
     {
         // Build and convergence record the original aggregation's route.
         // The merge task is a phase of that same fragment.
-        const CountWorkerScope worker(run.parallel_inputs, CountWorker::Merge, partition);
         checkParallel(run, scheduled_count_parallel_merge(run.parallel_fragment.get(), partition), "merge");
         return ExecTaskStatus::FINISHED;
     }
@@ -705,7 +602,8 @@ ColumnPtr materialize(const BoundFlashOutput & input, const DataTypePtr & type, 
     auto result = type->createColumn();
     // Grouping keys arrive at their declared width and COUNT values as 64-bit
     // words. Both are copied into the native ColumnVector in bulk, nulls included.
-    if (TiForthBound::appendIntegers(input, *result, rows))
+    if (TiForthBound::appendIntegers(input, *result, rows)
+        || TiForthBound::appendDecimals(input, type, *result, rows))
         return result;
     const bool unsigned_type = removeNullable(type)->isUnsignedInteger();
     const auto valid = [&](size_t row) {
@@ -722,11 +620,6 @@ ColumnPtr materialize(const BoundFlashOutput & input, const DataTypePtr & type, 
         {
             if (unsigned_type && value->getType() == Field::Types::Int64)
                 value = Field(static_cast<UInt64>(value->get<Int64>()));
-            result->insert(*value);
-            continue;
-        }
-        if (auto value = TiForthBound::decimalField(input, type, row))
-        {
             result->insert(*value);
             continue;
         }
@@ -775,7 +668,6 @@ public:
         const TiForthBound::BoundaryLane::Call call(boundary.get());
         CountPage page{};
         page.boundary = boundary ? boundary->bridge() : nullptr;
-        const CountWorkerScope worker(run.parallel_inputs, CountWorker::Result, lane);
         const int status = scheduled_count_parallel_read(run.parallel_fragment.get(), lane, &page);
         if (status == 3)
             return OperatorStatus::HAS_OUTPUT;
@@ -1695,7 +1587,6 @@ struct PreparedCount
     struct Prefix
     {
         TiForthBound::ExpressionInput expressions;
-        ColumnNumbers slots;
         Block aggregate_input;
     };
     const CountExecution execution;
@@ -1728,8 +1619,7 @@ std::optional<PreparedCount::Prefix> preparePrefix(
     };
     if (!std::all_of(actions->getActions().begin(), actions->getActions().end(), position_only))
         return {};
-    auto expressions = TiForthBound::expressionInput(child);
-    if (!expressions)
+    if (!TiForthBound::feedsAggregation(child))
         return {};
 
     // Run only column aliases on distinct empty carriers to recover their
@@ -1753,10 +1643,20 @@ std::optional<PreparedCount::Prefix> preparePrefix(
             return {};
         slots.push_back(found->second);
     }
-    if (!scheduled_count_prefix_matches(bound, &expressions->pipes.back(), slots.data(), slots.size()))
+    auto expressions = TiForthBound::expressionInput(child, slots);
+    if (!expressions)
+        return {};
+    const auto & exports = expressions->columns->exports;
+    if (!scheduled_count_prefix_matches(
+            bound,
+            expressions->pipes.data(),
+            expressions->pipes.size(),
+            expressions->columns->input_names.size(),
+            exports.data(),
+            exports.size()))
         return {};
 
-    return PreparedCount::Prefix{std::move(*expressions), std::move(slots), actions->getSampleBlock()};
+    return PreparedCount::Prefix{std::move(*expressions), actions->getSampleBlock()};
 }
 } // namespace
 
@@ -1838,6 +1738,8 @@ std::shared_ptr<const PreparedCount> prepareAggregate(
             plan->prefix = preparePrefix(plan->bound.get(), *plan->descriptor, child, before_aggregate);
             if (plan->prefix)
                 TiForthBound::recordFoldedInput(ctx, executor_id, plan->prefix->expressions.members);
+            else
+                TiForthBound::recordSegmentCut(ctx, executor_id, child);
         }
     }
     catch (const BindingDecline & decline)
@@ -2014,9 +1916,7 @@ bool installBuild(
 #ifdef TIFORTH_SERVER_ADAPTER
     if (parallel)
     {
-        parallel_origin = std::shared_ptr<ParallelCountOrigin>(
-            new ParallelCountOrigin(exec, ctx, log, build_lanes),
-            releaseParallelOrigin);
+        parallel_origin = std::make_shared<ParallelCountOrigin>(exec, ctx);
         // Keep an owner in C++ through initialization so a Rust bind error
         // can still propagate the originating tracker exception.
         auto * owner = new std::shared_ptr<ParallelCountOrigin>(parallel_origin);
@@ -2028,10 +1928,15 @@ bool installBuild(
                 NativeCountPrefix{
                     input.expressions.pipes.data(),
                     input.expressions.pipes.size(),
-                    input.slots.data(),
-                    input.slots.size(),
-                    {parallel_origin.get(), reportParallelCondition},
+                    input.expressions.columns->input_names.size(),
+                    input.expressions.columns->exports.data(),
+                    input.expressions.columns->exports.size(),
+                    {parallel_origin.get(), reportParallelCondition, calledParallelExpression},
                 });
+            const auto & members = input.expressions.members;
+            parallel_origin->expressions.reserve(build_lanes);
+            for (size_t lane = 0; lane < build_lanes; ++lane)
+                parallel_origin->expressions.emplace_back(members.size());
         }
         ParallelCountFragment * started = nullptr;
         status = scheduled_count_parallel_open(
@@ -2073,7 +1978,7 @@ bool installBuild(
     if (projected_key)
         run->input_names[plan.groups.front()] = group.getCurrentHeader().getByPosition(*projected_key).name;
     if (prepared->prefix)
-        run->input_names = prepared->prefix->expressions.input_names;
+        run->input_names = prepared->prefix->expressions.columns->input_names;
 #ifdef TIFORTH_SERVER_ADAPTER
     if (parallel)
     {
@@ -2083,6 +1988,16 @@ bool installBuild(
         run->parallel_outputs = parallel_outputs;
         if (status != 0)
             failParallel(*run, status, "initialization", failure);
+        if (prepared->prefix)
+        {
+            Names ids;
+            for (const auto & [id, op] : prepared->prefix->expressions.members)
+                ids.push_back(id);
+            std::vector<const TiForthBound::FoldedProfile *> profiles;
+            for (const auto & profile : parallel_origin->expressions)
+                profiles.push_back(&profile);
+            TiForthBound::FoldedProfile::publish(*ctx.getDAGContext(), ids, profiles);
+        }
         require(run->parallel_fragment && run->parallel_outputs, "missing multi-lane HashAgg");
         run->route = Route::Selected;
         run->aggregate = aggregate;

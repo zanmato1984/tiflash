@@ -289,6 +289,8 @@ void MockStorage::buildExecFromDeltaMerge(
             context,
             context.getSettingsRef().max_block_size,
             concurrency);
+        if (!filter_conditions->runsInScan())
+            return;
         auto log = Logger::get("test for late materialization");
         auto input_header = group_builder.getCurrentHeader();
         group_builder.transform([&](auto & builder) {

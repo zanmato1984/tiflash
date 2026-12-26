@@ -27,12 +27,6 @@ struct Failure
     BoundFlashMessage receiver();
     void check(bool success) const;
 };
-struct ParentLimit
-{
-    explicit ParentLimit(UInt64 rows) : remaining(rows) {}
-    UInt64 remaining;
-    std::mutex mutex;
-};
 using RouteChildren = std::map<String, Names>;
 using FoldedRoutes = std::vector<std::pair<String, String>>;
 struct Observation
@@ -53,7 +47,9 @@ struct Observation
     // once the plan is built. Per-lane operators share these edges.
     RouteChildren route_children;
     std::map<String, FoldedRoutes> folded_routes;
-    std::map<String, std::pair<String, UInt64>> parent_limits;
+    // Why a TiForth root does not take the fragment below it as its input
+    // (tests/host-parity/routes.md, segment cuts).
+    std::map<String, String> segment_cuts;
     std::map<String, BoundFlashWarningBudget> warning_budgets;
     std::mutex stages_mutex;
     void recordStage(const String & id, Stage delta)
@@ -171,10 +167,13 @@ enum class IntegerHandoff
     Converted,
 };
 IntegerHandoff integerHandoff(const DataTypePtr & native, const BoundFlashType & declared);
+// The declarations of the input columns `slots`, the ones the expressions read.
+// Nothing when TiForth cannot read one as it is declared.
 std::optional<std::vector<BoundFlashType>> resolveInputFields(
     const NamesAndTypes &,
     std::vector<std::optional<BoundFlashType>>,
-    const google::protobuf::RepeatedPtrField<tipb::Expr> &);
+    const google::protobuf::RepeatedPtrField<tipb::Expr> &,
+    std::span<const size_t> slots);
 void nativeCompute(const Context &, const String & executor_id);
 PhysicalPlanNodePtr planProjection(
     const Context &,
@@ -188,16 +187,64 @@ PhysicalPlanNodePtr planFilter(
     const String &,
     const tipb::Selection &,
     const PhysicalPlanNodePtr &);
-void limitChild(const PhysicalPlanNodePtr &, const String & parent_id, UInt64 rows);
+// The Filter whose conditions `scan` has taken. When TiForth runs it, it is a
+// member of the fragment above the scan, and the scan no longer evaluates it.
+// Otherwise returns `scan`, which does.
+PhysicalPlanNodePtr planScanFilter(
+    const Context &,
+    const String &,
+    const String &,
+    const tipb::Selection &,
+    const PhysicalPlanNodePtr & scan);
+PhysicalPlanNodePtr planLimit(
+    const Context &,
+    const String &,
+    const String &,
+    const tipb::Limit &,
+    const PhysicalPlanNodePtr &);
 using PlanPtr = std::shared_ptr<BoundFlashPlan>;
+// Which columns of the host's block a fragment takes, and where each of its
+// pipes finds the columns of its page. A column that no expression reads stays
+// with the host, which applies the rows the fragment kept to it.
+struct FragmentColumns
+{
+    struct Slots
+    {
+        std::vector<size_t> reads, carried;
+    };
+    Names input_names;
+    std::vector<Slots> pipes;
+    std::vector<size_t> exports;
+};
+using FragmentColumnsPtr = std::shared_ptr<const FragmentColumns>;
+// Where a column of a fragment's result comes from.
+struct ResultColumn
+{
+    enum class Kind
+    {
+        Host, // the column `host` of the source's block
+        Computed, // the result `index` of the pipe `pipe`
+        RowCount, // no logical column; keeps a Block of no columns from signalling EOF
+    };
+    Kind kind;
+    String host;
+    size_t pipe = 0, index = 0;
+};
 struct ExpressionInput
 {
     PhysicalPlanNodePtr source;
-    Names input_names;
-    std::vector<BoundFlashFragmentPipe> pipes;
+    FragmentColumnsPtr columns;
+    std::vector<BoundFlashFragmentPipe> pipes; // point into `columns`
     FoldedRoutes members;
 };
-std::optional<ExpressionInput> expressionInput(const PhysicalPlanNodePtr &);
+// Whether an aggregation can take `child`, a TiForth fragment, as its input.
+bool feedsAggregation(const PhysicalPlanNodePtr & child);
+// That input, exporting the columns `slots` of the child's sample block.
+std::optional<ExpressionInput> expressionInput(const PhysicalPlanNodePtr & child, std::span<const size_t> slots);
+// An aggregation ends the fragment below it at a LIMIT: its build tasks would
+// reach the LIMIT in no order, and the LIMIT ends their input early.
+void recordSegmentCut(const Context &, const String & root_id, const PhysicalPlanNodePtr & child);
+String segmentCut(const Context &, const String & root_id);
 void recordExecutionFailure(const Context &, const Failure &);
 void recordFoldedInput(const Context &, const String & root_id, const FoldedRoutes &);
 void install(
@@ -206,11 +253,13 @@ void install(
     Context &,
     const String &,
     const String & executor_id,
+    // The executors of every pipe but the last.
+    std::span<const String> folded_ids,
     std::span<const BoundFlashFragmentPipe>,
-    const Names & input_names,
+    const FragmentColumnsPtr &,
+    // The result's columns and where each comes from.
     const Block & result,
-    bool carries_row_count,
+    const std::vector<ResultColumn> &,
     bool split_oversized_input,
-    const std::shared_ptr<ParentLimit> &,
     Observation &);
 } // namespace DB::TiForthBound

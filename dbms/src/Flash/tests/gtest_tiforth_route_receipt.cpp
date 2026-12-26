@@ -17,8 +17,16 @@
 // clang-format off
 #include "../../../../tiforth/native/tiflash-bound/BoundDiagnostic.h"
 #include "../../../../tiforth/native/tiflash-bound/BoundPlan.h"
+#include "../../../../tiforth/native/tiflash-bound/NativeBlock.h"
+#include "../../../../tiforth/native/tiflash/QueryAllocator.h"
 // clang-format on
 
+#include <Common/MemoryTrackerSetter.h>
+#include <Common/TiFlashException.h>
+#include <Flash/Executor/PipelineExecutorContext.h>
+#include <Flash/Pipeline/Exec/PipelineExecBuilder.h>
+#include <Flash/Planner/PhysicalPlan.h>
+#include <Flash/Planner/PhysicalPlanVisitor.h>
 #include <Interpreters/Context.h>
 #include <Poco/JSON/Array.h>
 #include <Poco/JSON/Object.h>
@@ -31,6 +39,7 @@
 #include <ext/scope_guard.h>
 #include <limits>
 #include <map>
+#include <numeric>
 #include <optional>
 #include <string_view>
 #include <tuple>
@@ -46,6 +55,81 @@ UInt64 tick()
     static std::atomic<UInt64> now{0};
     return now += 1000;
 }
+
+class CollectingSinkOp : public SinkOp
+{
+public:
+    CollectingSinkOp(PipelineExecutorContext & exec, Blocks & blocks_)
+        : SinkOp(exec, "")
+        , blocks(blocks_)
+    {}
+    String getName() const override { return "CollectingSinkOp"; }
+
+protected:
+    OperatorStatus writeImpl(Block && block) override
+    {
+        if (!block)
+            return OperatorStatus::FINISHED;
+        blocks.push_back(std::move(block));
+        return OperatorStatus::NEED_INPUT;
+    }
+
+private:
+    Blocks & blocks;
+};
+
+// The Pipeline lanes of one TiForth execution, which the test steps one at a
+// time: the order in which lanes reach a shared LIMIT is the test's.
+class SteppedLanes
+{
+public:
+    SteppedLanes(Context & ctx, MockStorage * storage, tipb::DAGRequest & request, size_t concurrency)
+        : dag(request, "stepped_lanes", concurrency)
+        , exec("", "stepped_lanes", MemoryTracker::create(), &dag)
+        , blocks(concurrency)
+    {
+        TiFlashTestEnv::setUpTestContext(ctx, &dag, storage, TestType::EXECUTOR_TEST);
+        dag.switchToPipelineMode();
+        dag.tiforth = {.enabled = true, .route_receipt = true};
+        registration.emplace(ctx, observation, true);
+        PhysicalPlan plan(ctx, "stepped_lanes");
+        plan.build(&request);
+        const auto root = plan.outputAndOptimize();
+        PipelineExecGroupBuilder group;
+        PhysicalPlanVisitor::visitPostOrder(root, [&](const PhysicalPlanNodePtr & node) {
+            node->buildPipelineExecGroup(exec, group, ctx, concurrency);
+        });
+        RUNTIME_CHECK(group.concurrency() == concurrency, group.concurrency());
+        for (size_t lane = 0; lane < concurrency; ++lane)
+            group.getCurBuilder(lane).setSinkOp(std::make_unique<CollectingSinkOp>(exec, blocks[lane]));
+        lanes = group.build(false);
+        for (auto & lane : lanes)
+            lane->executePrefix();
+    }
+
+    // Reads at most one block from the lane's source.
+    OperatorStatus step(size_t lane) { return lanes[lane]->execute(); }
+    void drain(size_t lane)
+    {
+        while (step(lane) != OperatorStatus::FINISHED) {}
+    }
+    std::vector<Int64> rows(size_t lane) const
+    {
+        std::vector<Int64> values;
+        for (const auto & block : blocks[lane])
+            for (size_t row = 0; row < block.rows(); ++row)
+                values.push_back((*block.getByPosition(0).column)[row].get<Int64>());
+        return values;
+    }
+
+private:
+    DAGContext dag;
+    PipelineExecutorContext exec;
+    TiForthBound::Observation observation;
+    std::optional<TiForthBound::Registration> registration;
+    std::vector<Blocks> blocks;
+    PipelineExecGroup lanes;
+};
 } // namespace
 
 // The TiForth switch costs nothing while it is off (plan.md C-1). Without a
@@ -76,6 +160,9 @@ public:
         size_t expression_binds = 0;
         size_t expression_compiles = 0;
         std::vector<String> records, boundaries, closes;
+        // What each executor reports to TiDB's EXPLAIN ANALYZE.
+        std::map<String, size_t> rows;
+        std::map<String, UInt64> times;
     };
 
     Arm runArm(const std::shared_ptr<tipb::DAGRequest> & request, bool enabled, bool receipt, size_t concurrency = 1)
@@ -87,7 +174,14 @@ public:
         TiForthBound::installReceiptProbe(&probe);
         SCOPE_EXIT({ TiForthBound::installReceiptProbe(nullptr); });
         Arm arm;
-        arm.result = executeStreams(request, concurrency);
+        DAGContext dag(*request, dag_context_ptr->log->identifier(), concurrency);
+        arm.result = executeStreams(&dag);
+        for (const auto & [id, lanes] : dag.getOperatorProfileInfosMap())
+            for (const auto & lane : lanes)
+            {
+                arm.rows[id] += lane->rows;
+                arm.times[id] += lane->execution_time;
+            }
         std::lock_guard lock(probe.mutex);
         arm.registrations = probe.registrations.load();
         arm.expression_binds = probe.expression_binds.load();
@@ -130,8 +224,12 @@ public:
                     signedCalls(expr);
                 executor = executor->mutable_projection()->mutable_child();
             }
+            else if (executor->has_limit())
+                executor = executor->mutable_limit()->mutable_child();
+            else if (executor->has_aggregation())
+                executor = executor->mutable_aggregation()->mutable_child();
             else
-                throw Exception("likeTiDB expects Selection and Projection over a table scan");
+                throw Exception("likeTiDB expects unary executors over a table scan");
         }
         for (auto & column : *executor->mutable_tbl_scan()->mutable_columns())
             if (column.tp() == TiDB::TypeString)
@@ -155,6 +253,15 @@ public:
                 EXPECT_EQ(previous->second, std::string_view{line}) << id;
         }
         return records;
+    }
+
+    /// Every executor of the request ran in TiForth or belongs to the host. The
+    /// final projection TiFlash adds for its client stays native (F04).
+    static void expectNoNativeExecutor(const std::vector<String> & lines)
+    {
+        for (const auto & [id, record] : byPlan(lines))
+            if (!id.ends_with(":final_projection"))
+                EXPECT_NE(record->getValue<String>("engine"), "native") << id;
     }
 
     /// `projection_opens` defaults to one open per input stream. A native
@@ -483,6 +590,572 @@ try
 }
 CATCH
 
+// Two lanes of four two-row blocks share one LIMIT. A lane stops before its
+// next block once another lane has taken the last row.
+TEST_F(TiForthRouteReceiptTest, LimitStopsEveryLaneBeforeItsNextBlock)
+try
+{
+    enablePipeline(true);
+    std::vector<Int64> values(16);
+    std::iota(values.begin(), values.end(), 1);
+    context.addMockTable(
+        {"test_db", "limit_lanes"},
+        {{"a", TiDB::TP::TypeLongLong, false}},
+        {toVec<Int64>("a", values)},
+        2);
+    const UInt64 was_block_size = context.context->getSettingsRef().max_block_size;
+    SCOPE_EXIT({ context.context->setSetting("max_block_size", Field(was_block_size)); });
+    context.context->setSetting("max_block_size", Field(UInt64{2}));
+
+    const auto positive = gt(col("a"), lit(Field(Int64{0})));
+    const auto scan = [&] {
+        return context.scan("test_db", "limit_lanes");
+    };
+    const std::vector<std::shared_ptr<tipb::DAGRequest>> requests{
+        likeTiDB(scan().limit(5).build(context)),
+        likeTiDB(scan().filter(positive).limit(5).build(context)),
+        likeTiDB(scan().project({plusInt(col("a"), lit(Field(Int64{0})))}).limit(5).build(context)),
+        likeTiDB(scan().limit(5).project({plusInt(col("a"), lit(Field(Int64{0})))}).build(context)),
+        likeTiDB(scan().filter(positive).limit(5).limit(9).build(context)),
+    };
+    for (size_t index = 0; index < requests.size(); ++index)
+    {
+        SCOPED_TRACE(index);
+        TiForthBound::ReceiptProbe probe;
+        probe.clock = tick;
+        TiForthBound::installReceiptProbe(&probe);
+        SCOPE_EXIT({ TiForthBound::installReceiptProbe(nullptr); });
+        {
+            SteppedLanes lanes(*context.context, context.mockStorage(), *requests[index], 2);
+            EXPECT_EQ(lanes.step(1), OperatorStatus::NEED_INPUT);
+            lanes.drain(0);
+            EXPECT_EQ(lanes.step(1), OperatorStatus::FINISHED);
+            EXPECT_EQ(lanes.rows(0), (std::vector<Int64>{1, 2, 3}));
+            EXPECT_EQ(lanes.rows(1), (std::vector<Int64>{9, 10}));
+        }
+        std::map<UInt64, UInt64> blocks;
+        for (const auto & line : probe.boundaries)
+        {
+            const auto record = Poco::JSON::Parser().parse(line).extract<Poco::JSON::Object::Ptr>();
+            blocks[record->getValue<Poco::UInt64>("lane")] += record->getValue<Poco::UInt64>("boundary_in_blocks");
+        }
+        EXPECT_EQ(blocks, (std::map<UInt64, UInt64>{{0, 2}, {1, 1}}));
+
+        // One fragment holds every executor above the scan.
+        const auto & root = requests[index]->root_executor();
+        for (const auto & [id, record] : byPlan(probe.records))
+        {
+            const auto name = record->getValue<String>("operator");
+            if (name != "Limit" && name != "Filter" && (name != "Projection" || id.ends_with(":final_projection")))
+                continue;
+            EXPECT_EQ(record->getValue<String>("engine"), "tiforth") << id;
+            EXPECT_EQ(record->optValue<String>("folded_into", root.executor_id()), root.executor_id()) << id;
+            EXPECT_EQ(record->has("folded_into"), id != root.executor_id()) << id;
+        }
+    }
+}
+CATCH
+
+// A LIMIT that has its rows never reports the error of a later row. One row
+// short, it hands on the rows ahead of the failing one and then the error
+// (Raft #refine:#189, 708ad974). The lanes count together.
+TEST_F(TiForthRouteReceiptTest, LimitDecidesWhetherALaterRowsErrorIsReported)
+try
+{
+    enablePipeline(true);
+    context.addMockTable(
+        {"test_db", "limit_errors"},
+        {{"a", TiDB::TP::TypeLongLong, false}},
+        {toVec<Int64>("a", {1, 2, 3, std::numeric_limits<Int64>::max(), 5, 6, 7, 8})},
+        2);
+    const auto next = plusInt(col("a"), lit(Field(Int64{1})));
+    const auto scan = [&] {
+        return context.scan("test_db", "limit_errors");
+    };
+    using Rows = std::vector<Int64>;
+    const auto expect_overflow = [](SteppedLanes & lanes, size_t lane) {
+        try
+        {
+            lanes.drain(lane);
+            ADD_FAILURE() << "expected a BIGINT overflow";
+        }
+        catch (const DB::Exception & e)
+        {
+            EXPECT_EQ(e.code(), 1690) << e.message();
+        }
+    };
+    for (const bool filter : {false, true})
+    {
+        const auto shift = filter ? 0 : 1;
+        const auto limited = [&](int rows) {
+            auto input = scan();
+            if (filter)
+                input.filter(gt(next, lit(Field(Int64{0}))));
+            else
+                input.project({next});
+            return likeTiDB(input.limit(rows).build(context));
+        };
+        const Rows ahead{1 + shift, 2 + shift, 3 + shift};
+        const Rows sibling{5 + shift, 6 + shift, 7 + shift, 8 + shift};
+        for (const int rows : {3, 4})
+        {
+            SCOPED_TRACE(fmt::format("filter={} one lane, limit {}", filter, rows));
+            SteppedLanes lanes(*context.context, context.mockStorage(), *limited(rows), 1);
+            if (rows == 3)
+                lanes.drain(0);
+            else
+                expect_overflow(lanes, 0);
+            EXPECT_EQ(lanes.rows(0), ahead);
+        }
+        for (const int rows : {7, 8})
+        {
+            SCOPED_TRACE(fmt::format("filter={} two lanes, limit {}", filter, rows));
+            SteppedLanes lanes(*context.context, context.mockStorage(), *limited(rows), 2);
+            EXPECT_EQ(lanes.step(0), OperatorStatus::NEED_INPUT);
+            EXPECT_EQ(lanes.step(1), OperatorStatus::NEED_INPUT);
+            if (rows == 7)
+            {
+                lanes.drain(0);
+                lanes.drain(1);
+            }
+            else
+                expect_overflow(lanes, 0);
+            EXPECT_EQ(lanes.rows(0), ahead);
+            EXPECT_EQ(lanes.rows(1), sibling);
+        }
+    }
+    // The failing row passes the LIMIT below the Projection, so its error is
+    // reported although the LIMIT has all its rows.
+    for (const int rows : {3, 4})
+    {
+        SCOPED_TRACE(fmt::format("projection above limit {}", rows));
+        const auto request = likeTiDB(scan().limit(rows).project({next}).build(context));
+        SteppedLanes lanes(*context.context, context.mockStorage(), *request, 1);
+        if (rows == 3)
+            lanes.drain(0);
+        else
+            expect_overflow(lanes, 0);
+        EXPECT_EQ(lanes.rows(0), (Rows{2, 3, 4}));
+    }
+}
+CATCH
+
+// A fragment of LIMITs alone leaves every column with the host.
+TEST_F(TiForthRouteReceiptTest, LimitAloneKeepsTheHostsColumns)
+try
+{
+    enablePipeline(true);
+    const UInt64 was_enabled = context.context->getSettingsRef().tiforth_enabled;
+    const UInt64 was_receipt = context.context->getSettingsRef().tiforth_route_receipt;
+    SCOPE_EXIT({
+        context.context->setSetting("tiforth_enabled", Field(was_enabled));
+        context.context->setSetting("tiforth_route_receipt", Field(was_receipt));
+    });
+    for (const int rows : {0, 1, 3, 4, 9})
+    {
+        SCOPED_TRACE(rows);
+        const auto request = context.scan("test_db", "boundary").limit(rows).build(context);
+        const auto off = runArm(request, false, true);
+        const auto on = runArm(request, true, true);
+        ASSERT_COLUMNS_EQ_R(off.result, on.result);
+        const auto id = request->root_executor().executor_id();
+        EXPECT_EQ(byPlan(off.records).at(id)->getValue<String>("reason"), "switch_off");
+        const auto record = byPlan(on.records).at(id);
+        EXPECT_EQ(record->getValue<String>("engine"), "tiforth");
+        EXPECT_FALSE(record->has("reason"));
+        for (const auto & line : on.boundaries)
+        {
+            const auto stats = Poco::JSON::Parser().parse(line).extract<Poco::JSON::Object::Ptr>();
+            EXPECT_EQ(stats->getValue<Poco::UInt64>("boundary_in_borrowed_bytes"), 0U) << line;
+            EXPECT_EQ(stats->getValue<Poco::UInt64>("boundary_in_converted_bytes"), 0U) << line;
+            EXPECT_EQ(stats->getValue<Poco::UInt64>("boundary_out_bytes"), 0U) << line;
+        }
+    }
+}
+CATCH
+
+// A column that a fragment only passes on never enters TiForth. TiFlash applies
+// the rows the fragment kept to its own column, whatever its type.
+TEST_F(TiForthRouteReceiptTest, PassThroughColumnsStayWithTheHost)
+try
+{
+    enablePipeline(true);
+    const UInt64 was_enabled = context.context->getSettingsRef().tiforth_enabled;
+    const UInt64 was_receipt = context.context->getSettingsRef().tiforth_route_receipt;
+    SCOPE_EXIT({
+        context.context->setSetting("tiforth_enabled", Field(was_enabled));
+        context.context->setSetting("tiforth_route_receipt", Field(was_receipt));
+    });
+    const auto scan = [&] {
+        return context.scan("test_db", "boundary");
+    };
+    const auto above = [](Int64 value) {
+        return gt(col("a"), lit(Field(value)));
+    };
+    const auto next = plusInt(col("a"), lit(Field(Int64{1})));
+    const auto after = plusInt(col(next->getColumnName()), lit(Field(Int64{1})));
+    constexpr UInt64 a = 4 * 8, nullable_int = 8 + 1;
+    // The bytes TiForth reads of the 4 rows, and the bytes of the results it writes.
+    const std::vector<std::tuple<String, std::shared_ptr<tipb::DAGRequest>, UInt64, UInt64>> cases{
+        {"references", scan().project({col("s"), col("a")}).build(context), 0, 0},
+        {"references and a result", scan().project({col("s"), next, col("a")}).build(context), a, 4 * nullable_int},
+        {"every row", scan().filter(above(0)).build(context), a, 0},
+        {"no row", scan().filter(above(9)).build(context), a, 0},
+        {"last rows", scan().filter(above(2)).project({col("s"), next}).build(context), a, 2 * nullable_int},
+        {"scattered rows", scan().filter(Not_eq(col("a"), lit(Field(Int64{2})))).build(context), a, 0},
+        {"a kept result",
+         scan()
+             .filter(above(1))
+             .project({col("s"), next})
+             .project({after, col(next->getColumnName()), col("s")})
+             .build(context),
+         a,
+         2 * 3 * nullable_int},
+        {"a dropped result",
+         scan().filter(above(1)).project({col("s"), next}).project({col("s")}).build(context),
+         a,
+         0},
+        {"a limit", scan().filter(above(1)).project({col("s"), next}).limit(2).build(context), a, 2 * nullable_int},
+    };
+    for (const auto & [name, request, read, written] : cases)
+    {
+        SCOPED_TRACE(name);
+        likeTiDB(request);
+        const auto off = runArm(request, false, true);
+        const auto on = runArm(request, true, true);
+        ASSERT_COLUMNS_EQ_R(off.result, on.result);
+        expectNoNativeExecutor(on.records);
+        UInt64 borrowed = 0, converted = 0, results = 0;
+        for (const auto & line : on.boundaries)
+        {
+            const auto stats = Poco::JSON::Parser().parse(line).extract<Poco::JSON::Object::Ptr>();
+            borrowed += stats->getValue<Poco::UInt64>("boundary_in_borrowed_bytes");
+            converted += stats->getValue<Poco::UInt64>("boundary_in_converted_bytes");
+            results += stats->getValue<Poco::UInt64>("boundary_out_bytes");
+        }
+        EXPECT_EQ(borrowed, read);
+        EXPECT_EQ(converted, 0U);
+        EXPECT_EQ(results, written);
+    }
+}
+CATCH
+
+// GROUP BY s reads s under its collation and COUNT(s) as bytes. Both read the
+// one Arrow copy of the strings, whether or not a Filter feeds the aggregation.
+TEST_F(TiForthRouteReceiptTest, AStringReadUnderTwoCollationsIsConvertedOnce)
+try
+{
+    enablePipeline(true);
+    const UInt64 was_enabled = context.context->getSettingsRef().tiforth_enabled;
+    const UInt64 was_receipt = context.context->getSettingsRef().tiforth_route_receipt;
+    SCOPE_EXIT({
+        context.context->setSetting("tiforth_enabled", Field(was_enabled));
+        context.context->setSetting("tiforth_route_receipt", Field(was_receipt));
+    });
+    constexpr size_t rows = 4;
+    constexpr size_t width = 100;
+    std::vector<String> strings;
+    for (size_t row = 0; row < rows; ++row)
+        strings.emplace_back(width, static_cast<char>('a' + row));
+    context.addMockTable(
+        {"test_db", "strings"},
+        {{"a", TiDB::TP::TypeLongLong}, {"s", TiDB::TP::TypeString}},
+        {toVec<Int64>("a", {1, 2, 3, 4}), toVec<String>("s", strings)});
+    const auto converted = [&](bool filter, const ASTPtr & counted, Int32 collation) {
+        auto input = context.scan("test_db", "strings");
+        if (filter)
+            input.filter(gt(col("a"), lit(Field(Int64{1}))));
+        const auto request = likeTiDB(input.aggregation({Count(counted)}, {col("s")}).build(context));
+        auto & aggregation = *request->mutable_root_executor()->mutable_aggregation();
+        aggregation.mutable_group_by(0)->mutable_field_type()->set_collate(collation);
+        const auto off = runArm(request, false, true);
+        const auto on = runArm(request, true, true);
+        EXPECT_TRUE(columnsEqual(off.result, on.result, /*_restrict=*/false));
+        expectNoNativeExecutor(on.records);
+        UInt64 bytes = 0;
+        for (const auto & line : on.boundaries)
+        {
+            const auto stats = Poco::JSON::Parser().parse(line).extract<Poco::JSON::Object::Ptr>();
+            bytes += stats->getValue<Poco::UInt64>("boundary_in_converted_bytes");
+        }
+        return bytes;
+    };
+    // A key without a collator is read as bytes, once. A key with one is read
+    // under it, and as bytes by the FIRST_ROW that returns the key and by COUNT(s).
+    for (const bool filter : {false, true})
+    {
+        for (const auto * const counted : {"a", "s"})
+        {
+            SCOPED_TRACE(fmt::format("filter={} counted={}", filter, counted));
+            const auto bytes = converted(filter, col(counted), TiDB::ITiDBCollator::UTF8MB4_GENERAL_CI);
+            const auto collated = converted(filter, col(counted), -TiDB::ITiDBCollator::UTF8MB4_GENERAL_CI);
+            EXPECT_GE(bytes, rows * width);
+            EXPECT_LT(collated, bytes + rows * width);
+        }
+    }
+}
+CATCH
+
+// The build tasks of an aggregation reach a LIMIT in no order, so it runs in
+// a fragment of its own, and the aggregation's record says so.
+TEST_F(TiForthRouteReceiptTest, AggregationEndsTheFragmentAtALimit)
+try
+{
+    enablePipeline(true);
+    const UInt64 was_enabled = context.context->getSettingsRef().tiforth_enabled;
+    const UInt64 was_receipt = context.context->getSettingsRef().tiforth_route_receipt;
+    SCOPE_EXIT({
+        context.context->setSetting("tiforth_enabled", Field(was_enabled));
+        context.context->setSetting("tiforth_route_receipt", Field(was_receipt));
+    });
+    for (const bool limited : {false, true})
+    {
+        for (const size_t lanes : {1, 4})
+        {
+            SCOPED_TRACE(fmt::format("limited={} lanes={}", limited, lanes));
+            auto input = context.scan("test_db", "receipt").filter(gt(col("b"), lit(Field(Int64{4}))));
+            if (limited)
+                input.limit(2);
+            const auto request = likeTiDB(input.aggregation({Count(col("b"))}, {}).build(context));
+            const auto off = runArm(request, false, true, lanes);
+            const auto on = runArm(request, true, true, lanes);
+            ASSERT_COLUMNS_EQ_R(off.result, on.result);
+            const auto & aggregate = request->root_executor();
+            const auto & child = aggregate.aggregation().child();
+            const auto routes = byPlan(on.records);
+            const auto & root = routes.at(aggregate.executor_id());
+            EXPECT_EQ(root->getValue<String>("engine"), "tiforth");
+            EXPECT_EQ(root->optValue<String>("segment_cut", ""), limited ? "segment.chain_tasks" : "");
+            EXPECT_EQ(routes.at(child.executor_id())->getValue<String>("engine"), "tiforth");
+            EXPECT_EQ(
+                routes.at(child.executor_id())->optValue<String>("folded_into", ""),
+                limited ? "" : aggregate.executor_id());
+            if (limited)
+                EXPECT_EQ(
+                    routes.at(child.limit().child().executor_id())->getValue<String>("folded_into"),
+                    child.executor_id());
+        }
+    }
+}
+CATCH
+
+// An executor folded into a fragment has no operator of its own, and still
+// reports the rows it produced and the time it took.
+TEST_F(TiForthRouteReceiptTest, FoldedExecutorsKeepTheirStatistics)
+try
+{
+    enablePipeline(true);
+    const UInt64 was_enabled = context.context->getSettingsRef().tiforth_enabled;
+    const UInt64 was_receipt = context.context->getSettingsRef().tiforth_route_receipt;
+    SCOPE_EXIT({
+        context.context->setSetting("tiforth_enabled", Field(was_enabled));
+        context.context->setSetting("tiforth_route_receipt", Field(was_receipt));
+    });
+    const auto filtered = [&] {
+        return context.scan("test_db", "receipt").filter(gt(col("b"), lit(Field(Int64{4}))));
+    };
+    const auto next = plusInt(col("b"), lit(Field(Int64{1})));
+    const std::vector<std::tuple<String, std::shared_ptr<tipb::DAGRequest>, size_t>> cases{
+        {"projection", filtered().project({next}).build(context), 1},
+        {"projection", filtered().project({next}).build(context), 4},
+        {"limit", filtered().project({next}).limit(2).build(context), 1},
+        {"aggregation", filtered().project({col("b")}).aggregation({Count(col("b"))}, {}).build(context), 1},
+        {"aggregation", filtered().project({col("b")}).aggregation({Count(col("b"))}, {}).build(context), 4},
+        {"grouping", filtered().project({col("b")}).aggregation({Count(col("b"))}, {col("b")}).build(context), 4},
+    };
+    for (const auto & [name, request, lanes] : cases)
+    {
+        SCOPED_TRACE(fmt::format("{} lanes={}", name, lanes));
+        likeTiDB(request);
+        const auto off = runArm(request, false, true, lanes);
+        const auto on = runArm(request, true, true, lanes);
+        ASSERT_COLUMNS_EQ_UR(off.result, on.result);
+        EXPECT_EQ(on.rows, off.rows);
+        size_t folded = 0;
+        for (const auto & [id, record] : byPlan(on.records))
+            if (record->has("folded_into"))
+            {
+                ++folded;
+                EXPECT_GT(on.rows.count(id) ? on.rows.at(id) : 0, 0U) << id;
+                EXPECT_GT(on.times.count(id) ? on.times.at(id) : 0, 0U) << id;
+            }
+        EXPECT_GT(folded, 0U);
+    }
+}
+CATCH
+
+// TiFlash folds a Filter above a table scan into the scan. TiForth takes it
+// back into its fragment, and the scan evaluates only what TiForth declines.
+class TiForthScanFilterTest : public TiForthRouteReceiptTest
+{
+public:
+    void initializeContext() override
+    {
+        TiForthRouteReceiptTest::initializeContext();
+        context.mockStorage()->setUseDeltaMerge(true);
+        context.addMockDeltaMerge(
+            {"test_db", "scanned"},
+            {{"id", TiDB::TP::TypeLongLong, false}, {"a", TiDB::TP::TypeLongLong}, {"s", TiDB::TP::TypeString}},
+            {toVec<Int64>("id", {1, 2, 3, 4, 5, 6, 7, 8}),
+             toNullableVec<Int64>("a", {1, 2, {}, 3, std::numeric_limits<Int64>::max(), 5, 6, 7}),
+             toNullableVec<String>("s", {"a", {}, "ccc", "d", "e", "f", "g", "h"})});
+        enablePipeline(true);
+        was_enabled = context.context->getSettingsRef().tiforth_enabled;
+        was_receipt = context.context->getSettingsRef().tiforth_route_receipt;
+    }
+    void TearDown() override
+    {
+        context.context->setSetting("tiforth_enabled", Field(was_enabled));
+        context.context->setSetting("tiforth_route_receipt", Field(was_receipt));
+        context.context->setSetting("force_push_down_all_filters_to_scan", Field(UInt64(0)));
+        TiForthRouteReceiptTest::TearDown();
+    }
+    auto scanned(const ASTPtr & condition) { return context.scan("test_db", "scanned").filter(condition); }
+    static const tipb::Executor & selection(const tipb::DAGRequest & request)
+    {
+        const auto * executor = &request.root_executor();
+        while (!executor->has_selection())
+            executor = executor->has_projection() ? &executor->projection().child()
+                : executor->has_limit()           ? &executor->limit().child()
+                                                  : &executor->aggregation().child();
+        return *executor;
+    }
+
+private:
+    UInt64 was_enabled = 0, was_receipt = 0;
+};
+
+TEST_F(TiForthScanFilterTest, JoinsTheFragmentAboveTheScan)
+try
+{
+    const auto above = [&](Int64 bound) {
+        return scanned(gt(col("a"), lit(Field(bound))));
+    };
+    const auto less = lt(col("a"), lit(Field(Int64{100})));
+    // The bound keeps some, none or all of the rows that are not NULL.
+    for (const Int64 bound : {Int64{2}, std::numeric_limits<Int64>::max(), Int64{-1}})
+    {
+        const std::vector<std::shared_ptr<tipb::DAGRequest>> requests{
+            above(bound).build(context),
+            above(bound).project({col("s"), less}).build(context),
+            above(bound).aggregation({Count(col("a"))}, {}).build(context),
+            above(bound).limit(100).build(context),
+        };
+        for (const auto & request : requests)
+        {
+            likeTiDB(request);
+            const auto root = request->root_executor().executor_id();
+            const auto & filter = selection(*request);
+            for (const size_t lanes : {1, 4})
+            {
+                SCOPED_TRACE(fmt::format("bound={} root={} lanes={}", bound, root, lanes));
+                const auto off = runArm(request, false, true, lanes);
+                const auto on = runArm(request, true, true, lanes);
+                ASSERT_COLUMNS_EQ_UR(off.result, on.result);
+                // DAGStorageInterpreter reports the scan and its Filter apart.
+                // The mock scan reports only the rows its own Filter kept.
+                const auto scan_id = filter.selection().child().executor_id();
+                auto expected_rows = off.rows;
+                expected_rows[filter.executor_id()] = off.rows.at(scan_id);
+                expected_rows[scan_id] = 8;
+                EXPECT_EQ(on.rows, expected_rows);
+                const auto routes = byPlan(on.records);
+                const auto & record = routes.at(filter.executor_id());
+                EXPECT_EQ(record->getValue<String>("engine"), "tiforth");
+                EXPECT_FALSE(record->has("reason"));
+                EXPECT_EQ(record->optValue<String>("folded_into", ""), root == filter.executor_id() ? "" : root);
+                EXPECT_EQ(routes.at(scan_id)->getValue<String>("engine"), "host");
+                const auto native = byPlan(off.records).at(filter.executor_id());
+                EXPECT_EQ(native->getValue<String>("engine"), "native");
+                EXPECT_EQ(native->getValue<String>("reason"), "switch_off");
+            }
+        }
+    }
+}
+CATCH
+
+// The scan's Filter shares a fragment with the LIMIT above it, so the LIMIT
+// decides whether the error of the fifth row is reported.
+TEST_F(TiForthScanFilterTest, LimitSettlesTheErrorOfALaterRow)
+try
+{
+    const auto next = plusInt(col("a"), lit(Field(Int64{1})));
+    for (const int rows : {3, 4})
+    {
+        SCOPED_TRACE(rows);
+        const auto request = likeTiDB(scanned(gt(next, lit(Field(Int64{0})))).limit(rows).build(context));
+        if (rows == 3)
+        {
+            const auto on = runArm(request, true, true);
+            ASSERT_EQ(on.result.at(0).column->size(), 3U);
+            // One block holds the failing row too.
+            EXPECT_EQ(on.rows.at(selection(*request).selection().child().executor_id()), 8U);
+            continue;
+        }
+        try
+        {
+            runArm(request, true, true);
+            ADD_FAILURE() << "expected a BIGINT overflow";
+        }
+        catch (const DB::Exception & e)
+        {
+            EXPECT_EQ(e.code(), 1690) << e.message();
+        }
+    }
+}
+CATCH
+
+TEST_F(TiForthScanFilterTest, StaysInTheScanWhenTiForthDeclinesIt)
+try
+{
+    // The mock declares this call UNSIGNED, which TiForth's catalog declines.
+    const auto declined
+        = scanned(gt(plusInt(col("id"), lit(Field(Int64{1}))), lit(Field(Int64{4})))).build(context);
+    const auto check = [&](const std::shared_ptr<tipb::DAGRequest> & request, const String & reason, bool cause) {
+        const auto off = runArm(request, false, true);
+        const auto on = runArm(request, true, true);
+        ASSERT_COLUMNS_EQ_UR(off.result, on.result);
+        EXPECT_EQ(on.rows, off.rows);
+        const auto record = byPlan(on.records).at(selection(*request).executor_id());
+        EXPECT_EQ(record->getValue<String>("engine"), "native");
+        EXPECT_EQ(record->getValue<String>("reason"), reason);
+        EXPECT_EQ(record->has("cause"), cause);
+    };
+    check(declined, "F11", true);
+    // The storage reader evaluates every condition itself.
+    const auto bound = likeTiDB(scanned(gt(col("id"), lit(Field(Int64{4})))).build(context));
+    context.context->setSetting("force_push_down_all_filters_to_scan", Field(UInt64(1)));
+    check(bound, "F03", false);
+}
+CATCH
+
+// Three rows of 900 MiB overflow Arrow's 32-bit offsets together. Takes about
+// 8 GiB, so run it by name.
+TEST_F(TiForthRouteReceiptTest, DISABLED_LimitSplitsAnOversizedBlock)
+try
+{
+    enablePipeline(true);
+    const String wide(900UL << 20, 'x');
+    context.addMockTable(
+        {"test_db", "oversized"},
+        {{"a", TiDB::TP::TypeLongLong, false}, {"s", TiDB::TP::TypeString, false}},
+        {toVec<Int64>("a", {1, 2, 3}), toVec<String>("s", {wide, wide, wide})},
+        1);
+    for (const int rows : {2, 3})
+    {
+        const auto request = likeTiDB(context.scan("test_db", "oversized")
+                                          .filter(gt(plusInt(col("a"), lit(Field(Int64{0}))), lit(Field(Int64{0}))))
+                                          .limit(rows)
+                                          .build(context));
+        SteppedLanes lanes(*context.context, context.mockStorage(), *request, 1);
+        lanes.drain(0);
+        std::vector<Int64> expected{1, 2, 3};
+        expected.resize(rows);
+        EXPECT_EQ(lanes.rows(0), expected);
+    }
+}
+CATCH
+
 TEST_F(TiForthRouteReceiptTest, GroupedLocalDrainsEachNativeTask)
 try
 {
@@ -651,7 +1324,99 @@ TEST_F(TiForthRouteReceiptTest, ProjectionFeedsDecimalSumWithoutAnIntermediateBl
     EXPECT_EQ(close->getValue<String>("plan_id"), aggregate.executor_id());
     EXPECT_EQ(close->getValue<Poco::UInt64>("imports"), 1);
     EXPECT_EQ(close->getValue<Poco::UInt64>("exports"), 1);
+    // TiFlash packs each of the 8 values into 32 bytes.
+    UInt64 converted = 0, peak = 0;
+    for (const auto & line : selected.boundaries)
+    {
+        const auto stats = Poco::JSON::Parser().parse(line).extract<Poco::JSON::Object::Ptr>();
+        converted += stats->getValue<Poco::UInt64>("boundary_in_converted_bytes");
+        peak += stats->getValue<Poco::UInt64>("boundary_peak_overlap_bytes");
+    }
+    EXPECT_GE(converted, 8U * 32);
+    EXPECT_GE(peak, 8U * 32);
 }
+
+// The bridge borrows a DECIMAL of up to 128 bits, so the coefficient that
+// TiFlash left under a NULL enters TiForth too. One beyond the declared
+// precision changes no result and raises no error.
+TEST_F(TiForthRouteReceiptTest, ADecimalUnderANullIsNeverRead)
+try
+{
+    enablePipeline(true);
+    const UInt64 was_enabled = context.context->getSettingsRef().tiforth_enabled;
+    const UInt64 was_receipt = context.context->getSettingsRef().tiforth_route_receipt;
+    SCOPE_EXIT({
+        context.context->setSetting("tiforth_enabled", Field(was_enabled));
+        context.context->setSetting("tiforth_route_receipt", Field(was_receipt));
+    });
+    const auto declare = [](tipb::Expr & expr, int precision, int scale = 2) {
+        auto & type = *expr.mutable_field_type();
+        type.set_tp(TiDB::TypeNewDecimal);
+        type.set_flag(0);
+        type.set_flen(precision);
+        type.set_decimal(scale);
+    };
+    const auto check = [&]<typename T>(int precision, UInt32 stored_precision) {
+        SCOPED_TRACE(precision);
+        const auto type = makeNullable(std::make_shared<DataTypeDecimal<T>>(precision, 2));
+        const auto poisoned = [&](const String & name, const std::vector<std::optional<Int64>> & cells) {
+            auto column = type->createColumn();
+            auto & nullable = typeid_cast<ColumnNullable &>(*column);
+            auto & values = typeid_cast<ColumnDecimal<T> &>(nullable.getNestedColumn()).getData();
+            for (const auto & cell : cells)
+            {
+                const Int256 stored = cell ? Int256(*cell) : DecimalMaxValue::get(stored_precision);
+                values.push_back(T(static_cast<typename T::NativeType>(stored)));
+                nullable.getNullMapData().push_back(!cell);
+            }
+            return ColumnWithTypeAndName{std::move(column), type, name};
+        };
+        const String table = "under_null_" + std::to_string(precision);
+        context.addMockTable(
+            {"test_db", table},
+            {{"d", TiDB::TP::TypeNewDecimal}, {"e", TiDB::TP::TypeNewDecimal}},
+            {poisoned("d", {150, {}, 325, {}, 75}), poisoned("e", {100, 200, {}, {}, 200})});
+        const auto scan = [&] {
+            return context.scan("test_db", table);
+        };
+        const auto product = scan().project({plusDecimal(col("d"), col("e"))}).build(context);
+        auto & multiply = *product->mutable_root_executor()->mutable_projection()->mutable_exprs(0);
+        multiply.set_sig(tipb::ScalarFuncSig::MultiplyDecimal);
+        declare(multiply, 2 * precision, 4);
+        const auto compared = likeTiDB(scan().filter(gt(col("d"), col("e"))).build(context));
+        auto & greater = *compared->mutable_root_executor()->mutable_selection()->mutable_conditions(0);
+        greater.set_sig(tipb::ScalarFuncSig::GTDecimal);
+        const auto total = scan().aggregation({Sum(col("d"))}, {}).build(context);
+        auto & call = *total->mutable_root_executor()->mutable_aggregation()->mutable_agg_func(0);
+        call.set_aggfuncmode(tipb::AggFunctionMode::CompleteMode);
+        declare(call, 65);
+        for (auto * expr : {&multiply, &greater, &call})
+            for (auto & argument : *expr->mutable_children())
+                declare(argument, precision);
+        for (const auto & [name, request] :
+             std::map<String, std::shared_ptr<tipb::DAGRequest>>{{"*", product}, {">", compared}, {"SUM", total}})
+        {
+            SCOPED_TRACE(name);
+            auto * executor = request->mutable_root_executor();
+            executor = executor->has_projection() ? executor->mutable_projection()->mutable_child()
+                : executor->has_selection()       ? executor->mutable_selection()->mutable_child()
+                                                  : executor->mutable_aggregation()->mutable_child();
+            for (auto & column : *executor->mutable_tbl_scan()->mutable_columns())
+            {
+                column.set_columnlen(precision);
+                column.set_decimal(2);
+            }
+            const auto off = runArm(request, false, true);
+            const auto on = runArm(request, true, true);
+            ASSERT_COLUMNS_EQ_R(off.result, on.result);
+            expectNoNativeExecutor(on.records);
+        }
+    };
+    check.operator()<Decimal32>(5, 9);
+    check.operator()<Decimal64>(12, 18);
+    check.operator()<Decimal128>(30, 38);
+}
+CATCH
 
 TEST_F(TiForthRouteReceiptTest, AutoAggregationFeedsFinalCount)
 {
@@ -760,19 +1525,15 @@ try
     EXPECT_EQ(filter->getValue<String>("operator"), "TiForthBoundExpressionTransformOp");
     EXPECT_EQ(value("lane"), 0U);
     // Input: 4 rows. a is a borrowed Int64 buffer; its null map has no NULL,
-    // so the bridge converts nothing. s is staged as 1 + 2 + 3 + 4 payload
-    // bytes and one Int32 offset per row plus one per block.
-    const auto blocks = value("boundary_in_blocks");
-    ASSERT_GE(blocks, 1U);
+    // so the bridge converts nothing. No expression reads s.
+    ASSERT_GE(value("boundary_in_blocks"), 1U);
     EXPECT_EQ(value("boundary_in_rows"), 4U);
     EXPECT_EQ(value("boundary_in_borrowed_bytes"), 4U * 8);
-    EXPECT_EQ(value("boundary_in_converted_bytes"), 10U + 4 * (4 + blocks));
-    EXPECT_EQ(value("repeat_decimal_bytes"), 0U);
-    EXPECT_EQ(value("repeat_decimal_ns"), 0U);
-    // Output: rows 3 and 4 written to Nullable(Int64): 2 * 8 + 2 null bytes,
-    // and Nullable(String): "zzz\0wwww\0", 2 * 8 offset bytes, 2 null bytes.
+    EXPECT_EQ(value("boundary_in_converted_bytes"), 0U);
+    // Output: the positions of rows 3 and 4, which TiFlash applies to its own
+    // columns.
     EXPECT_EQ(value("boundary_out_rows"), 2U);
-    EXPECT_EQ(value("boundary_out_bytes"), 18U + 27U);
+    EXPECT_EQ(value("boundary_out_bytes"), 0U);
     for (const auto * key : {"boundary_in_ns", "boundary_in_bridge_ns", "boundary_out_ns", "boundary_out_bridge_ns"})
         EXPECT_GT(value(key), 0U) << key;
     const auto in = value("boundary_in_ns"), out = value("boundary_out_ns");
@@ -780,13 +1541,12 @@ try
     EXPECT_GE(out, value("boundary_out_bridge_ns"));
     EXPECT_GT(value("tiforth_exec_ns"), 0U);
     EXPECT_EQ(value("tiforth_exec_ns"), value("total_ns") - in - out);
-    // Gathering the two surviving rows before output is TiForth's execution,
-    // as the native Filter's own gathering is: reported apart, inside
-    // tiforth_exec_ns and outside the output boundary.
+    // Applying the two surviving rows is TiForth's execution, as it is the
+    // native Filter's: reported apart, inside tiforth_exec_ns and outside the
+    // output boundary.
     EXPECT_GT(value("materialize_ns"), 0U);
     EXPECT_LE(value("materialize_ns"), value("tiforth_exec_ns"));
-    EXPECT_GT(value("boundary_peak_overlap_bytes"), 0U);
-    EXPECT_LE(value("boundary_peak_overlap_bytes"), value("boundary_in_converted_bytes") + value("boundary_out_bytes"));
+    EXPECT_EQ(value("boundary_peak_overlap_bytes"), 0U);
     EXPECT_FALSE(filter->has("round_trip_in_ns") || filter->has("round_trip_out_ns"));
 
     const auto chain = likeTiDB(context.scan("test_db", "boundary")
@@ -806,6 +1566,10 @@ try
     const auto & fragment = chained.at(projection.executor_id());
     EXPECT_EQ(fragment->getValue<Poco::UInt64>("boundary_in_rows"), 4U);
     EXPECT_EQ(fragment->getValue<Poco::UInt64>("boundary_out_rows"), 2U);
+    // a + 1 for rows 3 and 4 in Nullable(Int64): 2 * 8 + 2 null bytes.
+    EXPECT_EQ(fragment->getValue<Poco::UInt64>("boundary_in_borrowed_bytes"), 4U * 8);
+    EXPECT_EQ(fragment->getValue<Poco::UInt64>("boundary_out_bytes"), 18U);
+    EXPECT_GT(fragment->getValue<Poco::UInt64>("boundary_peak_overlap_bytes"), 0U);
     EXPECT_FALSE(fragment->has("round_trip_in_rows") || fragment->has("round_trip_out_rows"));
 
     const auto routes = byPlan(bound_chain.records);
@@ -1013,4 +1777,173 @@ try
     compare(timestamp);
 }
 CATCH
+
+// TiForth's memory is charged to its query as TiFlash charges its own: in the
+// thread's local delta on a thread that works for the query, and on the
+// query's tracker otherwise.
+class TiForthQueryAllocatorTest : public ::testing::Test
+{
+protected:
+    using QueryAllocator = TiForthBridge::QueryAllocator;
+    static constexpr size_t threshold = 1024 * 1024;
+
+    // What the query is charged, with this thread's part submitted.
+    Int64 settled() const
+    {
+        CurrentMemoryTracker::submitLocalDeltaMemory();
+        return query->get();
+    }
+
+    MemoryTrackerPtr query = MemoryTracker::create(0, nullptr, false);
+};
+
+TEST_F(TiForthQueryAllocatorTest, ChargesTheThreadsDelta)
+try
+{
+    const MemoryTrackerSetter working(true, query.get());
+    auto * small = QueryAllocator::allocate(*query, 64, 8, 100);
+    EXPECT_EQ(query->get(), 0);
+    EXPECT_EQ(CurrentMemoryTracker::getLocalDeltaMemory(), 100);
+    auto * large = QueryAllocator::allocate(*query, 64, 8, threshold);
+    EXPECT_EQ(query->get(), threshold + 100);
+    EXPECT_EQ(CurrentMemoryTracker::getLocalDeltaMemory(), 0);
+    QueryAllocator::release(*query, small, 64, 100);
+    EXPECT_EQ(query->get(), threshold + 100);
+    QueryAllocator::release(*query, large, 64, threshold);
+    EXPECT_EQ(settled(), 0);
+}
+CATCH
+
+TEST_F(TiForthQueryAllocatorTest, AnotherThreadSettlesWithTheQuery)
+try
+{
+    void * memory = nullptr;
+    {
+        const MemoryTrackerSetter working(true, query.get());
+        memory = QueryAllocator::allocate(*query, 64, 8, 100);
+    }
+    EXPECT_EQ(query->get(), 100);
+    const auto other = MemoryTracker::create(0, nullptr, false);
+    const MemoryTrackerSetter elsewhere(true, other.get());
+    auto * more = QueryAllocator::allocate(*query, 64, 8, 50);
+    EXPECT_EQ(query->get(), 150);
+    QueryAllocator::release(*query, more, 64, 50);
+    QueryAllocator::release(*query, memory, 64, 100);
+    EXPECT_EQ(query->get(), 0);
+    EXPECT_EQ(CurrentMemoryTracker::getLocalDeltaMemory(), 0);
+    EXPECT_EQ(other->get(), 0);
+}
+CATCH
+
+// A refused charge was never added, so nothing is refunded.
+TEST_F(TiForthQueryAllocatorTest, RefusedChargeLeavesTheAccountAsItWas)
+try
+{
+    query->setLimit(threshold);
+    for (const bool working : {true, false})
+    {
+        SCOPED_TRACE(working);
+        const MemoryTrackerSetter thread(true, working ? query.get() : nullptr);
+        auto * held = QueryAllocator::allocate(*query, 64, 8, 100);
+        try
+        {
+            QueryAllocator::allocate(*query, 64, 8, 2 * threshold);
+            FAIL() << "the charge exceeds the query's limit";
+        }
+        catch (const TiFlashException & refused)
+        {
+            EXPECT_TRUE(refused.getError().is(Errors::Coprocessor::MemoryLimitExceeded));
+        }
+        EXPECT_EQ(settled(), 100);
+        QueryAllocator::release(*query, held, 64, 100);
+        EXPECT_EQ(settled(), 0);
+    }
+}
+CATCH
+
+// An allocation that fails after its charge refunds it the way it was charged.
+TEST_F(TiForthQueryAllocatorTest, FailedAllocationRefundsItsCharge)
+try
+{
+    constexpr size_t impossible = size_t{1} << 62;
+    for (const size_t charge : {size_t{100}, 2 * threshold})
+        for (const bool working : {true, false})
+        {
+            SCOPED_TRACE(fmt::format("charge={} working={}", charge, working));
+            const MemoryTrackerSetter thread(true, working ? query.get() : nullptr);
+            auto * held = QueryAllocator::allocate(*query, 64, 8, 10);
+            EXPECT_THROW(QueryAllocator::allocate(*query, impossible, 8, charge), DB::Exception);
+            EXPECT_EQ(settled(), 10);
+            QueryAllocator::release(*query, held, 64, 10);
+            EXPECT_EQ(settled(), 0);
+        }
+}
+CATCH
+
+// The bridge reads a DECIMAL column of up to 128 bits in place, and the host
+// unpacks a Decimal256 once. A result returns in Arrow's words, once too.
+TEST(TiForthNativeDecimalTest, EveryWidthCrossesTheBridgeUnchanged)
+try
+{
+    const auto largest = [](UInt32 precision) {
+        return DecimalMaxValue::get(precision);
+    };
+    const auto check = [&]<typename T>(UInt32 precision, BoundFlashDecimal carrier) {
+        SCOPED_TRACE(precision);
+        const auto type = std::make_shared<DataTypeDecimal<T>>(precision, 2);
+        auto source = type->createColumn();
+        const std::vector<Int256> coefficients{0, 1, -1, 255, -256, largest(precision), -largest(precision)};
+        for (const auto & coefficient : coefficients)
+            source->insert(Field(DecimalField<T>(T(static_cast<typename T::NativeType>(coefficient)), 2)));
+        auto page = std::make_unique<TiForthBound::NativePage>();
+        page->block = Block{{std::move(source), type, "d"}};
+        const auto described = page->describe({"d"});
+        const auto & array = described.columns[0];
+        const auto & native = typeid_cast<const ColumnDecimal<T> &>(*page->block.getByPosition(0).column).getData();
+        EXPECT_EQ(array.values, native.data());
+        EXPECT_EQ(array.decimal, carrier);
+
+        const auto rows = coefficients.size();
+        const bool wide = carrier == BoundFlashDecimal256;
+        // A block can have no row.
+        auto none = std::make_unique<TiForthBound::NativePage>();
+        none->block = Block{{type->createColumn(), type, "d"}};
+        const auto empty = none->describe({"d"});
+        EXPECT_EQ(empty.rows, 0U);
+        if (wide)
+            empty.columns[0].coefficients(empty.columns[0].values, 0, 0, nullptr);
+        ASSERT_EQ(array.coefficients != nullptr, wide);
+        std::vector<Int128> words(rows * 2);
+        if (wide)
+            array.coefficients(array.values, 0, rows, reinterpret_cast<UInt8 *>(words.data()));
+        else
+            for (size_t row = 0; row < rows; ++row)
+                words[row] = static_cast<Int128>(coefficients[row]);
+        // The second row of the result is NULL.
+        const UInt8 valid = 0b1111101;
+        const BoundFlashOutput output{wide ? 14U : 13U, words.data(), nullptr, &valid, 0, 0};
+        const auto nullable = makeNullable(type);
+        auto result = nullable->createColumn();
+        ASSERT_TRUE(TiForthBound::appendDecimals(output, nullable, *result, rows));
+        ASSERT_EQ(result->size(), rows);
+        for (size_t row = 0; row < rows; ++row)
+        {
+            SCOPED_TRACE(row);
+            if (row == 1)
+                EXPECT_TRUE(result->isNullAt(row));
+            else
+                EXPECT_EQ((*result)[row], (*page->block.getByPosition(0).column)[row]);
+        }
+        // A result beyond its declared precision is refused, not cut.
+        const auto narrower = std::make_shared<DataTypeDecimal<T>>(precision - 1, 2);
+        auto refused = narrower->createColumn();
+        EXPECT_THROW(TiForthBound::appendDecimals(output, narrower, *refused, rows), std::logic_error);
+    };
+    check.operator()<Decimal32>(9, BoundFlashDecimal32);
+    check.operator()<Decimal64>(18, BoundFlashDecimal64);
+    check.operator()<Decimal128>(38, BoundFlashDecimal128);
+    check.operator()<Decimal256>(65, BoundFlashDecimal256);
+}
+CATCH
+
 } // namespace DB::tests

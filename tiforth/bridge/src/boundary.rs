@@ -4,10 +4,8 @@
 //! (`CountPage::boundary`). The bridge reads the host's own clock: it stamps
 //! when `arrays::import` returns and when an output terminal takes its batch,
 //! and adds its own part of each. It counts the native bytes it borrows and
-//! the bytes it converts, and keeps the lane's live conversion bytes. Its
-//! DECIMAL conversion repeats the host's packing and is reported apart as
-//! TiForth's loss. Without the receipt the pointer is null and none of this
-//! runs: no clock is read.
+//! the bytes it converts, and keeps the lane's live conversion bytes. Without
+//! the receipt the pointer is null and none of this runs: no clock is read.
 use std::{
     ptr::NonNull,
     sync::{
@@ -36,12 +34,9 @@ pub struct Boundary {
     pub(crate) output_ns: u64,
     /// Native buffers imported in place.
     pub(crate) borrowed_bytes: u64,
-    /// Bytes the bridge allocated converting: validity bitmaps, integer
-    /// widths and DATETIME status.
+    /// Bytes the bridge allocated converting: validity bitmaps, integer and
+    /// DECIMAL widths and DATETIME status.
     pub(crate) converted_bytes: u64,
-    /// The DECIMAL conversion repeated in the bridge.
-    pub(crate) repeat_ns: u64,
-    pub(crate) repeat_bytes: u64,
     /// Gathering the rows a batch carries into a dense batch before it
     /// leaves (`batch_rows::materialize`). The native Filter does the same
     /// to the columns it hands on, so this is TiForth's execution, reported
@@ -100,19 +95,16 @@ impl Boundary {
             output_ns: 0,
             borrowed_bytes: 0,
             converted_bytes: 0,
-            repeat_ns: 0,
-            repeat_bytes: 0,
             materialize_ns: 0,
         }
     }
 }
 
 /// Import one page under `boundary`: `convert` allocates through metered
-/// memory and adds the borrowed bytes and the `repeat` site's time itself.
+/// memory and adds the borrowed bytes itself.
 pub(crate) fn import<T>(
     boundary: &mut Boundary,
     memory: &HostMemory,
-    repeat: SiteId,
     convert: impl FnOnce(&HostMemory, &mut Boundary) -> T,
 ) -> T {
     let start = boundary.now();
@@ -124,13 +116,10 @@ pub(crate) fn import<T>(
     let metered = Arc::new(Metered {
         memory: memory.clone(),
         live,
-        repeat,
         converted: AtomicU64::new(0),
-        repeated: AtomicU64::new(0),
     });
     let result = convert(&HostMemory::new(metered.clone()), boundary);
     boundary.converted_bytes += metered.converted.load(Relaxed);
-    boundary.repeat_bytes += metered.repeated.load(Relaxed);
     let end = boundary.now();
     boundary.import_ns += end.saturating_sub(start);
     boundary.imported_at = end;
@@ -166,9 +155,7 @@ impl Live {
 struct Metered {
     memory: HostMemory,
     live: Option<Arc<Live>>,
-    repeat: SiteId,
     converted: AtomicU64,
-    repeated: AtomicU64,
 }
 
 /// A conversion grant, released through its original owner.
@@ -188,15 +175,8 @@ impl HostAllocator for Metered {
         let ptr = NonNull::new(allocation.as_mut_uninit().as_mut_ptr().cast::<u8>())
             .ok_or(MemoryError::AllocationFailure)?;
         let bytes = layout.layout().size() as u64;
-        let repeated = site == self.repeat;
-        let total = if repeated {
-            &self.repeated
-        } else {
-            &self.converted
-        };
-        total.fetch_add(bytes, Relaxed);
-        // A repeated conversion is TiForth's loss, not the boundary's overlap.
-        let live = self.live.clone().filter(|_| !repeated);
+        self.converted.fetch_add(bytes, Relaxed);
+        let live = self.live.clone();
         let bytes = i64::try_from(bytes).unwrap_or(i64::MAX);
         if let Some(live) = &live {
             live.add(bytes);

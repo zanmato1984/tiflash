@@ -96,6 +96,16 @@ enum BoundFlashInteger : uint32_t
     // bridge reads the same bytes as TiForth's UInt16 ordinal.
     BoundFlashEnum16,
 };
+// The native carrier of a DECIMAL column. The first three are two's
+// complement integers, which the bridge reads in place.
+enum BoundFlashDecimal : uint32_t
+{
+    BoundFlashNotDecimal = 0,
+    BoundFlashDecimal32,
+    BoundFlashDecimal64,
+    BoundFlashDecimal128,
+    BoundFlashDecimal256,
+};
 struct BoundFlashArray
 {
     const void * values; // primitive, civil, binary, or vector element values
@@ -103,6 +113,10 @@ struct BoundFlashArray
     const uint8_t * nulls; // TiFlash null map, one byte per row
     size_t bytes;
     uint32_t integer; // BoundFlashInteger carrier of an integer column
+    uint32_t decimal; // BoundFlashDecimal carrier of a DECIMAL column
+    // Decimal256 is a signed magnitude only the host can read: write `rows`
+    // of its coefficients from `first` as 32-byte two's complement words.
+    void (*coefficients)(const void * values, size_t first, size_t rows, uint8_t * words);
 };
 // The boundary conversion receipt of one TiForth operator lane (plan #190
 // section 10, bridge/src/boundary.rs). The host passes it only with the route
@@ -115,7 +129,7 @@ struct BoundFlashBoundary
     uint64_t (*clock)();
     const BoundFlashLive * live;
     uint64_t imported_at, output_at;
-    uint64_t import_ns, output_ns, borrowed_bytes, converted_bytes, repeat_ns, repeat_bytes;
+    uint64_t import_ns, output_ns, borrowed_bytes, converted_bytes;
     // The bridge's gathering of carried rows before output: TiForth's execution.
     uint64_t materialize_ns;
 };
@@ -142,11 +156,26 @@ struct BoundFlashOutput
     const uint8_t * validity;
     size_t bit_offset, valid_offset;
 };
+// One call of the pipe of a fragment's member: its position counted from the
+// source, the rows the call handed on and the time it took.
+struct BoundFlashPipeCall
+{
+    size_t member, rows;
+    uint64_t nanoseconds;
+};
+// The rows of the host's page that an output kept, ascending: `rows` positions
+// at `indices`, or when that is null the rows from `first` on. The host applies
+// them to the columns it did not hand over.
+struct BoundFlashKeptRows
+{
+    const uint32_t * indices;
+    size_t first, rows;
+};
 struct BoundFlashSink
 {
     void * state;
-    int (*write)(void *, const BoundFlashOutput *, size_t width, size_t rows);
-    void (*pipe)(void *);
+    int (*write)(void *, const BoundFlashOutput *, size_t width, BoundFlashKeptRows);
+    void (*pipe)(void *, BoundFlashPipeCall);
     void (*condition)(void *, bool warning, uint16_t code, const char * state, const char * message, size_t bytes);
 };
 struct BoundFlashWarningBudget
@@ -162,9 +191,23 @@ struct BoundFlashFragmentPipe
 {
     const BoundFlashPlan * plan;
     const BoundFlashWarningBudget * warning_budget;
+    // The page columns the plan reads, in its slot order.
     const size_t * input_slots;
     size_t input_count;
-    bool prune_inputs;
+    // The page columns a Projection hands on ahead of its results. A Filter
+    // hands on its page.
+    const size_t * carried_slots;
+    size_t carried_count;
+    // A LIMIT in place of a plan: the rows it passes over all lanes.
+    const uint64_t * limit;
+};
+// The width of the host's pages, every column of which some pipe reads, and
+// the columns of the last pipe's page that the host receives.
+struct BoundFlashFragmentColumns
+{
+    size_t input_width;
+    const size_t * exports;
+    size_t export_count;
 };
 struct BoundFlashRun;
 // The pipe descriptors are borrowed for compilation. Lane memory leases transfer;
@@ -172,12 +215,17 @@ struct BoundFlashRun;
 BoundFlashRun * tiflash_start_expression_fragment(
     const BoundFlashFragmentPipe *,
     size_t pipe_count,
+    BoundFlashFragmentColumns,
     const BoundFlashLane *,
     size_t lane_count,
     BoundFlashMessage);
 // Non-null page transfers its owner regardless of outcome. A null page signals EOF.
+// A fragment that reads no column takes pages of none.
 // Returns 0 on success, 1 for a new error, 2 when a sibling has already failed.
 inline constexpr int bound_flash_cancelled = 2;
 int tiflash_push_plan(const BoundFlashRun *, size_t task, const BoundFlashPage *, BoundFlashMessage);
+// A LIMIT of the run has all its rows. Signal EOF on each lane without
+// offering another page.
+bool tiflash_limit_satisfied(const BoundFlashRun *);
 void tiflash_drop_plan_run(BoundFlashRun *);
 }

@@ -27,70 +27,40 @@ template <typename T>
 const void * borrowIntegers(const IColumn & col)
 { return typeid_cast<const ColumnVector<T> &>(col).getData().data(); }
 
-// Convert TiFlash's signed coefficient to a fixed-width little-endian
-// two's-complement word. Native Decimal256 is signed magnitude.
-template <typename DecimalType>
-void packDecimalColumn(const IColumn & column, std::vector<uint8_t> & bytes)
+template <typename T>
+void borrowDecimals(const IColumn & col, BoundFlashDecimal carrier, BoundFlashArray & array)
+{
+    array.values = typeid_cast<const ColumnDecimal<T> &>(col).getData().data();
+    array.decimal = carrier;
+}
+
+// TiFlash's coefficients from `first` as little-endian two's complement words.
+inline void decimal256Words(const void * values, size_t first, size_t rows, UInt8 * words)
 {
     constexpr size_t word_bytes = 32;
-    const auto & data = typeid_cast<const ColumnDecimal<DecimalType> &>(column).getData();
-    if (data.size() > bytes.max_size() / word_bytes)
-        throw std::overflow_error("native DECIMAL payload is too large");
-    bytes.resize(data.size() * word_bytes);
-    for (size_t row = 0; row < data.size(); ++row)
+    const auto * data = static_cast<const Decimal256 *>(values) + first;
+    for (size_t row = 0; row < rows; ++row)
     {
-        const auto coefficient = static_cast<Int256>(data[row].value);
+        const auto & coefficient = data[row].value;
         const bool negative = coefficient < 0;
         BoostUInt256 bits(negative ? Int256(-coefficient) : coefficient);
         if (negative)
             bits = (std::numeric_limits<BoostUInt256>::max() ^ bits) + 1;
-        boost::multiprecision::export_bits(bits, bytes.begin() + row * word_bytes, 8, false);
+        // export_bits writes only the significant bytes.
+        auto * word = words + row * word_bytes;
+        std::fill_n(word, word_bytes, 0);
+        boost::multiprecision::export_bits(bits, word, 8, false);
     }
 }
 
-template <typename DecimalType>
-Field decimalValue(const Int256 & coefficient, UInt32 scale)
+inline Int256 decimal256Coefficient(const UInt8 * word)
 {
-    return Field(DecimalField<DecimalType>(DecimalType(static_cast<typename DecimalType::NativeType>(coefficient)), scale));
-}
-
-inline std::optional<Field> decimalField(const BoundFlashOutput & column, const DataTypePtr & type, size_t row)
-{
-    if (column.kind != 13 && column.kind != 14)
-        return {};
-    // Arrow i128 and i256 both store their little-endian two's-complement
-    // coefficients directly on TiFlash's supported architectures.
-    static_assert(std::endian::native == std::endian::little);
-    const size_t width = column.kind == 13 ? 16 : 32;
-    const auto * bytes = static_cast<const UInt8 *>(column.values) + row * width;
+    constexpr size_t word_bytes = 32;
     BoostUInt256 bits = 0;
-    boost::multiprecision::import_bits(bits, bytes, bytes + width, 8, false);
-    const bool negative = bytes[width - 1] & 0x80;
-    if (negative)
-    {
-        const auto mask = width == 32 ? std::numeric_limits<BoostUInt256>::max() : (BoostUInt256(1) << 128) - 1;
-        bits = (bits ^ mask) + 1;
-    }
-    Int256 coefficient(bits);
-    if (negative)
-        coefficient = -coefficient;
-    const auto native = removeNullable(type);
-    const auto scale = getDecimalScale(*native, 0);
-    if (!native->isDecimal())
-        throw std::logic_error("a DECIMAL result has a non-DECIMAL native column");
-    // A result leaves the bridge fitted to its declared precision; narrowing
-    // it into the native column must not lose digits.
-    const auto max = DecimalMaxValue::get(getDecimalPrecision(*native, 0));
-    if (coefficient > max || coefficient < -max)
-        throw std::logic_error("internal error: a TiForth DECIMAL result exceeds its native precision");
-    switch (native->getTypeId())
-    {
-        case TypeIndex::Decimal32: return decimalValue<Decimal32>(coefficient, scale);
-        case TypeIndex::Decimal64: return decimalValue<Decimal64>(coefficient, scale);
-        case TypeIndex::Decimal128: return decimalValue<Decimal128>(coefficient, scale);
-        case TypeIndex::Decimal256: return decimalValue<Decimal256>(coefficient, scale);
-        default: throw std::logic_error("a DECIMAL result has a non-DECIMAL native column");
-    }
+    boost::multiprecision::import_bits(bits, word, word + word_bytes, 8, false);
+    if (!(word[word_bytes - 1] & 0x80))
+        return Int256(bits);
+    return -Int256((std::numeric_limits<BoostUInt256>::max() ^ bits) + 1);
 }
 
 struct NativePage
@@ -110,8 +80,8 @@ struct NativePage
             released(release_context.get());
     }
     std::vector<BoundFlashArray> arrays;
-    // Arrow Binary and vector offsets. Every integer, float and civil column
-    // is borrowed from the Block, at its native width.
+    // Arrow Binary and vector offsets. Every integer, DECIMAL, float and civil
+    // column is borrowed from the Block, at its native width.
     struct Converted
     {
         std::vector<uint8_t> bytes;
@@ -126,8 +96,22 @@ struct NativePage
         BoundaryLane * lane = nullptr)
     {
         const auto n = block.rows();
-        for (const auto & name : wanted)
+        const auto hashed = [&](size_t slot) {
+            return hash && std::find(prehashed.begin(), prehashed.end(), slot) != prehashed.end();
+        };
+        for (size_t slot = 0; slot < wanted.size(); ++slot)
         {
+            const auto & name = wanted[slot];
+            const bool prehash = hashed(slot);
+            // Slots that read a column under different collations share its buffers.
+            size_t same = 0;
+            while (same < slot && (wanted[same] != name || hashed(same) != prehash))
+                ++same;
+            if (same < slot)
+            {
+                arrays.push_back(arrays[same]);
+                continue;
+            }
             const auto & f = block.getByName(name);
             auto converted = f.column->convertToFullColumnIfConst();
             // A constant expanded for the bridge is host staging.
@@ -137,7 +121,8 @@ struct NativePage
             const auto * nullable = typeid_cast<const ColumnNullable *>(original.get());
             const auto & col = nullable ? nullable->getNestedColumn() : *original;
             auto & copy = legacy.emplace_back();
-            BoundFlashArray a{nullptr, nullptr, nullable ? nullable->getNullMapData().data() : nullptr, 0, BoundFlashNotInteger};
+            BoundFlashArray a{};
+            a.nulls = nullable ? nullable->getNullMapData().data() : nullptr;
             const auto type = removeNullable(f.type)->getTypeId();
             if (type == TypeIndex::String)
             {
@@ -145,8 +130,6 @@ struct NativePage
                 // produces the compatible Arrow Binary offsets/payload once per input.
                 copy.offsets.reserve(n + 1);
                 copy.offsets.push_back(0);
-                const bool prehash = hash
-                    && std::find(prehashed.begin(), prehashed.end(), arrays.size()) != prehashed.end();
                 for (size_t i = 0; i < n; ++i)
                 {
                     const auto bytes = col.getDataAt(i);
@@ -192,14 +175,15 @@ struct NativePage
             {
                 switch (type)
                 {
-                    case TypeIndex::Decimal32: packDecimalColumn<Decimal32>(col, copy.bytes); break;
-                    case TypeIndex::Decimal64: packDecimalColumn<Decimal64>(col, copy.bytes); break;
-                    case TypeIndex::Decimal128: packDecimalColumn<Decimal128>(col, copy.bytes); break;
-                    case TypeIndex::Decimal256: packDecimalColumn<Decimal256>(col, copy.bytes); break;
+                    case TypeIndex::Decimal32: borrowDecimals<Decimal32>(col, BoundFlashDecimal32, a); break;
+                    case TypeIndex::Decimal64: borrowDecimals<Decimal64>(col, BoundFlashDecimal64, a); break;
+                    case TypeIndex::Decimal128: borrowDecimals<Decimal128>(col, BoundFlashDecimal128, a); break;
+                    case TypeIndex::Decimal256:
+                        borrowDecimals<Decimal256>(col, BoundFlashDecimal256, a);
+                        a.coefficients = decimal256Words;
+                        break;
                     default: throw std::logic_error("unsupported native DECIMAL width");
                 }
-                a.values = copy.bytes.data();
-                a.bytes = copy.bytes.size();
             }
             else if (type == TypeIndex::MyTime)
                 a.values = typeid_cast<const ColumnInt64 &>(col).getData().data();
@@ -356,5 +340,70 @@ inline std::optional<Field> integerField(const BoundFlashOutput & c, size_t row)
     case 11: return Field(UInt64(static_cast<const UInt32 *>(c.values)[row]));
     default: return std::nullopt;
     }
+}
+
+// Append one TiForth DECIMAL result column to a native ColumnDecimal<To>, or
+// to its Nullable wrapper. A result leaves the bridge fitted to its declared
+// precision, so narrowing it into the native column must not lose digits.
+template <typename To>
+bool appendDecimalsTo(const BoundFlashOutput & c, IColumn & nested, NullMap * nulls, UInt32 precision, size_t rows)
+{
+    auto * column = typeid_cast<ColumnDecimal<To> *>(&nested);
+    if (!column)
+        return false;
+    auto & data = column->getData();
+    const auto start = data.size();
+    data.resize(start + rows);
+    const auto null_start = nulls ? nulls->size() : 0;
+    if (nulls)
+        nulls->resize_fill(null_start + rows, 0);
+    const auto place = [&](const auto max, const auto coefficient) {
+        for (size_t i = 0; i < rows; ++i)
+        {
+            const auto bit = c.valid_offset + i;
+            if (c.validity && !(c.validity[bit / 8] & (1 << (bit % 8))))
+            {
+                data[start + i] = To(static_cast<typename To::NativeType>(0));
+                if (nulls)
+                    (*nulls)[null_start + i] = 1;
+                continue;
+            }
+            const auto value = coefficient(i);
+            if (value > max || value < -max)
+                throw std::logic_error("internal error: a TiForth DECIMAL result exceeds its native precision");
+            data[start + i] = To(static_cast<typename To::NativeType>(value));
+        }
+    };
+    // Arrow's coefficients are little-endian two's complement words, as
+    // TiFlash's own are up to 128 bits.
+    static_assert(std::endian::native == std::endian::little);
+    const auto max = DecimalMaxValue::get(precision);
+    const auto * words = static_cast<const Int128 *>(c.values);
+    if (c.kind == 14)
+        place(max, [bytes = static_cast<const UInt8 *>(c.values)](size_t i) {
+            return decimal256Coefficient(bytes + i * 32);
+        });
+    else if (precision <= maxDecimalPrecision<Decimal128>())
+        place(static_cast<Int128>(max), [words](size_t i) { return words[i]; });
+    else
+        place(max, [words](size_t i) { return Int256(words[i]); });
+    return true;
+}
+
+// Bulk writeback of a DECIMAL output kind (13 and 14); false for any other.
+inline bool appendDecimals(const BoundFlashOutput & c, const DataTypePtr & type, IColumn & dest, size_t rows)
+{
+    if (c.kind != 13 && c.kind != 14)
+        return false;
+    const auto precision = getDecimalPrecision(*removeNullable(type), 0);
+    auto * nullable = typeid_cast<ColumnNullable *>(&dest);
+    auto & nested = nullable ? nullable->getNestedColumn() : dest;
+    auto * nulls = nullable ? &nullable->getNullMapData() : nullptr;
+    if (appendDecimalsTo<Decimal32>(c, nested, nulls, precision, rows)
+        || appendDecimalsTo<Decimal64>(c, nested, nulls, precision, rows)
+        || appendDecimalsTo<Decimal128>(c, nested, nulls, precision, rows)
+        || appendDecimalsTo<Decimal256>(c, nested, nulls, precision, rows))
+        return true;
+    throw std::logic_error("a DECIMAL result has a non-DECIMAL native column");
 }
 } // namespace DB::TiForthBound

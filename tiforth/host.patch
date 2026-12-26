@@ -401,6 +401,34 @@ index 587c20c2ff..4ab747e5ac 100644
      current_notify_future = nullptr;
  }
  } // namespace DB
+diff --git a/dbms/src/Flash/Planner/PhysicalPlan.cpp b/dbms/src/Flash/Planner/PhysicalPlan.cpp
+--- a/dbms/src/Flash/Planner/PhysicalPlan.cpp
++++ b/dbms/src/Flash/Planner/PhysicalPlan.cpp
+@@ -44,6 +44,8 @@
+ #include <Flash/Statistics/traverseExecutors.h>
+ #include <Interpreters/Context.h>
+ 
++#include "tiflash-bound/BoundPlan.h"
++
+ namespace DB
+ {
+ namespace
+@@ -102,9 +104,13 @@
+     switch (executor->tp())
+     {
+     case tipb::ExecType::TypeLimit:
++    {
+         GET_METRIC(tiflash_coprocessor_executor_count, type_limit).Increment();
+-        pushBack(PhysicalLimit::build(executor_id, log, executor->limit(), popBack()));
+-        break;
++        auto child = popBack();
++        auto bound = TiForthBound::planLimit(context, executor_id, log->identifier(), executor->limit(), child);
++        pushBack(bound ? bound : PhysicalLimit::build(executor_id, log, executor->limit(), child));
++        break;
++    }
+     case tipb::ExecType::TypeTopN:
+         GET_METRIC(tiflash_coprocessor_executor_count, type_topn).Increment();
+         pushBack(PhysicalTopN::build(context, executor_id, log, executor->topn(), popBack()));
 diff --git a/dbms/src/Flash/Planner/Plans/PhysicalAggregation.cpp b/dbms/src/Flash/Planner/Plans/PhysicalAggregation.cpp
 index b5a3f6d..e1b2df4 100644
 --- a/dbms/src/Flash/Planner/Plans/PhysicalAggregation.cpp
@@ -705,27 +733,6 @@ index 08a91ff0a2..d9e75f5a45 100644
      group_builder.transform([&](auto & builder) {
          builder.appendTransformOp(std::make_unique<FilterTransformOp>(
              exec_context,
-diff --git a/dbms/src/Flash/Planner/Plans/PhysicalLimit.cpp b/dbms/src/Flash/Planner/Plans/PhysicalLimit.cpp
-index a80e1dcc87..e4a81e452b 100644
---- a/dbms/src/Flash/Planner/Plans/PhysicalLimit.cpp
-+++ b/dbms/src/Flash/Planner/Plans/PhysicalLimit.cpp
-@@ -23,6 +23,8 @@
- #include <Interpreters/Context.h>
- #include <Operators/LimitTransformOp.h>
-
-+#include "tiflash-bound/BoundPlan.h"
-+
- namespace DB
- {
- PhysicalPlanNodePtr PhysicalLimit::build(
-@@ -32,6 +34,7 @@ PhysicalPlanNodePtr PhysicalLimit::build(
-     const PhysicalPlanNodePtr & child)
- {
-     RUNTIME_CHECK(child);
-+    TiForthBound::limitChild(child, executor_id, limit.limit());
-     auto physical_limit = std::make_shared<PhysicalLimit>(
-         executor_id,
-         child->getSchema(),
 diff --git a/dbms/src/Flash/Planner/Plans/PhysicalMockTableScan.cpp b/dbms/src/Flash/Planner/Plans/PhysicalMockTableScan.cpp
 index bcdfe73be8..4e002446e5 100644
 --- a/dbms/src/Flash/Planner/Plans/PhysicalMockTableScan.cpp

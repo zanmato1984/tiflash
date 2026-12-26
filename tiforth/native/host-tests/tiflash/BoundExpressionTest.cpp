@@ -14,6 +14,7 @@
 #include <Flash/Coprocessor/collectOutputFieldTypes.h>
 #include <Flash/Statistics/traverseExecutors.h>
 #include <Storages/MutableSupport.h>
+#include <array>
 
 #include "BoundDiagnostic.h"
 
@@ -500,13 +501,6 @@ protected:
                     physical->set("decline_source", stage.decline_source);
                     catalog_declined = true;
                 }
-                if (auto parent = observed.parent_limits.find(node.executor_id()); parent != observed.parent_limits.end())
-                {
-                    HostResult::Ptr limit = new HostResult;
-                    limit->set("executor_id", parent->second.first);
-                    limit->set("rows", U64(parent->second.second));
-                    physical->set("parent_limit", limit);
-                }
                 if (auto budget = observed.warning_budgets.find(node.executor_id()); budget != observed.warning_budgets.end())
                 {
                     HostResult::Ptr scope = new HostResult;
@@ -726,16 +720,20 @@ TEST_F(TiForthBoundExpressionTest, RejectMismatchedNativeArrayInput)
     const auto plain = std::make_shared<DataTypeInt64>();
     const auto floats = std::make_shared<DataTypeArray>(std::make_shared<DataTypeFloat32>());
     const auto integers = std::make_shared<DataTypeArray>(plain);
-    // A root expression can reference only x. The planner gate still checks
-    // the complete physical input because the native page imports both slots.
+    // Every column that the expressions read is checked. The others stay with
+    // the host, whatever they hold.
     const NamesAndTypes vector_input{{"x", plain}, {"neighbor", floats}};
     const NamesAndTypes integer_array_neighbor{{"x", plain}, {"neighbor", integers}};
-    EXPECT_TRUE(TiForthBound::resolveInputFields(vector_input, {scalar, vector}, {}).has_value());
-    EXPECT_FALSE(TiForthBound::resolveInputFields(integer_array_neighbor, {scalar, vector}, {}).has_value());
+    EXPECT_TRUE(TiForthBound::resolveInputFields(vector_input, {scalar, vector}, {}, std::array<size_t, 2>{0, 1}).has_value());
+    EXPECT_FALSE(TiForthBound::resolveInputFields(integer_array_neighbor, {scalar, vector}, {}, std::array<size_t, 2>{0, 1}).has_value());
+    EXPECT_EQ(
+        TiForthBound::resolveInputFields(integer_array_neighbor, {scalar, vector}, {}, std::array<size_t, 1>{0})
+            ->size(),
+        1);
     auto ordinary_array = vector;
     ordinary_array.array = 1;
-    EXPECT_FALSE(TiForthBound::resolveInputFields(vector_input, {scalar, ordinary_array}, {}).has_value());
-    EXPECT_FALSE(TiForthBound::resolveInputFields(vector_input, {scalar, scalar}, {}).has_value());
+    EXPECT_FALSE(TiForthBound::resolveInputFields(vector_input, {scalar, ordinary_array}, {}, std::array<size_t, 2>{0, 1}).has_value());
+    EXPECT_FALSE(TiForthBound::resolveInputFields(vector_input, {scalar, scalar}, {}, std::array<size_t, 2>{0, 1}).has_value());
 }
 
 TEST_F(TiForthBoundExpressionTest, ValidateNativeInputCarriersBeforeBinding)
@@ -760,25 +758,25 @@ TEST_F(TiForthBoundExpressionTest, ValidateNativeInputCarriersBeforeBinding)
     ref(projection, 0, TiDB::TypeFloat);
     ref(projection, 1, TiDB::TypeLongLong);
     ref(projection, 2, TiDB::TypeDate);
-    const auto admitted = resolveInputFields(scan, {float_field, small_int, new_date}, projection.exprs());
+    const auto admitted = resolveInputFields(scan, {float_field, small_int, new_date}, projection.exprs(), std::array<size_t, 3>{0, 1, 2});
     ASSERT_TRUE(admitted.has_value());
     EXPECT_EQ((*admitted)[1].tp, TiDB::TypeShort);
     EXPECT_EQ((*admitted)[1].width, 5);
     EXPECT_EQ((*admitted)[2].tp, TiDB::TypeDate);
-    EXPECT_FALSE(resolveInputFields(scan, {double_field, small_int, new_date}, projection.exprs()).has_value());
+    EXPECT_FALSE(resolveInputFields(scan, {double_field, small_int, new_date}, projection.exprs(), std::array<size_t, 3>{0, 1, 2}).has_value());
     projection.mutable_exprs(0)->mutable_field_type()->set_tp(TiDB::TypeDouble);
-    EXPECT_FALSE(resolveInputFields(scan, {float_field, small_int, new_date}, projection.exprs()).has_value());
+    EXPECT_FALSE(resolveInputFields(scan, {float_field, small_int, new_date}, projection.exprs(), std::array<size_t, 3>{0, 1, 2}).has_value());
     projection.mutable_exprs(0)->mutable_field_type()->set_tp(TiDB::TypeFloat);
     ref(projection, 0, TiDB::TypeLongLong);
-    EXPECT_FALSE(resolveInputFields(scan, {float_field, small_int, new_date}, projection.exprs()).has_value());
+    EXPECT_FALSE(resolveInputFields(scan, {float_field, small_int, new_date}, projection.exprs(), std::array<size_t, 3>{0, 1, 2}).has_value());
 
     const NamesAndTypes computed{{"acos", makeNullable(std::make_shared<DataTypeFloat64>())}};
     tipb::Projection computed_projection;
     ref(computed_projection, 0, TiDB::TypeDouble);
-    const auto computed_fields = resolveInputFields(computed, {std::nullopt}, computed_projection.exprs());
+    const auto computed_fields = resolveInputFields(computed, {std::nullopt}, computed_projection.exprs(), std::array<size_t, 1>{0});
     ASSERT_TRUE(computed_fields.has_value());
     EXPECT_EQ((*computed_fields)[0].tp, TiDB::TypeDouble);
-    EXPECT_FALSE(resolveInputFields(computed, {float_field}, {}).has_value());
+    EXPECT_FALSE(resolveInputFields(computed, {float_field}, {}, std::array<size_t, 1>{0}).has_value());
 }
 
 TEST_F(TiForthBoundExpressionTest, NativeInputLayoutsSeparatePhysicalCarriers)
@@ -824,13 +822,13 @@ TEST_F(TiForthBoundExpressionTest, NativeInputLayoutsSeparatePhysicalCarriers)
     {
         SCOPED_TRACE(test.name);
         const NamesAndTypes input{{"value", test.carrier}};
-        const auto fields = resolveInputFields(input, {test.admitted}, {});
+        const auto fields = resolveInputFields(input, {test.admitted}, {}, std::array<size_t, 1>{0});
         ASSERT_TRUE(fields.has_value());
         EXPECT_EQ(fields->at(0).tp, test.admitted.tp);
         EXPECT_EQ(fields->at(0).flags, test.admitted.flags
             & ~(test.carrier->isNullable() ? TiDB::ColumnFlagNotNull : 0));
         EXPECT_EQ(TiForthBound::integerHandoff(test.carrier, fields->at(0)), test.handoff);
-        EXPECT_FALSE(resolveInputFields(input, {test.refused}, {}).has_value());
+        EXPECT_FALSE(resolveInputFields(input, {test.refused}, {}, std::array<size_t, 1>{0}).has_value());
     }
 
     const NamesAndTypes datetime_input{{"value", std::make_shared<DataTypeMyDateTime>(6)}};
@@ -839,10 +837,10 @@ TEST_F(TiForthBoundExpressionTest, NativeInputLayoutsSeparatePhysicalCarriers)
     {
         auto invalid_datetime = datetime;
         invalid_datetime.decimal = fsp;
-        EXPECT_FALSE(resolveInputFields(datetime_input, {invalid_datetime}, {}).has_value());
+        EXPECT_FALSE(resolveInputFields(datetime_input, {invalid_datetime}, {}, std::array<size_t, 1>{0}).has_value());
         auto invalid_duration = duration;
         invalid_duration.decimal = fsp;
-        EXPECT_FALSE(resolveInputFields(duration_input, {invalid_duration}, {}).has_value());
+        EXPECT_FALSE(resolveInputFields(duration_input, {invalid_duration}, {}, std::array<size_t, 1>{0}).has_value());
     }
 }
 

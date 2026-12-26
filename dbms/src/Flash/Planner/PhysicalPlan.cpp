@@ -119,9 +119,8 @@ void PhysicalPlan::build(const tipb::Executor * executor)
     {
         GET_METRIC(tiflash_coprocessor_executor_count, type_limit).Increment();
         auto child = popBack();
-        if (TiForthBound::registered(context))
-            TiForthBound::limitChild(child, executor_id, executor->limit().limit());
-        pushBack(PhysicalLimit::build(executor_id, log, executor->limit(), child));
+        auto bound = TiForthBound::planLimit(context, executor_id, log->identifier(), executor->limit(), child);
+        pushBack(bound ? bound : PhysicalLimit::build(executor_id, log, executor->limit(), child));
         break;
     }
     case tipb::ExecType::TypeTopN:
@@ -133,7 +132,12 @@ void PhysicalPlan::build(const tipb::Executor * executor)
         GET_METRIC(tiflash_coprocessor_executor_count, type_sel).Increment();
         auto child = popBack();
         if (pushDownSelection(context, child, executor_id, executor->selection()))
-            pushBack(child);
+            pushBack(TiForthBound::planScanFilter(
+                context,
+                executor_id,
+                log->identifier(),
+                executor->selection(),
+                child));
         else
             pushBack(PhysicalFilter::build(context, executor_id, log, executor->selection(), child));
         break;

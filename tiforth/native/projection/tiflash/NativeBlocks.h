@@ -2,12 +2,12 @@
 // TiFlash owns the native query account, the input block and every retained column.
 #include <Columns/ColumnNullable.h>
 #include <Columns/ColumnsNumber.h>
-#include <Common/Allocator.h>
 #include <Common/MemoryTrackerSetter.h>
 #include <Common/TiFlashException.h>
 #include <Common/typeid_cast.h>
 #include <Core/Block.h>
 
+#include "../../tiflash/QueryAllocator.h"
 #include "ProjectionBridge.h"
 
 namespace DB::TiForthBlocks
@@ -35,18 +35,7 @@ inline int allocate(void * raw, size_t bytes, size_t alignment, size_t charge, v
     auto & account = **static_cast<std::shared_ptr<Account> *>(raw);
     try
     {
-        require(charge <= std::numeric_limits<Int64>::max(), "invalid native allocation charge");
-        TemporarilyDisableMemoryTracker disable_tls;
-        account.tracker->alloc(static_cast<Int64>(charge));
-        try
-        {
-            *out = bytes ? Allocator<false>().alloc(bytes, alignment) : reinterpret_cast<void *>(alignment);
-        }
-        catch (...)
-        {
-            account.tracker->free(static_cast<Int64>(charge));
-            throw;
-        }
+        *out = TiForthBridge::QueryAllocator::allocate(*account.tracker, bytes, alignment, charge);
         ++account.audit->grants;
         return 0;
     }
@@ -65,10 +54,7 @@ inline int allocate(void * raw, size_t bytes, size_t alignment, size_t charge, v
 inline void release(void * raw, void * address, size_t bytes, size_t charge) noexcept
 {
     auto & account = **static_cast<std::shared_ptr<Account> *>(raw);
-    TemporarilyDisableMemoryTracker disable_tls;
-    if (bytes)
-        Allocator<false>().free(address, bytes);
-    account.tracker->free(static_cast<Int64>(charge));
+    TiForthBridge::QueryAllocator::release(*account.tracker, address, bytes, charge);
     ++account.audit->releases;
 }
 

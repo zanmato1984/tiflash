@@ -5,14 +5,16 @@ use super::{
     native_error::{NativeError, slice},
     native_type,
 };
+mod columns;
 mod plan;
 mod stream;
+pub(crate) use columns::{Composition, HostField, PageColumn};
 use std::{
     ffi::{c_char, c_void},
     panic::{AssertUnwindSafe, catch_unwind},
     ptr,
 };
-pub(crate) use stream::InputPrefix;
+pub(crate) use stream::PipeCall;
 use tiforth_functions::scalar::RegistryError;
 use tiforth_host_binding::Decline;
 use tiforth_operator::UnsupportedOperator;
@@ -223,12 +225,33 @@ pub struct WarningBudget {
 pub struct FragmentPipe {
     plan: *const plan::Plan,
     warning_budget: *const WarningBudget,
+    /// The page columns the plan reads, in its slot order.
     input_slots: *const usize,
     input_count: usize,
-    prune_inputs: bool,
+    /// The page columns a Projection keeps, ahead of its results.
+    carried_slots: *const usize,
+    carried_count: usize,
+    /// A LIMIT without a plan: the rows it passes over all lanes.
+    limit: *const u64,
+}
+
+/// `BoundFlashFragmentColumns`: the width of the host's pages, and the columns
+/// of the last page the host receives.
+#[repr(C)]
+pub struct FragmentColumns {
+    input_width: usize,
+    exports: *const usize,
+    export_count: usize,
 }
 
 impl FragmentPipe {
+    unsafe fn member(&self) -> Result<stream::Member<'_>, Failure> {
+        match unsafe { self.limit.as_ref() } {
+            Some(&rows) => Ok(stream::Member::Limit(rows)),
+            None => unsafe { self.planned() }.map(stream::Member::Expression),
+        }
+    }
+
     unsafe fn planned(&self) -> Result<stream::PlannedPipe<'_>, Failure> {
         let plan = unsafe { self.plan.as_ref() }
             .ok_or_else(|| Failure::protocol("missing TiFlash expression pipe plan"))?;
@@ -238,28 +261,39 @@ impl FragmentPipe {
                 max_rows: budget.max_rows,
             }
         });
-        let inputs = if self.prune_inputs {
-            Some(unsafe { slice(self.input_slots, self.input_count) }?)
-        } else {
-            None
-        };
         Ok(stream::PlannedPipe {
             plan,
             budget,
-            inputs,
+            inputs: unsafe { slice(self.input_slots, self.input_count) }?,
+            carried: unsafe { slice(self.carried_slots, self.carried_count) }?,
         })
     }
 }
 
-pub(crate) unsafe fn prefix_output_schema(
-    pipe: &FragmentPipe,
-) -> Result<arrow_schema::SchemaRef, Failure> {
-    let planned = unsafe { pipe.planned()? };
-    stream::prefix_output_schema(planned.plan)
+/// The members of a fragment and the pages they hand on.
+pub(crate) struct Prefix<'a> {
+    members: Vec<stream::Member<'a>>,
+    width: usize,
+    pub composition: Composition<'a>,
 }
 
-pub(crate) unsafe fn input_prefix<T>(
-    pipes: &[FragmentPipe],
+/// The expressions `pipes` below an aggregation, over a host page of `width`
+/// columns.
+pub(crate) unsafe fn prefix(pipes: &[FragmentPipe], width: usize) -> Result<Prefix<'_>, Failure> {
+    let members = pipes
+        .iter()
+        .map(|pipe| unsafe { pipe.member() })
+        .collect::<Result<Vec<_>, _>>()?;
+    let composition = Composition::new(width, &members)?;
+    Ok(Prefix {
+        members,
+        width,
+        composition,
+    })
+}
+
+pub(crate) fn input_prefix<T>(
+    prefix: &Prefix<'_>,
     memory: tiforth_memory::HostMemory,
     lanes: usize,
     report: impl Fn(
@@ -270,17 +304,21 @@ pub(crate) unsafe fn input_prefix<T>(
     + Send
     + Sync
     + 'static,
-) -> Result<InputPrefix<T>, Failure>
+    observe: impl Fn(usize, PipeCall) + Copy + Send + Sync + 'static,
+) -> Result<Vec<broken_pipeline::SharedPipeOp<T>>, Failure>
 where
     T: broken_pipeline::PipelineTypes<Batch = tiforth_pipeline::types::Batch> + 'static,
     T::Error:
         From<arrow_schema::ArrowError> + From<tiforth_operator::expression_program::ProgramError>,
 {
-    let plans = pipes
-        .iter()
-        .map(|pipe| unsafe { pipe.planned() })
-        .collect::<Result<Vec<_>, _>>()?;
-    stream::input_prefix(&plans, memory, lanes, report)
+    stream::input_prefix(
+        &prefix.members,
+        prefix.width,
+        memory,
+        lanes,
+        report,
+        observe,
+    )
 }
 
 pub(crate) use stream::display;
@@ -288,6 +326,7 @@ pub(crate) use stream::display;
 pub unsafe extern "C" fn tiflash_start_expression_fragment(
     pipes: *const FragmentPipe,
     pipe_count: usize,
+    columns: FragmentColumns,
     lanes: *const stream::HostLane,
     lane_count: usize,
     msg: Message,
@@ -302,11 +341,12 @@ pub unsafe extern "C" fn tiflash_start_expression_fragment(
         let lanes = (0..lane_count)
             .map(|index| unsafe { ptr::read(lanes.add(index)) })
             .collect();
-        let pipes = unsafe { slice(pipes, pipe_count) }?
+        let members = unsafe { slice(pipes, pipe_count) }?
             .iter()
-            .map(|pipe| unsafe { pipe.planned() })
+            .map(|pipe| unsafe { pipe.member() })
             .collect::<Result<Vec<_>, Failure>>()?;
-        stream::Run::start_fragment(&pipes, lanes)
+        let exports = unsafe { slice(columns.exports, columns.export_count) }?;
+        stream::Run::start_fragment(&members, columns.input_width, exports, lanes)
     })
     .map_or(ptr::null_mut(), |r| Box::into_raw(Box::new(r)))
 }
@@ -324,6 +364,10 @@ pub unsafe extern "C" fn tiflash_push_plan(
             .push(task, page)
     })
     .map_or(1, |status| status as i32)
+}
+#[unsafe(no_mangle)]
+pub extern "C" fn tiflash_limit_satisfied(run: &stream::Run) -> bool {
+    run.limit_satisfied()
 }
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn tiflash_drop_plan_run(p: *mut stream::Run) {
