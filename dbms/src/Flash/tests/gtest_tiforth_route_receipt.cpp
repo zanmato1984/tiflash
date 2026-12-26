@@ -852,13 +852,22 @@ try
         context.context->setSetting("tiforth_enabled", Field(was_enabled));
         context.context->setSetting("tiforth_route_receipt", Field(was_receipt));
     });
-    const auto converted = [&](bool filter, const ASTPtr & counted) {
-        auto input = context.scan("test_db", "boundary");
+    constexpr size_t rows = 4;
+    constexpr size_t width = 100;
+    std::vector<String> strings;
+    for (size_t row = 0; row < rows; ++row)
+        strings.emplace_back(width, static_cast<char>('a' + row));
+    context.addMockTable(
+        {"test_db", "strings"},
+        {{"a", TiDB::TP::TypeLongLong}, {"s", TiDB::TP::TypeString}},
+        {toVec<Int64>("a", {1, 2, 3, 4}), toVec<String>("s", strings)});
+    const auto converted = [&](bool filter, const ASTPtr & counted, Int32 collation) {
+        auto input = context.scan("test_db", "strings");
         if (filter)
             input.filter(gt(col("a"), lit(Field(Int64{1}))));
         const auto request = likeTiDB(input.aggregation({Count(counted)}, {col("s")}).build(context));
         auto & aggregation = *request->mutable_root_executor()->mutable_aggregation();
-        aggregation.mutable_group_by(0)->mutable_field_type()->set_collate(-TiDB::ITiDBCollator::UTF8MB4_GENERAL_CI);
+        aggregation.mutable_group_by(0)->mutable_field_type()->set_collate(collation);
         const auto off = runArm(request, false, true);
         const auto on = runArm(request, true, true);
         EXPECT_TRUE(columnsEqual(off.result, on.result, /*_restrict=*/false));
@@ -871,12 +880,18 @@ try
         }
         return bytes;
     };
+    // A key without a collator is read as bytes, once. A key with one is read
+    // under it, and as bytes by the FIRST_ROW that returns the key and by COUNT(s).
     for (const bool filter : {false, true})
     {
-        SCOPED_TRACE(filter);
-        const auto once = converted(filter, col("a"));
-        EXPECT_GT(once, 0U);
-        EXPECT_EQ(converted(filter, col("s")), once);
+        for (const auto * const counted : {"a", "s"})
+        {
+            SCOPED_TRACE(fmt::format("filter={} counted={}", filter, counted));
+            const auto bytes = converted(filter, col(counted), TiDB::ITiDBCollator::UTF8MB4_GENERAL_CI);
+            const auto collated = converted(filter, col(counted), -TiDB::ITiDBCollator::UTF8MB4_GENERAL_CI);
+            EXPECT_GE(bytes, rows * width);
+            EXPECT_LT(collated, bytes + rows * width);
+        }
     }
 }
 CATCH
