@@ -10,7 +10,7 @@ use super::{
     plan::Plan,
     stream::{Member, PlannedPipe},
 };
-use arrow_array::{RecordBatch, RecordBatchOptions};
+use arrow_array::RecordBatch;
 use arrow_schema::{ArrowError, FieldRef, Schema, SchemaRef};
 use broken_pipeline::{BpResult, OpOutput, PipeOperator, PipelineTypes, SharedPipeOp, TaskContext};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -21,7 +21,7 @@ use tiforth_operator::{
     expression_program::ProgramError,
     slot_projection::SlotProjection,
 };
-use tiforth_types::{ErrorCode, Origin};
+use tiforth_types::{BatchPage, ErrorCode, Origin, PageColumn};
 
 /// How the program that reads a host column declares it.
 #[derive(Clone)]
@@ -31,7 +31,7 @@ pub(crate) struct HostField {
 }
 
 #[derive(Clone, Copy)]
-pub(crate) enum PageColumn<'a> {
+pub(crate) enum ColumnSource<'a> {
     /// A column of the host's page, by its position there.
     Host(usize),
     /// A result of a Projection.
@@ -42,7 +42,7 @@ pub(crate) enum PageColumn<'a> {
 pub(crate) struct Composition<'a> {
     /// The declaration of each host column; `None` when no expression reads it.
     pub hosts: Vec<Option<HostField>>,
-    pub page: Vec<PageColumn<'a>>,
+    pub page: Vec<ColumnSource<'a>>,
 }
 
 fn slot<T: Copy>(page: &[T], slot: usize) -> Result<T, Failure> {
@@ -54,7 +54,7 @@ fn slot<T: Copy>(page: &[T], slot: usize) -> Result<T, Failure> {
 impl<'a> Composition<'a> {
     pub(super) fn new(width: usize, members: &[Member<'a>]) -> Result<Self, Failure> {
         let mut hosts = vec![None; width];
-        let mut page: Vec<_> = (0..width).map(PageColumn::Host).collect();
+        let mut page: Vec<_> = (0..width).map(ColumnSource::Host).collect();
         for member in members {
             let Member::Expression(PlannedPipe {
                 plan,
@@ -70,7 +70,7 @@ impl<'a> Composition<'a> {
                 return Err(Failure::protocol("wrong TiFlash expression input width"));
             }
             for (field, &input) in declared.zip(inputs) {
-                if let PageColumn::Host(host) = slot(&page, input)? {
+                if let ColumnSource::Host(host) = slot(&page, input)? {
                     hosts[host].get_or_insert(field);
                 }
             }
@@ -78,7 +78,9 @@ impl<'a> Composition<'a> {
                 page = carried
                     .iter()
                     .map(|&kept| slot(&page, kept))
-                    .chain((0..plan.outputs.len()).map(|index| Ok(PageColumn::Result(plan, index))))
+                    .chain(
+                        (0..plan.outputs.len()).map(|index| Ok(ColumnSource::Result(plan, index))),
+                    )
                     .collect::<Result<_, _>>()?;
             }
         }
@@ -88,8 +90,8 @@ impl<'a> Composition<'a> {
     /// The host's NOT NULL declaration of the page column at `exported`.
     pub(super) fn nullable(&self, exported: usize) -> Result<bool, Failure> {
         match slot(&self.page, exported)? {
-            PageColumn::Host(host) => self.host(host).map(|host| host.field.is_nullable()),
-            PageColumn::Result(plan, index) => Ok(plan.output_nullable[index]),
+            ColumnSource::Host(host) => self.host(host).map(|host| host.field.is_nullable()),
+            ColumnSource::Result(plan, index) => Ok(plan.output_nullable[index]),
         }
     }
 
@@ -204,9 +206,9 @@ where
                 let origin = input_origin(&kept, &self.memory)?;
                 let results = materialize(out, &self.memory)?;
                 let next = if carried.is_empty() {
-                    results
+                    results.into()
                 } else {
-                    Arc::new(self.append(carried, &kept, &results)?)
+                    self.append(carried, &kept, &results)?
                 };
                 Batch::all(next)
                     .with_origin(origin)
@@ -221,12 +223,24 @@ where
         carried: &[usize],
         kept: &Batch,
         results: &RecordBatch,
-    ) -> Result<RecordBatch, ArrowError> {
+    ) -> Result<BatchPage, ArrowError> {
         let page = kept.page();
         let columns = carried
             .iter()
-            .map(|&column| take_rows(page.column(column), kept.rows(), &self.memory))
-            .chain(results.columns().iter().cloned().map(Ok))
+            .map(|&column| match page.column(column) {
+                PageColumn::Dense(column) => {
+                    take_rows(column, kept.rows(), &self.memory).map(PageColumn::Dense)
+                }
+                constant => Ok(constant.cloned()),
+            })
+            .chain(
+                results
+                    .columns()
+                    .iter()
+                    .cloned()
+                    .map(PageColumn::Dense)
+                    .map(Ok),
+            )
             .collect::<Result<Vec<_>, _>>()?;
         let (from, computed) = (page.schema_ref(), results.schema_ref());
         let joined = || {
@@ -247,11 +261,7 @@ where
             // A physical NULL widened a declaration of this page.
             joined()
         };
-        RecordBatch::try_new_with_options(
-            schema,
-            columns,
-            &RecordBatchOptions::new().with_row_count(Some(results.num_rows())),
-        )
+        BatchPage::try_new(schema, columns, results.num_rows())
     }
 }
 

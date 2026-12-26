@@ -321,7 +321,7 @@ impl NativeInput {
         // A non-null native Block transfers its lease to the bridge.
         let owner = Arc::new(unsafe { page.as_ptr().read() });
         let batch = arrays::import(owner, &self.schema, &self.memory, &self.fsp)?;
-        Ok(Batch::all(Arc::new(batch)))
+        Ok(Batch::all(batch))
     }
 }
 
@@ -1564,8 +1564,8 @@ mod tests {
             let batch = output.page.take().unwrap();
             assert_eq!(batch.len(), 1);
             assert_eq!(batch.page().num_columns(), 2);
-            for (column, expected) in batch.page().columns().iter().zip([key, count]) {
-                let result = arrays::output(column).unwrap();
+            for (column, expected) in batch.page().columns().zip([key, count]) {
+                let result = arrays::output(column.into_array()).unwrap();
                 let (_, values) = unsafe { arrays::native::values(&result, 1) };
                 assert_eq!(values, [Some(arrow_buffer::i256::from_i128(expected))]);
             }
@@ -1717,8 +1717,7 @@ mod tests {
             batch
                 .page()
                 .columns()
-                .iter()
-                .any(|column| column.is_null(0))
+                .any(|column| column.into_array().is_null(0))
         );
         if filter_null {
             use broken_pipeline::PipeOperator;

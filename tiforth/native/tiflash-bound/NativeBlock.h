@@ -88,14 +88,12 @@ struct NativePage
         std::vector<int32_t> offsets;
     };
     std::vector<Converted> legacy;
-    Columns dense;
     BoundFlashPage describe(
         const Names & wanted,
         const std::vector<size_t> & prehashed = {},
         UInt32 (*hash)(StringRef) = nullptr,
         BoundaryLane * lane = nullptr)
     {
-        const auto n = block.rows();
         const auto hashed = [&](size_t slot) {
             return hash && std::find(prehashed.begin(), prehashed.end(), slot) != prehashed.end();
         };
@@ -113,15 +111,14 @@ struct NativePage
                 continue;
             }
             const auto & f = block.getByName(name);
-            auto converted = f.column->convertToFullColumnIfConst();
-            // A constant expanded for the bridge is host staging.
-            if (lane && converted)
-                staged += converted->byteSize();
-            const auto & original = dense.emplace_back(converted ? std::move(converted) : f.column);
-            const auto * nullable = typeid_cast<const ColumnNullable *>(original.get());
-            const auto & col = nullable ? nullable->getNestedColumn() : *original;
+            const auto * constant = typeid_cast<const ColumnConst *>(f.column.get());
+            const auto & stored = constant ? constant->getDataColumn() : *f.column;
+            const size_t n = stored.size();
+            const auto * nullable = typeid_cast<const ColumnNullable *>(&stored);
+            const auto & col = nullable ? nullable->getNestedColumn() : stored;
             auto & copy = legacy.emplace_back();
             BoundFlashArray a{};
+            a.constant = constant;
             a.nulls = nullable ? nullable->getNullMapData().data() : nullptr;
             const auto type = removeNullable(f.type)->getTypeId();
             if (type == TypeIndex::String)
@@ -225,12 +222,12 @@ struct NativePage
         if (lane)
         {
             live = lane->liveBytes();
-            lane->staged(staged, n);
+            lane->staged(staged, block.rows());
         }
         return {
             arrays.data(),
             arrays.size(),
-            n,
+            block.rows(),
             this,
             [](void * p) { delete static_cast<NativePage *>(p); },
             lane ? lane->bridge() : nullptr};

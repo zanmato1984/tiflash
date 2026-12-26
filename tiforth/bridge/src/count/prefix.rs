@@ -13,14 +13,14 @@ use tiforth_functions::scalar::{ConditionLevel, KernelError};
 use tiforth_memory::{HostMemory, ScalarLayout, SiteId};
 use tiforth_operator::{batch_rows::materialized, expression_program::ProgramError};
 use tiforth_types::{
-    DecimalIntermediateLayout, IntegerStorage, IntegerWord, SqlKind, SqlType,
-    record_batch_with_source_validity, statement::RenderedCondition, with_integer_storage,
+    BatchPage, DecimalIntermediateLayout, IntegerStorage, IntegerWord, PageColumn, SqlKind,
+    SqlType, statement::RenderedCondition, with_integer_storage,
 };
 
 use super::{Batch, BoundCount, Error, NativeInput, Types};
 use crate::{
     arrays::pack_decimal_intermediate,
-    bound::{self, Composition, HostField, PageColumn},
+    bound::{self, ColumnSource, Composition, HostField},
     native_error::slice,
 };
 
@@ -286,7 +286,7 @@ fn prefix_columns(
         .zip(aggregate.fields().iter().zip(fsp))
         .map(|(&slot, (expected, &fsp))| {
             let carrier = match *composition.page.get(slot).ok_or_else(incompatible)? {
-                PageColumn::Host(host) => match &composition.hosts[host] {
+                ColumnSource::Host(host) => match &composition.hosts[host] {
                     Some(read) => Carrier::plan(&read.field, expected),
                     None => {
                         composition.hosts[host] = Some(HostField {
@@ -296,7 +296,7 @@ fn prefix_columns(
                         Some(Carrier::Shared)
                     }
                 },
-                PageColumn::Result(plan, index) => {
+                ColumnSource::Result(plan, index) => {
                     let results = plan.result_schema().map_err(|_| incompatible())?;
                     Carrier::plan(results.field(index), expected)
                 }
@@ -341,17 +341,20 @@ impl PipeOperator<Types> for AggregateInput {
             .columns
             .iter()
             .map(|(slot, carrier)| {
-                let source = page
-                    .columns()
-                    .get(*slot)
-                    .ok_or(Error::InvalidState("aggregate prefix omitted a column"))?;
-                carrier.column(source, &self.memory)
+                if *slot >= page.num_columns() {
+                    return Err(Error::InvalidState("aggregate prefix omitted a column"));
+                }
+                let source = page.column(*slot);
+                let column = carrier.column(source.into_array(), &self.memory)?;
+                Ok(if source.is_constant() {
+                    PageColumn::Constant(column)
+                } else {
+                    PageColumn::Dense(column)
+                })
             })
             .collect::<Result<Vec<_>, _>>()?;
-        let page = record_batch_with_source_validity(&self.schema, columns, page.num_rows())?;
-        let output = input
-            .with_page(Arc::new(page))
-            .map_err(ProgramError::Layout)?;
+        let page = BatchPage::with_source_validity(&self.schema, columns, page.num_rows())?;
+        let output = input.with_page(page).map_err(ProgramError::Layout)?;
         Ok(OpOutput::PipeEven(output))
     }
 }
@@ -371,7 +374,7 @@ mod tests {
     fn a_column_only_the_aggregate_reads_is_imported_as_it_declares_it() {
         let read = Arc::new(Field::new("0", DataType::Int64, true));
         let expected = Arc::new(Field::new("sum", DataType::UInt64, false));
-        let page = vec![PageColumn::Host(0), PageColumn::Host(1)];
+        let page = vec![ColumnSource::Host(0), ColumnSource::Host(1)];
         let compose = || Composition {
             hosts: vec![
                 Some(HostField {

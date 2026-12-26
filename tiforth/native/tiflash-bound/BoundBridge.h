@@ -22,8 +22,10 @@ struct BoundFlashField
     size_t elems;
 };
 // tag: 0 ColumnRef, 1 Int64, 2 Uint64, 3 Float64, 4 String/Bytes, 5 MysqlTime,
-// 6 Null, 7 ScalarFunc, 8 MysqlBit (a binary literal). A constant's bytes, or
-// a call's raw tipb Expr.val, are borrowed in bytes/size.
+// 6 Null, 7 ScalarFunc, 8 MysqlBit (a binary literal), 9 MysqlDuration,
+// 10 MysqlDecimal (bytes: its coefficient as a 32-byte word; number: its scale),
+// 11 TiDBVectorFloat32. A constant's bytes, or a call's raw tipb Expr.val, are
+// borrowed in bytes/size.
 struct BoundFlashExpr
 {
     BoundFlashField field;
@@ -117,6 +119,8 @@ struct BoundFlashArray
     // Decimal256 is a signed magnitude only the host can read: write `rows`
     // of its coefficients from `first` as 32-byte two's complement words.
     void (*coefficients)(const void * values, size_t first, size_t rows, uint8_t * words);
+    // The buffers hold one value, which every row of the page has.
+    bool constant;
 };
 // The boundary conversion receipt of one TiForth operator lane (plan #190
 // section 10, bridge/src/boundary.rs). The host passes it only with the route
