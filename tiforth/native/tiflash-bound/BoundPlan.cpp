@@ -4,6 +4,7 @@
 #include "RouteLog.h"
 
 #include <Common/Exception.h>
+#include <Common/MyTime.h>
 #include <Common/Stopwatch.h>
 #include <DataTypes/DataTypeArray.h>
 #include <DataTypes/DataTypeNullable.h>
@@ -19,6 +20,7 @@
 #include <Poco/JSON/Object.h>
 #include <TiDB/Decode/TypeMapping.h>
 #include <TiDB/Schema/TiDB.h>
+#include <common/DateLUT.h>
 #include <common/logger_useful.h>
 
 #ifdef TIFORTH_SERVER_ADAPTER
@@ -26,6 +28,7 @@
 #include <Flash/Planner/Plans/PhysicalTableScan.h>
 #endif
 
+#include <array>
 #include <bit>
 #include <cstdlib>
 #include <deque>
@@ -123,10 +126,29 @@ BoundFlashType describe(const tipb::FieldType & f)
 BoundFlashField describeField(const tipb::FieldType & f)
 { return {describe(f), f.charset().c_str(), static_cast<size_t>(f.elems_size())}; }
 
+// A TIMESTAMP constant in the session's time zone, as the columns an expression
+// reads are. Go encodes it in UTC (codec.EncodeMySQLTime).
+UInt64 sessionTimestamp(UInt64 utc, const TimezoneInfo & zone)
+{
+    if (zone.is_utc_timezone)
+        return utc;
+    UInt64 local = 0;
+    if (zone.is_name_based)
+        convertTimeZone(utc, local, DateLUT::instance("UTC"), *zone.timezone);
+    else
+        convertTimeZoneByOffset(utc, local, /*from_utc=*/true, zone.timezone_offset);
+    return local;
+}
+
 // The plan exactly as tipb states it: the shared binding reads each call's
 // signature, declarations and raw metadata and derives every option itself.
 struct Encoding
 {
+    explicit Encoding(const TimezoneInfo & zone_)
+        : zone(zone_)
+    {}
+
+    const TimezoneInfo & zone;
     // The child slots the expressions read, ascending, and their declarations.
     // The program sees these columns alone, in this order.
     std::vector<size_t> slots;
@@ -175,8 +197,9 @@ struct Encoding
             item.tag = 2;
             item.number = decodeDAGUInt64(e.val());
             break;
+        case tipb::Float32:
         case tipb::Float64:
-            item.tag = 3;
+            item.tag = e.tp() == tipb::Float32 ? 12 : 3;
             item.number = std::bit_cast<UInt64>(decodeDAGFloat64(e.val()));
             break;
         case tipb::String:
@@ -188,6 +211,22 @@ struct Encoding
         case tipb::MysqlTime:
             item.tag = 5;
             item.number = decodeDAGUInt64(e.val());
+            if (e.field_type().tp() == TiDB::TypeTimestamp)
+                item.number = sessionTimestamp(item.number, zone);
+            break;
+        case tipb::MysqlDuration:
+            item.tag = 9;
+            item.number = decodeDAGInt64(e.val());
+            break;
+        case tipb::MysqlDecimal:
+            item.tag = 10;
+            item.bytes = reinterpret_cast<const uint8_t *>(e.val().data());
+            item.size = e.val().size();
+            break;
+        case tipb::TiDBVectorFloat32:
+            item.tag = 11;
+            item.bytes = reinterpret_cast<const uint8_t *>(e.val().data());
+            item.size = e.val().size();
             break;
         case tipb::Null:
             item.tag = 6;
@@ -199,7 +238,6 @@ struct Encoding
             item.size = e.val().size();
             break;
         case tipb::MysqlBit:
-            // Go serializes a KindBinaryLiteral constant as MysqlBit.
             item.tag = 8;
             item.bytes = reinterpret_cast<const uint8_t *>(e.val().data());
             item.size = e.val().size();
@@ -772,7 +810,7 @@ PhysicalPlanNodePtr plan(
         audit = it->second.audit;
         full_read = it->second.full_read;
     }
-    Encoding encoded;
+    Encoding encoded(ctx.getTimezoneInfo());
     const auto & dag = ctx.getDAGContext()->dag_request;
     const auto & child_schema = child->getSchema();
     std::vector<std::optional<BoundFlashType>> source(child_schema.size());

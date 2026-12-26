@@ -23,10 +23,12 @@
 
 #include <Common/MemoryTrackerSetter.h>
 #include <Common/TiFlashException.h>
+#include <Flash/Coprocessor/DAGCodec.h>
 #include <Flash/Executor/PipelineExecutorContext.h>
 #include <Flash/Pipeline/Exec/PipelineExecBuilder.h>
 #include <Flash/Planner/PhysicalPlan.h>
 #include <Flash/Planner/PhysicalPlanVisitor.h>
+#include <IO/Buffer/WriteBufferFromString.h>
 #include <Interpreters/Context.h>
 #include <Poco/JSON/Array.h>
 #include <Poco/JSON/Object.h>
@@ -1461,6 +1463,314 @@ TEST_F(TiForthRouteReceiptTest, ProjectionFeedsDecimalSumWithoutAnIntermediateBl
     EXPECT_GE(peak, 8U * 32);
 }
 
+// Go sends a constant in its datum's encoding and declares its type apart
+// (pkg/expression/expr_to_pb.go encodeDatum). The stage that reads one runs in
+// TiForth, and returns what TiFlash and Go do.
+TEST_F(TiForthRouteReceiptTest, AConstantOfEveryPushedKindRunsInTiForth)
+try
+{
+    enablePipeline(true);
+    const UInt64 was_enabled = context.context->getSettingsRef().tiforth_enabled;
+    const UInt64 was_receipt = context.context->getSettingsRef().tiforth_route_receipt;
+    SCOPE_EXIT({
+        context.context->setSetting("tiforth_enabled", Field(was_enabled));
+        context.context->setSetting("tiforth_route_receipt", Field(was_receipt));
+    });
+    const auto packed = [](UInt16 month, UInt16 day, UInt16 hour) {
+        return MyDateTime(1994, month, day, hour, 0, 0, 0).toPackedUInt();
+    };
+    context.addMockTable(
+        {"test_db", "constants"},
+        {{"d", TiDB::TP::TypeNewDecimal},
+         {"f", TiDB::TP::TypeFloat},
+         {"day", TiDB::TP::TypeDate},
+         {"at", TiDB::TP::TypeTimestamp},
+         {"span", TiDB::TP::TypeTime}},
+        {createColumn<Nullable<Decimal64>>(std::make_tuple(12, 3), {"9.989", "9.991", "1.245", {}}, "d"),
+         toNullableVec<Float32>("f", {1.1F, 1.0F, 2.0F, {}}),
+         toNullableVec<MyDate>("day", {packed(1, 1, 0), packed(1, 2, 0), packed(12, 31, 0), {}}),
+         toNullableVec<MyDateTime>("at", {packed(1, 1, 11), packed(1, 1, 12), packed(1, 1, 13), {}}),
+         createColumn<Nullable<MyDuration>>({3'600'000'000'000L, -3'600'000'000'000L, 0L, {}}, "span")});
+    enum Slot
+    {
+        D,
+        F,
+        DAY,
+        AT,
+        SPAN
+    };
+
+    const auto type = [](int tp, int width, int scale) {
+        tipb::FieldType result;
+        result.set_tp(tp);
+        result.set_flag(0);
+        result.set_flen(width);
+        result.set_decimal(scale);
+        result.set_collate(-TiDB::ITiDBCollator::BINARY);
+        return result;
+    };
+    const auto decimal = [&](int width, int scale) {
+        return type(TiDB::TypeNewDecimal, width, scale);
+    };
+    const auto integer = type(TiDB::TypeLongLong, 20, 0);
+    const std::vector<tipb::FieldType> columns{
+        decimal(12, 3),
+        type(TiDB::TypeFloat, 12, -1),
+        type(TiDB::TypeDate, 10, 0),
+        type(TiDB::TypeTimestamp, 19, 0),
+        type(TiDB::TypeTime, 10, 0)};
+    const auto column = [&](Slot slot) {
+        WriteBufferFromOwnString encoded;
+        encodeDAGInt64(slot, encoded);
+        tipb::Expr expr;
+        expr.set_tp(tipb::ExprType::ColumnRef);
+        expr.set_val(encoded.releaseStr());
+        *expr.mutable_field_type() = columns[slot];
+        return expr;
+    };
+    const auto constant = [](tipb::ExprType tp, const tipb::FieldType & declared, const auto & encode) {
+        WriteBufferFromOwnString encoded;
+        encode(encoded);
+        tipb::Expr expr;
+        expr.set_tp(tp);
+        expr.set_val(encoded.releaseStr());
+        *expr.mutable_field_type() = declared;
+        return expr;
+    };
+    const auto number = [&](Int32 coefficient, UInt32 scale, const tipb::FieldType & declared) {
+        return constant(tipb::ExprType::MysqlDecimal, declared, [&](WriteBuffer & out) {
+            encodeDAGDecimal(DecimalField<Decimal32>(Decimal32(coefficient), scale), out);
+        });
+    };
+    const auto time = [&](UInt64 value, const tipb::FieldType & declared) {
+        return constant(tipb::ExprType::MysqlTime, declared, [&](WriteBuffer & out) { encodeDAGUInt64(value, out); });
+    };
+    const auto null = [&](const tipb::FieldType & declared) {
+        return constant(tipb::ExprType::Null, declared, [](WriteBuffer &) {});
+    };
+    const auto two = constant(tipb::ExprType::Int64, integer, [](WriteBuffer & out) { encodeDAGInt64(2, out); });
+    const auto narrow
+        = constant(tipb::ExprType::Float32, columns[F], [](WriteBuffer & out) { encodeDAGFloat32(1.1F, out); });
+    const auto folded
+        = constant(tipb::ExprType::Float64, columns[F], [](WriteBuffer & out) { encodeDAGFloat64(1.1, out); });
+    const auto zero
+        = constant(tipb::ExprType::MysqlDuration, columns[SPAN], [](WriteBuffer & out) { encodeDAGInt64(0, out); });
+    const auto call = [](tipb::ScalarFuncSig sig, const tipb::FieldType & declared, std::vector<tipb::Expr> arguments) {
+        tipb::Expr expr;
+        expr.set_tp(tipb::ExprType::ScalarFunc);
+        expr.set_sig(sig);
+        *expr.mutable_field_type() = declared;
+        for (auto & argument : arguments)
+            *expr.add_children() = std::move(argument);
+        return expr;
+    };
+    using Sig = tipb::ScalarFuncSig;
+    const auto dearer = call(Sig::GTDecimal, integer, {column(D), number(999, 2, decimal(3, 2))});
+    using Ints = std::vector<std::optional<Int64>>;
+    using Texts = std::vector<std::optional<String>>;
+    const auto ints = [](const Ints & values) {
+        return toNullableVec<Int64>(values);
+    };
+    const auto decimals = [](int width, int scale, const Texts & values) {
+        return createColumn<Nullable<Decimal64>>(std::make_tuple(width, scale), values);
+    };
+    struct Case
+    {
+        String name;
+        tipb::Expr expr;
+        ColumnWithTypeAndName expected;
+    };
+    const std::vector<Case> cases{
+        {"d > 9.99", dearer, ints({0, 1, 0, {}})},
+        {"d * 1.1",
+         call(Sig::MultiplyDecimal, decimal(14, 4), {column(D), number(11, 1, decimal(2, 1))}),
+         decimals(14, 4, {"10.9879", "10.9901", "1.3695", {}})},
+        {"CASE WHEN d > 9.99 THEN 2 END", call(Sig::CaseWhenInt, integer, {dearer, two}), ints({{}, 2, {}, {}})},
+        {"CASE WHEN d > 9.99 THEN 0.5 END",
+         call(Sig::CaseWhenDecimal, decimal(2, 1), {dearer, number(5, 1, decimal(2, 1))}),
+         createColumn<Nullable<Decimal32>>(std::make_tuple(2, 1), Texts{{}, "0.5", {}, {}})},
+        // Go declares the constant at the comparison's scale and sends its own.
+        {"d > 1 declared DECIMAL(4,1)",
+         call(Sig::GTDecimal, integer, {column(D), number(1, 0, decimal(4, 1))}),
+         ints({1, 1, 1, {}})},
+        // Go folds 1/3 to nine digits and declares four.
+        {"d * (1/3)",
+         call(Sig::MultiplyDecimal, decimal(18, 7), {column(D), number(333333333, 9, decimal(6, 4))}),
+         decimals(18, 7, {"3.3296667", "3.3303333", "0.4150000", {}})},
+        {"IFNULL(d, NULL)",
+         call(Sig::IfNullDecimal, decimal(12, 3), {column(D), null(decimal(12, 3))}),
+         decimals(12, 3, {"9.989", "9.991", "1.245", {}})},
+        {"f >= 1.1 declared FLOAT", call(Sig::GEReal, integer, {column(F), narrow}), ints({1, 0, 1, {}})},
+        // Go folds CAST(1.1 AS FLOAT) to a double, and reads it as one.
+        {"f = CAST(1.1 AS FLOAT)", call(Sig::EQReal, integer, {column(F), folded}), ints({0, 0, 0, {}})},
+        {"day > DATE '1994-01-01'",
+         call(Sig::GTTime, integer, {column(DAY), time(packed(1, 1, 0), columns[DAY])}),
+         ints({0, 1, 1, {}})},
+        // 04:00 in UTC is noon in the session's zone.
+        {"at >= TIMESTAMP '1994-01-01 12:00:00'",
+         call(Sig::GETime, integer, {column(AT), time(packed(1, 1, 4), columns[AT])}),
+         ints({0, 1, 1, {}})},
+        {"span >= TIME '00:00:00'", call(Sig::GEDuration, integer, {column(SPAN), zero}), ints({1, 0, 1, {}})},
+    };
+    for (const auto & [name, expr, expected] : cases)
+    {
+        SCOPED_TRACE(name);
+        const auto request = context.scan("test_db", "constants")
+                                 .project({col("d"), col("f"), col("day"), col("at"), col("span")})
+                                 .build(context);
+        request->set_time_zone_name("Asia/Shanghai");
+        auto & project = *request->mutable_root_executor()->mutable_projection();
+        project.clear_exprs();
+        *project.add_exprs() = expr;
+        request->clear_output_offsets();
+        request->add_output_offsets(0);
+        auto & scan = *project.mutable_child()->mutable_tbl_scan();
+        for (size_t slot = 0; slot < columns.size(); ++slot)
+        {
+            scan.mutable_columns(slot)->set_columnlen(columns[slot].flen());
+            scan.mutable_columns(slot)->set_decimal(columns[slot].decimal());
+        }
+        const auto off = runArm(request, false, true);
+        const auto on = runArm(request, true, true);
+        ASSERT_COLUMNS_EQ_R(ColumnsWithTypeAndName{expected}, off.result);
+        ASSERT_COLUMNS_EQ_R(off.result, on.result);
+        expectNoNativeExecutor(on.records);
+    }
+}
+CATCH
+
+// Go declares a DECIMAL result UNSIGNED where it converts an unsigned integer
+// (the argument of an AVG, for one) or where every branch of an IFNULL, a CASE
+// or a COALESCE is UNSIGNED, and never for arithmetic. The flag changes one
+// value: the cast converts a signed operand of an UNSIGNED result through
+// uint64 (types/datum.go ProduceDecWithSpecifiedTp, builtin_cast.go
+// builtinCastIntAsDecimalSig). TiFlash's own cast does not read it.
+TEST_F(TiForthRouteReceiptTest, ADecimalUnsignedResultRunsInTiForth)
+try
+{
+    enablePipeline(true);
+    const UInt64 was_enabled = context.context->getSettingsRef().tiforth_enabled;
+    const UInt64 was_receipt = context.context->getSettingsRef().tiforth_route_receipt;
+    SCOPE_EXIT({
+        context.context->setSetting("tiforth_enabled", Field(was_enabled));
+        context.context->setSetting("tiforth_route_receipt", Field(was_receipt));
+    });
+    using Texts = std::vector<std::optional<String>>;
+    const auto narrow = [](const Texts & values, const String & name = "") {
+        return createColumn<Nullable<Decimal64>>(std::make_tuple(10, 2), values, name);
+    };
+    const auto wide = [](int width, int scale, const Texts & values) {
+        return createColumn<Nullable<Decimal128>>(std::make_tuple(width, scale), values);
+    };
+    context.addMockTable(
+        {"test_db", "unsigned_decimals"},
+        {{"u", TiDB::TP::TypeLongLong},
+         {"i", TiDB::TP::TypeLongLong},
+         {"p", TiDB::TP::TypeNewDecimal},
+         {"q", TiDB::TP::TypeNewDecimal}},
+        {toNullableVec<UInt64>("u", {0, 7, std::numeric_limits<UInt64>::max(), {}}),
+         toNullableVec<Int64>("i", {-1, 7, std::numeric_limits<Int64>::min(), {}}),
+         narrow({"12.34", "99999999.99", {}, "0.00"}, "p"),
+         narrow({"1.00", "2.00", "3.50", {}}, "q")});
+    enum Slot
+    {
+        WORD,
+        INTEGER,
+        LEFT,
+        RIGHT
+    };
+
+    const auto type = [](int tp, int width, int scale, bool is_unsigned) {
+        tipb::FieldType result;
+        result.set_tp(tp);
+        result.set_flag(is_unsigned ? TiDB::ColumnFlagUnsigned : 0);
+        result.set_flen(width);
+        result.set_decimal(scale);
+        result.set_collate(-TiDB::ITiDBCollator::BINARY);
+        return result;
+    };
+    const auto integer = type(TiDB::TypeLongLong, 20, 0, false);
+    const auto cast_result = type(TiDB::TypeNewDecimal, 20, 0, true);
+    const auto operand = type(TiDB::TypeNewDecimal, 10, 2, true);
+    const std::vector<tipb::FieldType> columns{type(TiDB::TypeLongLong, 20, 0, true), integer, operand, operand};
+    const auto column = [&](Slot slot) {
+        WriteBufferFromOwnString encoded;
+        encodeDAGInt64(slot, encoded);
+        tipb::Expr expr;
+        expr.set_tp(tipb::ExprType::ColumnRef);
+        expr.set_val(encoded.releaseStr());
+        *expr.mutable_field_type() = columns[slot];
+        return expr;
+    };
+    const auto call = [](tipb::ScalarFuncSig sig, const tipb::FieldType & declared, std::vector<tipb::Expr> arguments) {
+        tipb::Expr expr;
+        expr.set_tp(tipb::ExprType::ScalarFunc);
+        expr.set_sig(sig);
+        *expr.mutable_field_type() = declared;
+        for (auto & argument : arguments)
+            *expr.add_children() = std::move(argument);
+        return expr;
+    };
+    using Sig = tipb::ScalarFuncSig;
+    struct Case
+    {
+        String name;
+        tipb::Expr expr;
+        // Go's result, and TiFlash's own where it differs.
+        ColumnWithTypeAndName expected;
+        std::optional<ColumnWithTypeAndName> native = std::nullopt;
+    };
+    const std::vector<Case> cases{
+        {"CAST(u)",
+         call(Sig::CastIntAsDecimal, cast_result, {column(WORD)}),
+         wide(20, 0, {"0", "7", "18446744073709551615", {}})},
+        {"CAST(i)",
+         call(Sig::CastIntAsDecimal, cast_result, {column(INTEGER)}),
+         wide(20, 0, {"18446744073709551615", "7", "9223372036854775808", {}}),
+         wide(20, 0, {"-1", "7", "-9223372036854775808", {}})},
+        {"IFNULL(p, q)",
+         call(Sig::IfNullDecimal, operand, {column(LEFT), column(RIGHT)}),
+         narrow({"12.34", "99999999.99", "3.50", "0.00"})},
+        {"COALESCE(p, q)",
+         call(Sig::CoalesceDecimal, operand, {column(LEFT), column(RIGHT)}),
+         narrow({"12.34", "99999999.99", "3.50", "0.00"})},
+        {"CASE WHEN p > q THEN p ELSE q END",
+         call(
+             Sig::CaseWhenDecimal,
+             operand,
+             {call(Sig::GTDecimal, integer, {column(LEFT), column(RIGHT)}), column(LEFT), column(RIGHT)}),
+         narrow({"12.34", "99999999.99", "3.50", {}})},
+        {"p * q",
+         call(Sig::MultiplyDecimal, type(TiDB::TypeNewDecimal, 20, 4, false), {column(LEFT), column(RIGHT)}),
+         wide(20, 4, {"12.3400", "199999999.9800", {}, {}})},
+    };
+    for (const auto & [name, expr, expected, native] : cases)
+    {
+        SCOPED_TRACE(name);
+        const auto request = context.scan("test_db", "unsigned_decimals")
+                                 .project({col("u"), col("i"), col("p"), col("q")})
+                                 .build(context);
+        auto & project = *request->mutable_root_executor()->mutable_projection();
+        project.clear_exprs();
+        *project.add_exprs() = expr;
+        request->clear_output_offsets();
+        request->add_output_offsets(0);
+        auto & scan = *project.mutable_child()->mutable_tbl_scan();
+        for (size_t slot = 0; slot < columns.size(); ++slot)
+        {
+            scan.mutable_columns(slot)->set_flag(columns[slot].flag());
+            scan.mutable_columns(slot)->set_columnlen(columns[slot].flen());
+            scan.mutable_columns(slot)->set_decimal(columns[slot].decimal());
+        }
+        const auto off = runArm(request, false, true);
+        const auto on = runArm(request, true, true);
+        ASSERT_COLUMNS_EQ_R(ColumnsWithTypeAndName{native.value_or(expected)}, off.result);
+        ASSERT_COLUMNS_EQ_R(ColumnsWithTypeAndName{expected}, on.result);
+        expectNoNativeExecutor(on.records);
+    }
+}
+CATCH
+
 // The bridge borrows a DECIMAL of up to 128 bits, so the coefficient that
 // TiFlash left under a NULL enters TiForth too. One beyond the declared
 // precision changes no result and raises no error.
@@ -1664,10 +1974,8 @@ try
         context.context->setSetting("tiforth_enabled", Field(was_enabled));
         context.context->setSetting("tiforth_route_receipt", Field(was_receipt));
     });
-    const auto where
-        = likeTiDB(context.scan("test_db", "boundary")
-                                .filter(gt(col("a"), lit(Field(static_cast<Int64>(2)))))
-                                .build(context));
+    const auto where = likeTiDB(
+        context.scan("test_db", "boundary").filter(gt(col("a"), lit(Field(static_cast<Int64>(2))))).build(context));
     const auto & filter_id = where->root_executor().executor_id();
 
     // The switch alone: TiForth runs, and no lane exists to read a clock.
@@ -1713,9 +2021,9 @@ try
     EXPECT_FALSE(filter->has("round_trip_in_ns") || filter->has("round_trip_out_ns"));
 
     const auto chain = likeTiDB(context.scan("test_db", "boundary")
-                                             .filter(gt(col("a"), lit(Field(static_cast<Int64>(2)))))
-                                             .project({plusInt(col("a"), lit(Field(static_cast<Int64>(1))))})
-                                             .build(context));
+                                    .filter(gt(col("a"), lit(Field(static_cast<Int64>(2)))))
+                                    .project({plusInt(col("a"), lit(Field(static_cast<Int64>(1))))})
+                                    .build(context));
     const auto & projection = chain->root_executor();
     const auto & selection = projection.projection().child();
     const auto native_chain = runArm(chain, false, true);
