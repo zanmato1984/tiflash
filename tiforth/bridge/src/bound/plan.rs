@@ -17,7 +17,6 @@ use tiforth_functions::scalar::{ResultType, Scalar, SessionCapabilities};
 use tiforth_host_binding::{
     CallMetadata, CarrierSupport, ConstantKind, ConstantValue, DecimalCarrier, Decline,
     HostBinding, HostTree, NodeBinding, NodeKind, ScalarSig, TreeError, WireField,
-    semantics::{HostSemantics, NanSign},
 };
 use tiforth_operator::selection::SelectionPlan;
 use tiforth_types::{
@@ -82,18 +81,11 @@ const TIFLASH_CARRIERS: CarrierSupport =
         .with_output_codes(OUTPUT_CODES)
         .with_decimal_outputs(&[DecimalCarrier::Fitted, DecimalCarrier::Working]);
 
-/// TiFlash's process-wide binding: the standard catalog, SIGN's documented
-/// zero result for NaN and the declarations this bridge carries.
+/// TiFlash's process-wide binding: the standard catalog and the declarations
+/// this bridge carries.
 fn host_binding() -> &'static HostBinding {
     static BINDING: OnceLock<HostBinding> = OnceLock::new();
-    BINDING.get_or_init(|| {
-        HostBinding::new(
-            HostSemantics {
-                nan_sign: NanSign::Zero,
-            },
-            TIFLASH_CARRIERS,
-        )
-    })
+    BINDING.get_or_init(|| HostBinding::new(TIFLASH_CARRIERS))
 }
 
 pub struct Plan {
