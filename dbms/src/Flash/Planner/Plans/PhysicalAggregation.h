@@ -23,6 +23,11 @@
 
 namespace DB
 {
+namespace TiForthCount
+{
+struct PreparedCount;
+}
+
 class PhysicalAggregation : public PhysicalUnary
 {
 public:
@@ -88,6 +93,7 @@ private:
     const AutoPassThroughSwitcher auto_pass_through_switcher;
     AggregateDescriptions aggregate_descriptions;
     ExpressionActionsPtr expr_after_agg;
+    std::shared_ptr<const TiForthCount::PreparedCount> tiforth_plan;
     HashTableStatsProfileInfoPtr hash_table_stats_profile_info;
 };
 } // namespace DB
