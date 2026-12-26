@@ -1508,6 +1508,8 @@ try
     const auto two = constant(tipb::ExprType::Int64, integer, [](WriteBuffer & out) { encodeDAGInt64(2, out); });
     const auto narrow
         = constant(tipb::ExprType::Float32, columns[F], [](WriteBuffer & out) { encodeDAGFloat32(1.1F, out); });
+    const auto folded
+        = constant(tipb::ExprType::Float64, columns[F], [](WriteBuffer & out) { encodeDAGFloat64(1.1, out); });
     const auto zero
         = constant(tipb::ExprType::MysqlDuration, columns[SPAN], [](WriteBuffer & out) { encodeDAGInt64(0, out); });
     const auto call = [](tipb::ScalarFuncSig sig, const tipb::FieldType & declared, std::vector<tipb::Expr> arguments) {
@@ -1548,10 +1550,16 @@ try
         {"d > 1 declared DECIMAL(4,1)",
          call(Sig::GTDecimal, integer, {column(D), number(1, 0, decimal(4, 1))}),
          ints({1, 1, 1, {}})},
+        // Go folds 1/3 to nine digits and declares four.
+        {"d * (1/3)",
+         call(Sig::MultiplyDecimal, decimal(18, 7), {column(D), number(333333333, 9, decimal(6, 4))}),
+         decimals(18, 7, {"3.3296667", "3.3303333", "0.4150000", {}})},
         {"IFNULL(d, NULL)",
          call(Sig::IfNullDecimal, decimal(12, 3), {column(D), null(decimal(12, 3))}),
          decimals(12, 3, {"9.989", "9.991", "1.245", {}})},
         {"f >= 1.1 declared FLOAT", call(Sig::GEReal, integer, {column(F), narrow}), ints({1, 0, 1, {}})},
+        // Go folds CAST(1.1 AS FLOAT) to a double, and reads it as one.
+        {"f = CAST(1.1 AS FLOAT)", call(Sig::EQReal, integer, {column(F), folded}), ints({0, 0, 0, {}})},
         {"day > DATE '1994-01-01'",
          call(Sig::GTTime, integer, {column(DAY), time(packed(1, 1, 0), columns[DAY])}),
          ints({0, 1, 1, {}})},
