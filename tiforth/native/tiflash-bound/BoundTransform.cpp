@@ -253,7 +253,9 @@ private:
             if (kind != TypeIndex::String && kind != TypeIndex::Array)
                 continue;
             const auto native_bytes = field.column->byteSize(first, rows);
-            if (native_bytes > bound)
+            // A constant crosses as one value, but a function writes its result
+            // for every row.
+            if (native_bytes > bound || (field.column->isColumnConst() && native_bytes > bound / rows))
                 return true;
         }
         return false;
