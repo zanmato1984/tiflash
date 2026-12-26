@@ -7,6 +7,7 @@ target_sources(dbms PRIVATE
     "${TIFORTH_NATIVE}/tiflash-bound/RouteLog.cpp"
     "${TIFORTH_NATIVE}/tiflash-pipeline-count/Aggregate.cpp"
     "${TIFORTH_NATIVE}/tiflash-pipeline-count/Trace.cpp"
+    "${TIFORTH_NATIVE}/tiflash-spill/Files.cpp"
     "${TIFORTH_NATIVE}/tiflash/NativeTrackerParent.cpp")
 target_include_directories(dbms PRIVATE "${TIFORTH_NATIVE}")
 target_include_directories(flash_service PRIVATE "${TIFORTH_NATIVE}")

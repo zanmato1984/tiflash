@@ -16,6 +16,14 @@ mod native_type;
 mod projection;
 mod retained_count;
 mod selection;
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "the driver of spilling operators is not written yet"
+    )
+)]
+mod spill;
 
 fn invalid(message: impl std::fmt::Display) -> arrow_schema::ArrowError {
     arrow_schema::ArrowError::ComputeError(message.to_string())
