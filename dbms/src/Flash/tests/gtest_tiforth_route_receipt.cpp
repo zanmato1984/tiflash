@@ -1589,6 +1589,138 @@ try
 }
 CATCH
 
+// Go declares a DECIMAL result UNSIGNED where it converts an unsigned integer
+// (the argument of an AVG, for one) or where every branch of an IFNULL, a CASE
+// or a COALESCE is UNSIGNED, and never for arithmetic. The flag changes one
+// value: the cast converts a signed operand of an UNSIGNED result through
+// uint64 (types/datum.go ProduceDecWithSpecifiedTp, builtin_cast.go
+// builtinCastIntAsDecimalSig). TiFlash's own cast does not read it.
+TEST_F(TiForthRouteReceiptTest, ADecimalUnsignedResultRunsInTiForth)
+try
+{
+    enablePipeline(true);
+    const UInt64 was_enabled = context.context->getSettingsRef().tiforth_enabled;
+    const UInt64 was_receipt = context.context->getSettingsRef().tiforth_route_receipt;
+    SCOPE_EXIT({
+        context.context->setSetting("tiforth_enabled", Field(was_enabled));
+        context.context->setSetting("tiforth_route_receipt", Field(was_receipt));
+    });
+    using Texts = std::vector<std::optional<String>>;
+    const auto narrow = [](const Texts & values, const String & name = "") {
+        return createColumn<Nullable<Decimal64>>(std::make_tuple(10, 2), values, name);
+    };
+    const auto wide = [](int width, int scale, const Texts & values) {
+        return createColumn<Nullable<Decimal128>>(std::make_tuple(width, scale), values);
+    };
+    context.addMockTable(
+        {"test_db", "unsigned_decimals"},
+        {{"u", TiDB::TP::TypeLongLong},
+         {"i", TiDB::TP::TypeLongLong},
+         {"p", TiDB::TP::TypeNewDecimal},
+         {"q", TiDB::TP::TypeNewDecimal}},
+        {toNullableVec<UInt64>("u", {0, 7, std::numeric_limits<UInt64>::max(), {}}),
+         toNullableVec<Int64>("i", {-1, 7, std::numeric_limits<Int64>::min(), {}}),
+         narrow({"12.34", "99999999.99", {}, "0.00"}, "p"),
+         narrow({"1.00", "2.00", "3.50", {}}, "q")});
+    enum Slot
+    {
+        WORD,
+        INTEGER,
+        LEFT,
+        RIGHT
+    };
+
+    const auto type = [](int tp, int width, int scale, bool is_unsigned) {
+        tipb::FieldType result;
+        result.set_tp(tp);
+        result.set_flag(is_unsigned ? TiDB::ColumnFlagUnsigned : 0);
+        result.set_flen(width);
+        result.set_decimal(scale);
+        result.set_collate(-TiDB::ITiDBCollator::BINARY);
+        return result;
+    };
+    const auto integer = type(TiDB::TypeLongLong, 20, 0, false);
+    const auto cast_result = type(TiDB::TypeNewDecimal, 20, 0, true);
+    const auto operand = type(TiDB::TypeNewDecimal, 10, 2, true);
+    const std::vector<tipb::FieldType> columns{type(TiDB::TypeLongLong, 20, 0, true), integer, operand, operand};
+    const auto column = [&](Slot slot) {
+        WriteBufferFromOwnString encoded;
+        encodeDAGInt64(slot, encoded);
+        tipb::Expr expr;
+        expr.set_tp(tipb::ExprType::ColumnRef);
+        expr.set_val(encoded.releaseStr());
+        *expr.mutable_field_type() = columns[slot];
+        return expr;
+    };
+    const auto call = [](tipb::ScalarFuncSig sig, const tipb::FieldType & declared, std::vector<tipb::Expr> arguments) {
+        tipb::Expr expr;
+        expr.set_tp(tipb::ExprType::ScalarFunc);
+        expr.set_sig(sig);
+        *expr.mutable_field_type() = declared;
+        for (auto & argument : arguments)
+            *expr.add_children() = std::move(argument);
+        return expr;
+    };
+    using Sig = tipb::ScalarFuncSig;
+    struct Case
+    {
+        String name;
+        tipb::Expr expr;
+        // Go's result, and TiFlash's own where it differs.
+        ColumnWithTypeAndName expected;
+        std::optional<ColumnWithTypeAndName> native = std::nullopt;
+    };
+    const std::vector<Case> cases{
+        {"CAST(u)",
+         call(Sig::CastIntAsDecimal, cast_result, {column(WORD)}),
+         wide(20, 0, {"0", "7", "18446744073709551615", {}})},
+        {"CAST(i)",
+         call(Sig::CastIntAsDecimal, cast_result, {column(INTEGER)}),
+         wide(20, 0, {"18446744073709551615", "7", "9223372036854775808", {}}),
+         wide(20, 0, {"-1", "7", "-9223372036854775808", {}})},
+        {"IFNULL(p, q)",
+         call(Sig::IfNullDecimal, operand, {column(LEFT), column(RIGHT)}),
+         narrow({"12.34", "99999999.99", "3.50", "0.00"})},
+        {"COALESCE(p, q)",
+         call(Sig::CoalesceDecimal, operand, {column(LEFT), column(RIGHT)}),
+         narrow({"12.34", "99999999.99", "3.50", "0.00"})},
+        {"CASE WHEN p > q THEN p ELSE q END",
+         call(
+             Sig::CaseWhenDecimal,
+             operand,
+             {call(Sig::GTDecimal, integer, {column(LEFT), column(RIGHT)}), column(LEFT), column(RIGHT)}),
+         narrow({"12.34", "99999999.99", "3.50", {}})},
+        {"p * q",
+         call(Sig::MultiplyDecimal, type(TiDB::TypeNewDecimal, 20, 4, false), {column(LEFT), column(RIGHT)}),
+         wide(20, 4, {"12.3400", "199999999.9800", {}, {}})},
+    };
+    for (const auto & [name, expr, expected, native] : cases)
+    {
+        SCOPED_TRACE(name);
+        const auto request = context.scan("test_db", "unsigned_decimals")
+                                 .project({col("u"), col("i"), col("p"), col("q")})
+                                 .build(context);
+        auto & project = *request->mutable_root_executor()->mutable_projection();
+        project.clear_exprs();
+        *project.add_exprs() = expr;
+        request->clear_output_offsets();
+        request->add_output_offsets(0);
+        auto & scan = *project.mutable_child()->mutable_tbl_scan();
+        for (size_t slot = 0; slot < columns.size(); ++slot)
+        {
+            scan.mutable_columns(slot)->set_flag(columns[slot].flag());
+            scan.mutable_columns(slot)->set_columnlen(columns[slot].flen());
+            scan.mutable_columns(slot)->set_decimal(columns[slot].decimal());
+        }
+        const auto off = runArm(request, false, true);
+        const auto on = runArm(request, true, true);
+        ASSERT_COLUMNS_EQ_R(ColumnsWithTypeAndName{native.value_or(expected)}, off.result);
+        ASSERT_COLUMNS_EQ_R(ColumnsWithTypeAndName{expected}, on.result);
+        expectNoNativeExecutor(on.records);
+    }
+}
+CATCH
+
 // The bridge borrows a DECIMAL of up to 128 bits, so the coefficient that
 // TiFlash left under a NULL enters TiForth too. One beyond the declared
 // precision changes no result and raises no error.
