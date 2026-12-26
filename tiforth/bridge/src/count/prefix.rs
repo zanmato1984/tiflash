@@ -483,11 +483,7 @@ mod tests {
         let memory = HostMemory::new(Arc::new(SystemAllocator));
         let layout = DecimalIntermediateLayout::Words;
         for (precision, array, coefficient) in cases {
-            let ty = SqlType::new(SqlKind::Decimal {
-                precision,
-                scale: 2,
-            })
-            .unwrap();
+            let ty = SqlType::new(SqlKind::decimal(precision, 2)).unwrap();
             let input = ty.arrow_field("projection", true).unwrap();
             let output = layout.arrow_field("sum_argument", true, ty).unwrap();
             let words = Carrier::plan(&input, &output)
@@ -504,11 +500,7 @@ mod tests {
             assert_eq!(words.len(), 2);
             assert!(words.is_null(1));
 
-            let different_scale = SqlType::new(SqlKind::Decimal {
-                precision,
-                scale: 3,
-            })
-            .unwrap();
+            let different_scale = SqlType::new(SqlKind::decimal(precision, 3)).unwrap();
             let other = layout
                 .arrow_field("different", true, different_scale)
                 .unwrap();
