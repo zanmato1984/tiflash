@@ -11,7 +11,7 @@ use arrow_schema::{DataType, Field, Schema, SchemaRef};
 use broken_pipeline::{OpOutput, PipeOperator, SharedPipeOp, TaskContext};
 use tiforth_functions::scalar::{ConditionLevel, KernelError};
 use tiforth_memory::{HostMemory, ScalarLayout, SiteId};
-use tiforth_operator::expression_program::ProgramError;
+use tiforth_operator::{aggregate::AggregateError, expression_program::ProgramError};
 use tiforth_types::{
     DecimalIntermediateLayout, IntegerStorage, IntegerWord, SqlKind, SqlType,
     record_batch_with_source_validity, statement::RenderedCondition, with_integer_storage,
@@ -39,14 +39,29 @@ impl Diagnostics {
         condition: RenderedCondition<'_>,
     ) -> Result<(), KernelError> {
         let message = bound::display(condition)?;
+        self.send(
+            level == ConditionLevel::Warning,
+            condition.template.mysql_code,
+            condition.template.sqlstate,
+            &message,
+        )
+    }
+
+    fn send(
+        self,
+        warning: bool,
+        code: u16,
+        sqlstate: [u8; 5],
+        text: &[u8],
+    ) -> Result<(), KernelError> {
         let status = unsafe {
             (self.report)(
                 self.state,
-                level == ConditionLevel::Warning,
-                condition.template.mysql_code,
-                condition.template.sqlstate.as_ptr(),
-                message.as_ptr(),
-                message.len(),
+                warning,
+                code,
+                sqlstate.as_ptr(),
+                text.as_ptr(),
+                text.len(),
             )
         };
         if status == 0 {
@@ -103,7 +118,7 @@ impl NativeCountPrefix {
             .map_err(|failure| Error::Transport(failure.to_string()))?;
         let columns = prefix_columns(&output, &input.schema, slots)?;
         let diagnostics = self.diagnostics;
-        let mut prefix = unsafe {
+        let prefix = unsafe {
             bound::input_prefix::<Types>(
                 pipes,
                 input.memory.clone(),
@@ -112,13 +127,50 @@ impl NativeCountPrefix {
             )
         }
         .map_err(|failure| Error::Transport(failure.to_string()))?;
-        prefix.pipes.push(Arc::new(AggregateInput {
+        let mut pipes: Vec<SharedPipeOp<Types>> = prefix
+            .pipes
+            .into_iter()
+            .map(|inner| Arc::new(Reported { inner, diagnostics }) as _)
+            .collect();
+        pipes.push(Arc::new(AggregateInput {
             schema: std::mem::replace(&mut input.schema, prefix.schema),
             columns,
             memory: input.memory.clone(),
         }));
         input.fsp = prefix.fsp;
-        Ok(prefix.pipes)
+        Ok(pipes)
+    }
+}
+
+/// An expression pipe before the aggregate. It gives the host the text of an
+/// error without a MySQL code, as a separate expression stage does.
+struct Reported {
+    inner: SharedPipeOp<Types>,
+    diagnostics: Diagnostics,
+}
+
+impl PipeOperator<Types> for Reported {
+    fn name(&self) -> &str {
+        self.inner.name()
+    }
+
+    fn pipe(
+        &self,
+        ctx: &TaskContext<Types>,
+        lane: usize,
+        input: Option<Batch>,
+    ) -> Result<OpOutput<Batch>, Error> {
+        self.inner.pipe(ctx, lane, input).inspect_err(|error| {
+            if let Error::Operator(AggregateError::Arrow(error)) = error
+                && let Some(text) = bound::client_text(error)
+            {
+                // The run fails either way; the host raises the first error it
+                // was given.
+                let _ = self
+                    .diagnostics
+                    .send(false, bound::UNCODED, *b"HY000", text.as_bytes());
+            }
+        })
     }
 }
 

@@ -13,7 +13,12 @@ namespace DB::TiForthBound
 inline BoundFlashDagSettings dagSettings(const DAGContext & request)
 {
     const tipb::DAGRequest & dag = *request.dag_request;
+#ifdef TIFORTH_SERVER_ADAPTER
     const auto now = request.tiforth.now.time_since_epoch();
+#else
+    // The stock DAGContext of the standalone tests has no clock of its own.
+    const auto now = std::chrono::system_clock::now().time_since_epoch();
+#endif
     const auto seconds = std::chrono::floor<std::chrono::seconds>(now);
     return {
         .flags = dag.flags(),

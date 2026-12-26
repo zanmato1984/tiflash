@@ -17,6 +17,15 @@ use arrow_schema::ArrowError;
 use tiforth_functions::scalar::RegistryError;
 use tiforth_host_binding::Decline;
 use tiforth_operator::{UnsupportedOperator, expression_program::ProgramError};
+/// The code of an error Go raises without one.
+pub(crate) const UNCODED: u16 = 1105;
+/// Go's text of such an error, if a row of the program raised one.
+pub(crate) fn client_text(error: &ArrowError) -> Option<String> {
+    match error {
+        ArrowError::ExternalError(cause) => cause.downcast_ref::<ProgramError>()?.client_text(),
+        _ => None,
+    }
+}
 #[derive(Debug)]
 pub(crate) struct Failure {
     code: u16,
@@ -36,18 +45,12 @@ impl Failure {
             text,
         }
     }
-    /// The run failed. An error Go raises without a code reaches the client
-    /// as 1105 with Go's text.
+    /// The run failed, with an error for the client ([`client_text`]) or an
+    /// internal one.
     fn execution(error: ArrowError) -> Self {
-        let text = match &error {
-            ArrowError::ExternalError(cause) => cause
-                .downcast_ref::<ProgramError>()
-                .and_then(ProgramError::client_text),
-            _ => None,
-        };
-        match text {
+        match client_text(&error) {
             Some(text) => Self {
-                code: 1105,
+                code: UNCODED,
                 state: "HY000",
                 origin: b"statement\0",
                 text,
