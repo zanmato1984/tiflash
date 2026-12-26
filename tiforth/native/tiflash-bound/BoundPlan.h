@@ -1,0 +1,265 @@
+#pragma once
+#include <Core/Block.h>
+#include <Flash/Planner/PhysicalPlanNode.h>
+#include <tipb/select.pb.h>
+
+#include <optional>
+#include <span>
+
+#include "../projection/tiflash/NativeBlocks.h"
+#include "BoundBridge.h"
+
+namespace DB::TiForthBound
+{
+// A proto2 decoder can retain an unknown enum only in the unknown field
+// set. Such a number is evidence for a refusal, never a dispatch key.
+struct UnknownExprId
+{
+    const char * source;
+    Int32 raw;
+};
+std::optional<UnknownExprId> unknownExprId(const tipb::Expr & expr);
+
+struct Failure
+{
+    uint16_t code = 0;
+    String state, origin, message;
+    BoundFlashMessage receiver();
+    void check(bool success) const;
+};
+using RouteChildren = std::map<String, Names>;
+using FoldedRoutes = std::vector<std::pair<String, String>>;
+struct Observation
+{
+    struct Stage
+    {
+        size_t submissions = 0, opens = 0, native = 0;
+        // Why the operator stayed native after a bind attempt, and which side
+        // refused it: the shared binding, the bridge or the C++ encoder.
+        String catalog_decline, decline_source;
+        String native_reason;
+        // The native reason recorded with the catalog decline. A later
+        // reason for another check makes the decline no longer the cause.
+        String decline_reason;
+    };
+    std::map<String, Stage> stages;
+    // The pre-fragment edges, filled during physical planning and read
+    // once the plan is built. Per-lane operators share these edges.
+    RouteChildren route_children;
+    std::map<String, FoldedRoutes> folded_routes;
+    // Why a TiForth root does not take the fragment below it as its input
+    // (tests/host-parity/routes.md, segment cuts).
+    std::map<String, String> segment_cuts;
+    std::map<String, BoundFlashWarningBudget> warning_budgets;
+    std::mutex stages_mutex;
+    void recordStage(const String & id, Stage delta)
+    {
+        std::lock_guard lock(stages_mutex);
+        auto & stage = stages[id];
+        stage.submissions += delta.submissions;
+        stage.opens += delta.opens;
+        stage.native += delta.native;
+        if (!delta.native_reason.empty())
+            stage.native_reason = std::move(delta.native_reason);
+        if (!delta.catalog_decline.empty())
+        {
+            stage.catalog_decline = std::move(delta.catalog_decline);
+            stage.decline_source = std::move(delta.decline_source);
+            stage.decline_reason = stage.native_reason;
+        }
+    }
+    size_t submissions = 0;
+    std::function<void(const String &, const Block &, const Names &)> on_input;
+    std::atomic_size_t native_calls{0}, started{0}, pipe_calls{0}, source_rows{0}, eof{0}, result_rows{0};
+    std::vector<String> plans;
+    struct Condition
+    {
+        bool warning;
+        UInt16 code;
+        String state, message;
+    };
+    std::vector<Condition> * fixture_conditions = nullptr;
+    Failure failure;
+    std::mutex failure_mutex;
+    void recordFailure(const Failure & value)
+    {
+        std::lock_guard lock(failure_mutex);
+        if (failure.origin.empty())
+            failure = value;
+    }
+    std::shared_ptr<TiForthBlocks::BlockAudit> memory = std::make_shared<TiForthBlocks::BlockAudit>();
+};
+class AggregateRegistration
+{
+public:
+    AggregateRegistration(const Context &, bool enabled);
+    ~AggregateRegistration();
+    void observe(Observation &);
+    AggregateRegistration(const AggregateRegistration &) = delete;
+
+private:
+    struct State;
+    std::unique_ptr<State> state;
+};
+// A local caller owns the entire read and only exposes its output on success.
+// Its sealed source bounds all rows and the bytes that can feed any single
+// Arrow Binary offset buffer, including any materialized constants. The
+// result owner retains this many additional warning details. Remote DAG bytes do not carry
+// these facts about the SQL caller or its demand.
+struct FullReadWarnings
+{
+    Int64 table_id;
+    size_t max_rows, max_binary_column_bytes, remaining_warning_slots;
+};
+class Registration
+{
+public:
+    Registration(const Context &, Observation &, bool, std::optional<FullReadWarnings> = {});
+    ~Registration();
+    Registration(const Registration &) = delete;
+
+private:
+    const Context * query;
+};
+// Whether the query may hold a Registration. The server reads the state its
+// DAGContext took from the settings before planning, without a lock (C-1).
+// Fixtures register directly and always consult the registry.
+bool registered(const Context &);
+// Test seam: while installed, counts registrations and expression stage
+// construction and keeps a copy of each route and boundary receipt.
+// Lanes constructed meanwhile read `clock` when one is given.
+struct ReceiptProbe
+{
+    std::atomic_size_t registrations{0}, expression_binds{0}, expression_compiles{0};
+    std::mutex mutex;
+    std::vector<String> records, boundaries, closes;
+    uint64_t (*clock)() = nullptr;
+};
+void installReceiptProbe(ReceiptProbe *);
+void probeRecord(const String &);
+void probeExpressionCompilation();
+bool enabled(const Context &);
+struct RouteDecision
+{
+    bool enabled;
+    String native_reason;
+    // The check that sent a bound stage native: "<source>: <text>" from its
+    // catalog decline (routes.md, cause). Empty when none was recorded.
+    String cause;
+};
+// One printable line for a route record's cause.
+String declineCause(const String & source, const String & text);
+std::optional<RouteDecision> routeDecision(const Context &, const String & id);
+RouteChildren * routeChildren(const Context &);
+FoldedRoutes foldedRoutes(const Context &, const String & root_id);
+// A stage that declined its one bind attempt before the route was committed
+// runs natively. Record the attempt, the inventory code as its native reason
+// and the decline as its cause.
+void declineStage(const Context &, const String & id, const String & source, const String & text, const char * inventory);
+// How an admitted input column reaches TiForth (#bootstrap:#130). TiFlash
+// stores integers at their declared width, so the bridge borrows the native
+// buffer. A carrier of another width is copied once into the declared width,
+// metered under the bridge's own conversion site.
+enum class IntegerHandoff
+{
+    NotInteger,
+    Borrowed,
+    Converted,
+};
+IntegerHandoff integerHandoff(const DataTypePtr & native, const BoundFlashType & declared);
+// The declarations of the input columns `slots`, the ones the expressions read.
+// Nothing when TiForth cannot read one as it is declared.
+std::optional<std::vector<BoundFlashType>> resolveInputFields(
+    const NamesAndTypes &,
+    std::vector<std::optional<BoundFlashType>>,
+    const google::protobuf::RepeatedPtrField<tipb::Expr> &,
+    std::span<const size_t> slots);
+void nativeCompute(const Context &, const String & executor_id);
+PhysicalPlanNodePtr planProjection(
+    const Context &,
+    const String &,
+    const String &,
+    const tipb::Projection &,
+    const PhysicalPlanNodePtr &);
+PhysicalPlanNodePtr planFilter(
+    const Context &,
+    const String &,
+    const String &,
+    const tipb::Selection &,
+    const PhysicalPlanNodePtr &);
+// The Filter whose conditions `scan` has taken. When TiForth runs it, it is a
+// member of the fragment above the scan, and the scan no longer evaluates it.
+// Otherwise returns `scan`, which does.
+PhysicalPlanNodePtr planScanFilter(
+    const Context &,
+    const String &,
+    const String &,
+    const tipb::Selection &,
+    const PhysicalPlanNodePtr & scan);
+PhysicalPlanNodePtr planLimit(
+    const Context &,
+    const String &,
+    const String &,
+    const tipb::Limit &,
+    const PhysicalPlanNodePtr &);
+using PlanPtr = std::shared_ptr<BoundFlashPlan>;
+// Which columns of the host's block a fragment takes, and where each of its
+// pipes finds the columns of its page. A column that no expression reads stays
+// with the host, which applies the rows the fragment kept to it.
+struct FragmentColumns
+{
+    struct Slots
+    {
+        std::vector<size_t> reads, carried;
+    };
+    Names input_names;
+    std::vector<Slots> pipes;
+    std::vector<size_t> exports;
+};
+using FragmentColumnsPtr = std::shared_ptr<const FragmentColumns>;
+// Where a column of a fragment's result comes from.
+struct ResultColumn
+{
+    enum class Kind
+    {
+        Host, // the column `host` of the source's block
+        Computed, // the result `index` of the pipe `pipe`
+        RowCount, // no logical column; keeps a Block of no columns from signalling EOF
+    };
+    Kind kind;
+    String host;
+    size_t pipe = 0, index = 0;
+};
+struct ExpressionInput
+{
+    PhysicalPlanNodePtr source;
+    FragmentColumnsPtr columns;
+    std::vector<BoundFlashFragmentPipe> pipes; // point into `columns`
+    FoldedRoutes members;
+};
+// Whether an aggregation can take `child`, a TiForth fragment, as its input.
+bool feedsAggregation(const PhysicalPlanNodePtr & child);
+// That input, exporting the columns `slots` of the child's sample block.
+std::optional<ExpressionInput> expressionInput(const PhysicalPlanNodePtr & child, std::span<const size_t> slots);
+// An aggregation ends the fragment below it at a LIMIT: its build tasks would
+// reach the LIMIT in no order, and the LIMIT ends their input early.
+void recordSegmentCut(const Context &, const String & root_id, const PhysicalPlanNodePtr & child);
+String segmentCut(const Context &, const String & root_id);
+void recordExecutionFailure(const Context &, const Failure &);
+void recordFoldedInput(const Context &, const String & root_id, const FoldedRoutes &);
+void install(
+    PipelineExecutorContext &,
+    PipelineExecGroupBuilder &,
+    Context &,
+    const String &,
+    const String & executor_id,
+    // The executors of every pipe but the last.
+    std::span<const String> folded_ids,
+    std::span<const BoundFlashFragmentPipe>,
+    const FragmentColumnsPtr &,
+    // The result's columns and where each comes from.
+    const Block & result,
+    const std::vector<ResultColumn> &,
+    bool split_oversized_input,
+    Observation &);
+} // namespace DB::TiForthBound
