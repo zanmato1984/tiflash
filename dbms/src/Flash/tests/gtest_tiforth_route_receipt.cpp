@@ -17,8 +17,11 @@
 // clang-format off
 #include "../../../../tiforth/native/tiflash-bound/BoundDiagnostic.h"
 #include "../../../../tiforth/native/tiflash-bound/BoundPlan.h"
+#include "../../../../tiforth/native/tiflash/QueryAllocator.h"
 // clang-format on
 
+#include <Common/MemoryTrackerSetter.h>
+#include <Common/TiFlashException.h>
 #include <Flash/Executor/PipelineExecutorContext.h>
 #include <Flash/Pipeline/Exec/PipelineExecBuilder.h>
 #include <Flash/Planner/PhysicalPlan.h>
@@ -1623,6 +1626,108 @@ try
     timestamp->set_time_zone_offset(8 * 3600);
     timestamp->set_encode_type(tipb::EncodeType::TypeDefault);
     compare(timestamp);
+}
+CATCH
+
+// TiForth's memory is charged to its query as TiFlash charges its own: in the
+// thread's local delta on a thread that works for the query, and on the
+// query's tracker otherwise.
+class TiForthQueryAllocatorTest : public ::testing::Test
+{
+protected:
+    using QueryAllocator = TiForthBridge::QueryAllocator;
+    static constexpr size_t threshold = 1024 * 1024;
+
+    // What the query is charged, with this thread's part submitted.
+    Int64 settled() const
+    {
+        CurrentMemoryTracker::submitLocalDeltaMemory();
+        return query->get();
+    }
+
+    MemoryTrackerPtr query = MemoryTracker::create(0, nullptr, false);
+};
+
+TEST_F(TiForthQueryAllocatorTest, ChargesTheThreadsDelta)
+try
+{
+    const MemoryTrackerSetter working(true, query.get());
+    auto * small = QueryAllocator::allocate(*query, 64, 8, 100);
+    EXPECT_EQ(query->get(), 0);
+    EXPECT_EQ(CurrentMemoryTracker::getLocalDeltaMemory(), 100);
+    auto * large = QueryAllocator::allocate(*query, 64, 8, threshold);
+    EXPECT_EQ(query->get(), threshold + 100);
+    EXPECT_EQ(CurrentMemoryTracker::getLocalDeltaMemory(), 0);
+    QueryAllocator::release(*query, small, 64, 100);
+    EXPECT_EQ(query->get(), threshold + 100);
+    QueryAllocator::release(*query, large, 64, threshold);
+    EXPECT_EQ(settled(), 0);
+}
+CATCH
+
+TEST_F(TiForthQueryAllocatorTest, AnotherThreadSettlesWithTheQuery)
+try
+{
+    void * memory = nullptr;
+    {
+        const MemoryTrackerSetter working(true, query.get());
+        memory = QueryAllocator::allocate(*query, 64, 8, 100);
+    }
+    EXPECT_EQ(query->get(), 100);
+    const auto other = MemoryTracker::create(0, nullptr, false);
+    const MemoryTrackerSetter elsewhere(true, other.get());
+    auto * more = QueryAllocator::allocate(*query, 64, 8, 50);
+    EXPECT_EQ(query->get(), 150);
+    QueryAllocator::release(*query, more, 64, 50);
+    QueryAllocator::release(*query, memory, 64, 100);
+    EXPECT_EQ(query->get(), 0);
+    EXPECT_EQ(CurrentMemoryTracker::getLocalDeltaMemory(), 0);
+    EXPECT_EQ(other->get(), 0);
+}
+CATCH
+
+// A refused charge was never added, so nothing is refunded.
+TEST_F(TiForthQueryAllocatorTest, RefusedChargeLeavesTheAccountAsItWas)
+try
+{
+    query->setLimit(threshold);
+    for (const bool working : {true, false})
+    {
+        SCOPED_TRACE(working);
+        const MemoryTrackerSetter thread(true, working ? query.get() : nullptr);
+        auto * held = QueryAllocator::allocate(*query, 64, 8, 100);
+        try
+        {
+            QueryAllocator::allocate(*query, 64, 8, 2 * threshold);
+            FAIL() << "the charge exceeds the query's limit";
+        }
+        catch (const TiFlashException & refused)
+        {
+            EXPECT_TRUE(refused.getError().is(Errors::Coprocessor::MemoryLimitExceeded));
+        }
+        EXPECT_EQ(settled(), 100);
+        QueryAllocator::release(*query, held, 64, 100);
+        EXPECT_EQ(settled(), 0);
+    }
+}
+CATCH
+
+// An allocation that fails after its charge refunds it the way it was charged.
+TEST_F(TiForthQueryAllocatorTest, FailedAllocationRefundsItsCharge)
+try
+{
+    constexpr size_t impossible = size_t{1} << 62;
+    for (const size_t charge : {size_t{100}, 2 * threshold})
+        for (const bool working : {true, false})
+        {
+            SCOPED_TRACE(fmt::format("charge={} working={}", charge, working));
+            const MemoryTrackerSetter thread(true, working ? query.get() : nullptr);
+            auto * held = QueryAllocator::allocate(*query, 64, 8, 10);
+            EXPECT_THROW(QueryAllocator::allocate(*query, impossible, 8, charge), DB::Exception);
+            EXPECT_EQ(settled(), 10);
+            QueryAllocator::release(*query, held, 64, 10);
+            EXPECT_EQ(settled(), 0);
+        }
 }
 CATCH
 } // namespace DB::tests

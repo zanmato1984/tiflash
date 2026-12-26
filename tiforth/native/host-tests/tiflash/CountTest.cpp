@@ -49,6 +49,8 @@ protected:
 TEST_F(TiForthCountTest, GroupsQuotaRecoveryAndRetainedOwner)
 {
     using namespace TiForthCount;
+    // These quotas are far below the 1 MiB a thread may hold unsubmitted.
+    CurrentMemoryTracker::disableThreshold();
     simdjson::dom::parser parser;
     const auto fixture = parser.load(inputPath()).value();
     std::map<String, TiForthCount::Table> tables;
