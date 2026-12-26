@@ -23,6 +23,7 @@
 
 #include <Common/MemoryTrackerSetter.h>
 #include <Common/TiFlashException.h>
+#include <DataTypes/DataTypeEnum.h>
 #include <Flash/Coprocessor/DAGCodec.h>
 #include <Flash/Executor/PipelineExecutorContext.h>
 #include <Flash/Pipeline/Exec/PipelineExecBuilder.h>
@@ -281,6 +282,20 @@ public:
         for (const auto & [id, record] : byPlan(lines))
             if (!id.ends_with(":final_projection"))
                 EXPECT_NE(record->getValue<String>("engine"), "native") << id;
+    }
+
+    void expectBadRequest(const std::shared_ptr<tipb::DAGRequest> & request, const String & problem)
+    {
+        try
+        {
+            runArm(request, true, true);
+            ADD_FAILURE() << "the statement did not fail";
+        }
+        catch (const Exception & e)
+        {
+            EXPECT_NE(e.message().find("TiForth cannot run"), String::npos) << e.message();
+            EXPECT_NE(e.message().find(problem), String::npos) << e.message();
+        }
     }
 
     /// `projection_opens` defaults to one open per input stream. A native
@@ -1002,6 +1017,101 @@ try
         EXPECT_EQ(records.at(fragment.executor_id())->getValue<String>("engine"), "tiforth");
         EXPECT_EQ(records.at(request->root_executor().executor_id())->getValue<String>("engine"), "native");
     }
+}
+CATCH
+
+// TiFlash stores a JSON in a String, a YEAR in an Int16 and an ENUM in an
+// Enum16. TiForth takes what they are from the plan.
+TEST_F(TiForthRouteReceiptTest, ColumnsThatOnlyThePlanTypesAreRead)
+try
+{
+    enablePipeline(true);
+    const UInt64 was_enabled = context.context->getSettingsRef().tiforth_enabled;
+    const UInt64 was_receipt = context.context->getSettingsRef().tiforth_route_receipt;
+    SCOPE_EXIT({
+        context.context->setSetting("tiforth_enabled", Field(was_enabled));
+        context.context->setSetting("tiforth_route_receipt", Field(was_receipt));
+    });
+    // BinaryJSON: the tag of a signed integer, then its eight bytes.
+    const String five("\x09\x05\0\0\0\0\0\0\0", 9), minus("\x09\xff\xff\xff\xff\xff\xff\xff\xff", 9);
+    const auto member
+        = makeNullable(std::make_shared<DataTypeEnum16>(DataTypeEnum16::Values{{"x", 1}, {"y", 2}, {"z", 3}}));
+    auto members = member->createColumn();
+    for (const Int64 number : {3, 1, 2})
+        members->insert(Field(number));
+    members->insert(Field());
+    context.addMockTable(
+        {"test_db", "typed"},
+        {{"j", TiDB::TP::TypeJSON}, {"y", TiDB::TP::TypeYear}, {"e", TiDB::TP::TypeEnum}},
+        {toNullableVec<String>("j", {five, {}, minus, five}),
+         toNullableVec<Int16>("y", {1901, 2155, {}, 0}),
+         ColumnWithTypeAndName{std::move(members), member, "e"}});
+    const auto request = context.scan("test_db", "typed").project({col("j"), col("y"), col("e")}).build(context);
+    auto & exprs = *request->mutable_root_executor()->mutable_projection()->mutable_exprs();
+    const auto wrap = [](tipb::Expr & expr, tipb::ScalarFuncSig sig, TiDB::TP tp, bool twice) {
+        const auto argument = expr;
+        expr.Clear();
+        expr.set_tp(tipb::ExprType::ScalarFunc);
+        expr.set_sig(sig);
+        *expr.add_children() = argument;
+        if (twice)
+            *expr.add_children() = argument;
+        auto & type = *expr.mutable_field_type();
+        type.set_tp(tp);
+        type.set_flen(-1);
+        type.set_decimal(-1);
+        type.set_collate(-TiDB::ITiDBCollator::BINARY);
+    };
+    wrap(exprs[0], tipb::ScalarFuncSig::IfNullJson, TiDB::TP::TypeJSON, true);
+    wrap(exprs[1], tipb::ScalarFuncSig::PlusInt, TiDB::TP::TypeLongLong, true);
+    auto & reference = *exprs[2].mutable_field_type();
+    reference.set_collate(-TiDB::ITiDBCollator::UTF8MB4_BIN);
+    for (const auto * const name : {"x", "y", "z"})
+        reference.add_elems(name);
+    wrap(exprs[2], tipb::ScalarFuncSig::CastIntAsReal, TiDB::TP::TypeDouble, false);
+    const auto off = runArm(request, false, true);
+    const auto on = runArm(request, true, true);
+    ASSERT_COLUMNS_EQ_UR(off.result, on.result);
+    ASSERT_COLUMNS_EQ_UR(
+        on.result,
+        (ColumnsWithTypeAndName{
+            toNullableVec<String>({five, {}, minus, five}),
+            toNullableVec<Int64>({3802, 4310, {}, 0}),
+            toNullableVec<Float64>({3, 1, 2, {}})}));
+    const auto record = byPlan(on.records).at(request->root_executor().executor_id());
+    EXPECT_EQ(record->getValue<String>("engine"), "tiforth");
+}
+CATCH
+
+// A comparison is UInt8 in TiFlash and a signed BIGINT in the plan. A native
+// Projection hands it on as the plan declares it, so TiForth can read it.
+TEST_F(TiForthRouteReceiptTest, ANativeResultIsReadInItsDeclaredType)
+try
+{
+    enablePipeline(true);
+    const UInt64 was_enabled = context.context->getSettingsRef().tiforth_enabled;
+    const UInt64 was_receipt = context.context->getSettingsRef().tiforth_route_receipt;
+    SCOPE_EXIT({
+        context.context->setSetting("tiforth_enabled", Field(was_enabled));
+        context.context->setSetting("tiforth_route_receipt", Field(was_receipt));
+    });
+    const auto greater = gt(col("a"), lit(Field(Int64{1})));
+    // TiForth's catalog has no bitwise AND, so the lower Projection stays native.
+    const auto declined = makeASTFunction("bitand", col("a"), lit(Field(Int64{1})));
+    const auto request = likeTiDB(context.scan("test_db", "receipt")
+                                      .project({greater, declined})
+                                      .project({plusInt(col(greater->getColumnName()), lit(Field(Int64{1})))})
+                                      .build(context));
+    const auto & upper = request->root_executor();
+    auto & sum = *request->mutable_root_executor()->mutable_projection()->mutable_exprs(0);
+    sum.mutable_children(0)->mutable_field_type()->set_flag(0);
+    const auto off = runArm(request, false, true);
+    const auto on = runArm(request, true, true);
+    ASSERT_COLUMNS_EQ_UR(off.result, on.result);
+    ASSERT_COLUMNS_EQ_UR(on.result, (ColumnsWithTypeAndName{toNullableVec<Int64>({1, 2, 2, {}})}));
+    const auto records = byPlan(on.records);
+    EXPECT_EQ(records.at(upper.executor_id())->getValue<String>("engine"), "tiforth");
+    EXPECT_EQ(records.at(upper.projection().child().executor_id())->getValue<String>("engine"), "native");
 }
 CATCH
 
@@ -2086,9 +2196,8 @@ TEST(TiForthErrorMessageTest, SwitchOffKeepsUpstreamWireMessage)
     ASSERT_EQ(on.unknown_fields().field_count(), 1);
 }
 
-// A proto2 decoder exposes an unrecognized tp as the default Null. A
-// Projection keeps that native result, with the original number in its route;
-// COUNT(unknown) must not count as COUNT(NULL), so an aggregate fails.
+// A proto2 decoder exposes an unrecognized tp as the default Null. It must not
+// bind as NULL, nor COUNT(unknown) as COUNT(NULL): the statement fails.
 TEST_F(TiForthRouteReceiptTest, UnknownTypeDoesNotBindAsNull)
 try
 {
@@ -2099,66 +2208,76 @@ try
         context.context->setSetting("tiforth_enabled", Field(was_enabled));
         context.context->setSetting("tiforth_route_receipt", Field(was_receipt));
     });
-    const auto forget = [](const auto & request, tipb::Expr * arg) {
+    const auto refuse = [&](const auto & request, tipb::Expr * arg, const ColumnWithTypeAndName & native) {
         EXPECT_EQ(arg->tp(), tipb::ColumnRef);
         arg->clear_tp();
         arg->clear_val();
         arg->mutable_unknown_fields()->AddVarint(tipb::Expr::kTpFieldNumber, static_cast<UInt64>(-7));
         auto decoded = std::make_shared<tipb::DAGRequest>();
         EXPECT_TRUE(decoded->ParseFromString(request->SerializeAsString()));
-        return decoded;
+        const auto off = runArm(decoded, false, true);
+        ASSERT_COLUMNS_EQ_UR(off.result, (ColumnsWithTypeAndName{native}));
+        expectBadRequest(decoded, "unknown_expr_type -7");
     };
-
     const auto count = context.scan("test_db", "receipt").aggregation({Count(col("a"))}, {}).build(context);
-    const auto unknown_count = forget(
+    refuse(
         count,
-        count->mutable_root_executor()->mutable_aggregation()->mutable_agg_func(0)->mutable_children(0));
-    const auto native = runArm(unknown_count, false, true);
-    ASSERT_COLUMNS_EQ_UR(native.result, (ColumnsWithTypeAndName{toVec<UInt64>({0})}));
-    try
-    {
-        runArm(unknown_count, true, true);
-        ADD_FAILURE() << "the statement did not fail";
-    }
-    catch (const Exception & e)
-    {
-        EXPECT_NE(e.message().find("unknown_expr_type -7"), String::npos) << e.message();
-    }
-
+        count->mutable_root_executor()->mutable_aggregation()->mutable_agg_func(0)->mutable_children(0),
+        toVec<UInt64>({0}));
     const auto projection = context.scan("test_db", "receipt").project({col("a")}).build(context);
-    const auto * root = projection->mutable_root_executor();
-    const auto request
-        = forget(projection, projection->mutable_root_executor()->mutable_projection()->mutable_exprs(0));
-    const auto off = runArm(request, false, true);
-    const auto on = runArm(request, true, true);
-    ASSERT_COLUMNS_EQ_UR(off.result, on.result);
-    ASSERT_EQ(on.result.size(), 1U);
-    const auto & column = *on.result.front().column;
-    ASSERT_EQ(column.size(), 4U);
-    for (size_t row = 0; row < column.size(); ++row)
-        EXPECT_TRUE(column[row].isNull());
-    const auto check = [&](const Arm & arm, bool enabled) {
-        size_t routes = 0;
-        for (const auto & line : arm.records)
-        {
-            const auto record = Poco::JSON::Parser().parse(line).extract<Poco::JSON::Object::Ptr>();
-            if (record->getValue<String>("plan_id") != root->executor_id())
-                continue;
-            SCOPED_TRACE(line);
-            ASSERT_TRUE(record->has("engine"));
-            ++routes;
-            EXPECT_EQ(record->getValue<String>("engine"), "native");
-            EXPECT_EQ(record->getValue<String>("switch"), enabled ? "on" : "off");
-            EXPECT_EQ(record->getValue<String>("reason"), enabled ? "F38" : "switch_off");
-            if (enabled)
-                EXPECT_EQ(record->getValue<String>("cause"), "unknown_expr_type:-7");
-            else
-                EXPECT_FALSE(record->has("cause"));
-        }
-        EXPECT_GT(routes, 0U);
+    refuse(
+        projection,
+        projection->mutable_root_executor()->mutable_projection()->mutable_exprs(0),
+        toNullableVec<Int64>({{}, {}, {}, {}}));
+}
+CATCH
+
+// TiDB never sends these plans. Each fails the request and names the check,
+// where TiFlash alone would have run it or failed later.
+TEST_F(TiForthRouteReceiptTest, APlanThatTiDBCannotSendIsABadRequest)
+try
+{
+    enablePipeline(true);
+    const UInt64 was_enabled = context.context->getSettingsRef().tiforth_enabled;
+    const UInt64 was_receipt = context.context->getSettingsRef().tiforth_route_receipt;
+    SCOPE_EXIT({
+        context.context->setSetting("tiforth_enabled", Field(was_enabled));
+        context.context->setSetting("tiforth_route_receipt", Field(was_receipt));
+    });
+    const std::vector<std::pair<String, std::function<void(tipb::Expr &)>>> cases{
+        {"column types: #7 missing as 8",
+         [](tipb::Expr & sum) {
+             WriteBufferFromOwnString slot;
+             encodeDAGInt64(7, slot);
+             sum.mutable_children(0)->set_val(slot.releaseStr());
+         }},
+        {"column types: #0 Nullable(Int64) as 5",
+         [](tipb::Expr & sum) {
+             sum.mutable_children(0)->mutable_field_type()->set_tp(TiDB::TypeDouble);
+         }},
+        {"unrepresentable TiFlash expression MysqlSet",
+         [](tipb::Expr & sum) {
+             sum.mutable_children(1)->set_tp(tipb::ExprType::MysqlSet);
+         }},
+        {"Invalid TiDB data type",
+         [](tipb::Expr & sum) {
+             sum.mutable_field_type()->set_tp(TiDB::TypeGeometry);
+         }},
     };
-    check(off, false);
-    check(on, true);
+    const auto request = [&] {
+        return context.scan("test_db", "receipt").project({plusInt(col("a"), lit(Field(Int64{1})))}).build(context);
+    };
+    for (const auto & [problem, change] : cases)
+    {
+        SCOPED_TRACE(problem);
+        const auto changed = request();
+        change(*changed->mutable_root_executor()->mutable_projection()->mutable_exprs(0));
+        expectBadRequest(changed, problem);
+    }
+    const auto wide = request();
+    auto & scan = *wide->mutable_root_executor()->mutable_projection()->mutable_child()->mutable_tbl_scan();
+    *scan.add_columns() = scan.columns(0);
+    expectBadRequest(wide, "the scan declares 3 columns of 2");
 }
 CATCH
 

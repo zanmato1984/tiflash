@@ -4,9 +4,13 @@
 #include "RouteLog.h"
 
 #include <Common/Exception.h>
+#include <Common/FmtUtils.h>
 #include <Common/MyTime.h>
 #include <Common/Stopwatch.h>
+#include <Common/TiFlashException.h>
 #include <DataTypes/DataTypeArray.h>
+#include <DataTypes/DataTypeMyDateTime.h>
+#include <DataTypes/DataTypeMyDuration.h>
 #include <DataTypes/DataTypeNullable.h>
 #include <DataTypes/DataTypesNumber.h>
 #include <Flash/Coprocessor/DAGCodec.h>
@@ -194,6 +198,8 @@ struct Encoding
             item.number = decodeDAGInt64(e.val());
             break;
         case tipb::Uint64:
+        // The number of an ENUM from a correlated column.
+        case tipb::MysqlEnum:
             item.tag = 2;
             item.number = decodeDAGUInt64(e.val());
             break;
@@ -253,7 +259,8 @@ struct Encoding
 // vector offsets and string offsets also need their corresponding carriers.
 enum class InputLayout
 {
-    Signed, Unsigned, Float, Double, Decimal, Bytes, Date, DateTime, Duration, Vector, Unsupported,
+    Signed, Unsigned, Float, Double, Decimal, Bytes, Date, DateTime, Duration, Vector, Json, Year, Enum, Null,
+    Unsupported,
 };
 
 InputLayout nativeLayout(const DataTypePtr & data)
@@ -279,6 +286,8 @@ InputLayout nativeLayout(const DataTypePtr & data)
         return array.getNestedType()->getTypeId() == TypeIndex::Float32
             ? InputLayout::Vector : InputLayout::Unsupported;
     }
+    case TypeIndex::Enum16: return InputLayout::Enum;
+    case TypeIndex::Nothing: return InputLayout::Null;
     default: return InputLayout::Unsupported;
     }
 }
@@ -304,6 +313,10 @@ InputLayout bindingLayout(const BoundFlashType & field)
     case TiDB::TypeTime:
         return field.decimal >= -1 && field.decimal <= 6 ? InputLayout::Duration : InputLayout::Unsupported;
     case TiDB::TypeTiDBVectorFloat32: return InputLayout::Vector;
+    case TiDB::TypeJSON: return InputLayout::Json;
+    case TiDB::TypeYear: return InputLayout::Year;
+    case TiDB::TypeEnum: return InputLayout::Enum;
+    case TiDB::TypeNull: return InputLayout::Null;
     default: return InputLayout::Unsupported;
     }
 }
@@ -315,17 +328,24 @@ InputLayout bindingLayout(const BoundFlashType & field)
 // integerHandoff.
 bool sameInputLayout(const DataTypePtr & native, const BoundFlashType & bound)
 {
-    const auto expected = bindingLayout(bound);
-    if (expected == InputLayout::Decimal)
+    const auto type = removeNullable(native);
+    switch (const auto expected = bindingLayout(bound); expected)
     {
-        const auto type = removeNullable(native);
+    case InputLayout::Unsupported: return false;
+    case InputLayout::Decimal:
         return type->isDecimal() && bound.decimal == static_cast<int32_t>(getDecimalScale(*type, 0));
+    // TiFlash keeps a JSON in a String and a YEAR in a 16-bit integer. Only
+    // the plan tells them apart.
+    case InputLayout::Json: return type->getTypeId() == TypeIndex::String;
+    case InputLayout::Year:
+        return type->getTypeId() == TypeIndex::Int16 || type->getTypeId() == TypeIndex::UInt16;
+    default: return expected == nativeLayout(native);
     }
-    return expected != InputLayout::Unsupported && expected == nativeLayout(native);
 }
 
 // TiForth's declared storage of an admitted integer declaration: TINYINT 8,
-// SMALLINT 16, MEDIUMINT and INT 32, BIGINT 64 bits, signed per its flag.
+// SMALLINT 16, MEDIUMINT and INT 32, BIGINT 64 bits, signed per its flag. A
+// YEAR and the number of an ENUM are 16 bits, unsigned.
 BoundFlashInteger declaredInteger(const BoundFlashType & field)
 {
     const bool is_unsigned = field.flags & TiDB::ColumnFlagUnsigned;
@@ -335,13 +355,18 @@ BoundFlashInteger declaredInteger(const BoundFlashType & field)
     case TiDB::TypeShort: return is_unsigned ? BoundFlashUInt16 : BoundFlashInt16;
     case TiDB::TypeInt24: case TiDB::TypeLong: return is_unsigned ? BoundFlashUInt32 : BoundFlashInt32;
     case TiDB::TypeLongLong: return is_unsigned ? BoundFlashUInt64 : BoundFlashInt64;
+    case TiDB::TypeYear: return BoundFlashUInt16;
+    case TiDB::TypeEnum: return BoundFlashEnum16;
     default: return BoundFlashNotInteger;
     }
 }
 
 bool compatibleDeclarations(const BoundFlashType & source, const BoundFlashType & ref)
 {
-    switch (bindingLayout(source))
+    const auto layout = bindingLayout(source);
+    if (layout != bindingLayout(ref))
+        return false;
+    switch (layout)
     {
     case InputLayout::Bytes:
         return source.collate == ref.collate;
@@ -366,7 +391,15 @@ bool captureTypes(const tipb::Expr & e, const NamesAndTypes & schema, std::vecto
             return false;
         if (!e.has_field_type())
             return true;
-        const auto reference = describe(e.field_type());
+        auto reference = describe(e.field_type());
+        // A native DECIMAL column states its own width and scale. Below a
+        // CAST to DOUBLE, Go rewrites them in the reference (`PropagateType`).
+        if (const auto native = removeNullable(schema[slot].type);
+            native->isDecimal() && bindingLayout(reference) == InputLayout::Decimal)
+        {
+            reference.width = static_cast<int32_t>(getDecimalPrecision(*native, 0));
+            reference.decimal = static_cast<int32_t>(getDecimalScale(*native, 0));
+        }
         if (!sameInputLayout(schema[slot].type, reference))
             return false;
         auto & declared = source[slot];
@@ -384,6 +417,19 @@ void readSlots(const tipb::Expr & e, std::set<size_t> & slots)
         slots.insert(static_cast<size_t>(decodeDAGInt64(e.val())));
     for (const auto & child : e.children())
         readSlots(child, slots);
+}
+// Each reference: its slot, the type of the child's column and the MySQL type
+// number the plan gives it.
+void describeReferences(const tipb::Expr & e, const NamesAndTypes & schema, FmtBuffer & out)
+{
+    if (e.tp() == tipb::ColumnRef)
+    {
+        const auto slot = static_cast<size_t>(decodeDAGInt64(e.val()));
+        const auto native = slot < schema.size() ? schema[slot].type->getName() : "missing";
+        out.fmtAppend(" #{} {} as {}", slot, native, e.field_type().tp());
+    }
+    for (const auto & child : e.children())
+        describeReferences(child, schema, out);
 }
 // The child slot that a Projection output passes on unchanged. TiForth never
 // reads it: the host's own column becomes the output.
@@ -409,8 +455,8 @@ std::optional<size_t> carriedSlot(const tipb::Expr & e, const NamesAndTypes & sc
 // and as `b`.
 bool sameImport(const BoundFlashType & a, const BoundFlashType & b)
 {
-    return bindingLayout(a) == bindingLayout(b) && declaredInteger(a) == declaredInteger(b)
-        && compatibleDeclarations(a, b) && !((a.flags ^ b.flags) & TiDB::ColumnFlagNotNull);
+    return declaredInteger(a) == declaredInteger(b) && compatibleDeclarations(a, b)
+        && !((a.flags ^ b.flags) & TiDB::ColumnFlagNotNull);
 }
 // The header of an operator that passes the child's columns on. A native Window
 // describes its columns by type alone, but a native parent runs its functions
@@ -810,31 +856,33 @@ PhysicalPlanNodePtr plan(
         audit = it->second.audit;
         full_read = it->second.full_read;
     }
+    // TiDB sends no such plan. It fails the request, and does not run natively.
+    const auto reject = [&](const String & problem) {
+        throw TiFlashException(
+            Errors::Coprocessor::BadRequest,
+            "TiForth cannot run {} {}: {}",
+            filter ? "Filter" : "Projection",
+            id,
+            problem);
+    };
     Encoding encoded(ctx.getTimezoneInfo());
     const auto & dag = ctx.getDAGContext()->dag_request;
     const auto & child_schema = child->getSchema();
     std::vector<std::optional<BoundFlashType>> source(child_schema.size());
-    bool mismatched_scan_width = false;
     // The scan is the authoritative declaration for all its slots.
     dag.traverse([&](const tipb::Executor & op) {
         if (op.executor_id() == child->execId() && op.has_tbl_scan())
         {
             if (size_t(op.tbl_scan().columns_size()) != source.size())
-                mismatched_scan_width = true;
-            else
-                for (size_t i = 0; i < source.size(); ++i)
-                {
-                    const auto & f = op.tbl_scan().columns(i);
-                    source[i] = BoundFlashType{f.tp(), f.flag(), f.columnlen(), f.decimal(), f.collation(), f.array()};
-                }
+                reject(fmt::format("the scan declares {} columns of {}", op.tbl_scan().columns_size(), source.size()));
+            for (size_t i = 0; i < source.size(); ++i)
+            {
+                const auto & f = op.tbl_scan().columns(i);
+                source[i] = BoundFlashType{f.tp(), f.flag(), f.columnlen(), f.decimal(), f.collation(), f.array()};
+            }
         }
         return true;
     });
-    if (mismatched_scan_width)
-    {
-        audit->recordStage(id, {.native_reason = "F06"});
-        return {};
-    }
     // The roots TiForth evaluates.
     const Expressions * computed = &roots;
     Expressions projected;
@@ -854,51 +902,42 @@ PhysicalPlanNodePtr plan(
     auto fields = resolveInputFields(child_schema, std::move(source), *computed, encoded.slots);
     if (!fields)
     {
-        audit->recordStage(id, {.native_reason = "F07"});
-        return {};
+        FmtBuffer references;
+        for (const auto & e : *computed)
+            describeReferences(e, child_schema, references);
+        reject("column types:" + references.toString());
     }
     encoded.fields = std::move(*fields);
     audit->recordStage(id, {.submissions = 1});
     ++audit->submissions;
     audit->plans.push_back(wire);
-    // Record capabilities that the adapter explicitly declines. Errors from
-    // the bridge or local preparation fail the statement.
-    const auto decline = [&](const String & source, const String & reason, const char * inventory) {
-        audit->recordStage(id, {.catalog_decline = reason, .decline_source = source, .native_reason = inventory});
-        return PhysicalPlanNodePtr{};
-    };
     std::vector<size_t> programs;
+    // A Projection result's native type, taken from its tipb declaration.
+    std::vector<DataTypePtr> result_types;
     try
     {
         for (const auto & e : *computed)
         {
             const auto index = encoded.add(e);
             if (!index)
-                return decline(encoded.unknown->source, std::to_string(encoded.unknown->raw), "F38");
+                reject(fmt::format("{} {}", encoded.unknown->source, encoded.unknown->raw));
             programs.push_back(*index);
         }
+        if (!filter)
+            for (const auto & e : roots)
+                result_types.push_back(getDataTypeByFieldTypeForComputingLayer(e.field_type()));
+    }
+    catch (const TiFlashException &)
+    {
+        throw;
     }
     catch (const std::logic_error & e)
     {
-        return decline("host_encoding", e.what(), "F08");
+        reject(e.what());
     }
     catch (const DB::Exception & e)
     {
-        return decline("host_encoding", e.message(), "F08");
-    }
-    // A Projection result's native type, taken from its tipb declaration.
-    std::vector<DataTypePtr> result_types;
-    if (!filter)
-    {
-        try
-        {
-            for (const auto & e : roots)
-                result_types.push_back(getDataTypeByFieldTypeForComputingLayer(e.field_type()));
-        }
-        catch (const DB::Exception & e)
-        {
-            return decline("host_result_type", e.message(), "F09");
-        }
+        reject(e.message());
     }
     Failure failure;
     auto handle = tiflash_bind_plan(
@@ -913,10 +952,18 @@ PhysicalPlanNodePtr plan(
         failure.receiver());
     if (!handle)
     {
-        if (failure.origin == "unknown_scalar")
-            return decline(failure.origin, failure.message, "S21");
-        if (failure.origin == "tiforth_catalog_decline")
-            return decline(failure.origin, failure.message, "F11");
+        // TiForth's catalog lacks a function, so the operator runs natively.
+        // Any other failure fails the statement.
+        const bool unknown = failure.origin == "unknown_scalar";
+        if (unknown || failure.origin == "tiforth_catalog_decline")
+        {
+            audit->recordStage(
+                id,
+                {.catalog_decline = failure.message,
+                 .decline_source = failure.origin,
+                 .native_reason = unknown ? "S21" : "F11"});
+            return {};
+        }
         audit->recordFailure(failure);
         failure.check(false);
     }
@@ -982,7 +1029,48 @@ IntegerHandoff integerHandoff(const DataTypePtr & native, const BoundFlashType &
     const auto expected = declaredInteger(declared);
     if (!carrier || !expected)
         return IntegerHandoff::NotInteger;
-    return carrier == expected ? IntegerHandoff::Borrowed : IntegerHandoff::Converted;
+    // A YEAR has the same words in either type TiFlash gives it.
+    const bool year = declared.tp == TiDB::TypeYear;
+    return year || carrier == expected ? IntegerHandoff::Borrowed : IntegerHandoff::Converted;
+}
+std::optional<BoundFlashType> nativeDeclaration(const DataTypePtr & type, int32_t collation)
+{
+    constexpr int32_t binary = 63;
+    const auto inner = removeNullable(type);
+    const int32_t flags = (type->isNullable() ? 0 : TiDB::ColumnFlagNotNull)
+        | (inner->isUnsignedInteger() ? TiDB::ColumnFlagUnsigned : 0);
+    const auto declared = [&](int32_t tp, int32_t width = -1, int32_t decimal = -1) {
+        return BoundFlashType{tp, flags, width, decimal, binary, 0};
+    };
+    switch (inner->getTypeId())
+    {
+    case TypeIndex::Int8: case TypeIndex::UInt8: return declared(TiDB::TypeTiny);
+    case TypeIndex::Int16: case TypeIndex::UInt16: return declared(TiDB::TypeShort);
+    case TypeIndex::Int32: case TypeIndex::UInt32: return declared(TiDB::TypeLong);
+    case TypeIndex::Int64: case TypeIndex::UInt64: return declared(TiDB::TypeLongLong);
+    case TypeIndex::Float32: return declared(TiDB::TypeFloat);
+    case TypeIndex::Float64: return declared(TiDB::TypeDouble);
+    case TypeIndex::Decimal32: case TypeIndex::Decimal64: case TypeIndex::Decimal128: case TypeIndex::Decimal256:
+        return declared(
+            TiDB::TypeNewDecimal,
+            static_cast<int32_t>(getDecimalPrecision(*inner, 0)),
+            static_cast<int32_t>(getDecimalScale(*inner, 0)));
+    case TypeIndex::String: return BoundFlashType{TiDB::TypeVarString, flags, -1, 0, collation, 0};
+    case TypeIndex::MyDate: return declared(TiDB::TypeDate);
+    case TypeIndex::MyDateTime:
+        return declared(TiDB::TypeDatetime, -1, typeid_cast<const DataTypeMyDateTime &>(*inner).getFraction());
+    case TypeIndex::MyTime:
+        return declared(
+            TiDB::TypeTime,
+            -1,
+            static_cast<int32_t>(typeid_cast<const DataTypeMyDuration &>(*inner).getFsp()));
+    case TypeIndex::Array:
+        if (typeid_cast<const DataTypeArray &>(*inner).getNestedType()->getTypeId() != TypeIndex::Float32)
+            return {};
+        return declared(TiDB::TypeTiDBVectorFloat32);
+    case TypeIndex::Nothing: return declared(TiDB::TypeNull);
+    default: return {};
+    }
 }
 std::optional<std::vector<BoundFlashType>> resolveInputFields(
     const NamesAndTypes & schema,
@@ -1000,36 +1088,10 @@ std::optional<std::vector<BoundFlashType>> resolveInputFields(
     for (const auto slot : slots)
     {
         const auto & field = schema[slot];
-        const auto native = removeNullable(field.type);
-        const auto type = native->getTypeId();
-        int tp = TiDB::TypeLongLong;
-        if (type == TypeIndex::String)
-            tp = TiDB::TypeVarString;
-        else if (type == TypeIndex::Float32)
-            tp = TiDB::TypeFloat;
-        else if (type == TypeIndex::Float64)
-            tp = TiDB::TypeDouble;
-        else if (native->isDecimal())
-            tp = TiDB::TypeNewDecimal;
-        else if (type == TypeIndex::MyDate)
-            tp = TiDB::TypeDate;
-        else if (type == TypeIndex::MyDateTime)
-            tp = TiDB::TypeDatetime;
-        else if (type == TypeIndex::MyTime)
-            tp = TiDB::TypeTime;
-        else if (type == TypeIndex::Array)
-            tp = -1; // A native Float32 array needs an explicit SQL VECTOR declaration.
-        else if (type == TypeIndex::Int8 || type == TypeIndex::UInt8)
-            tp = TiDB::TypeTiny;
-        else if (type == TypeIndex::Int16 || type == TypeIndex::UInt16)
-            tp = TiDB::TypeShort;
-        else if (type == TypeIndex::Int32 || type == TypeIndex::UInt32)
-            tp = TiDB::TypeLong;
-        const int flags = (field.type->isNullable() ? 0 : TiDB::ColumnFlagNotNull)
-            | (native->isUnsignedInteger() ? TiDB::ColumnFlagUnsigned : 0);
-        const auto width = native->isDecimal() ? static_cast<int32_t>(getDecimalPrecision(*native, 0)) : -1;
-        const auto scale = native->isDecimal() ? static_cast<int32_t>(getDecimalScale(*native, 0)) : 0;
-        auto declared = source[slot].value_or(BoundFlashType{tp, flags, width, scale, 63, 0});
+        const auto stated = source[slot] ? source[slot] : nativeDeclaration(field.type, 63);
+        if (!stated)
+            return {};
+        auto declared = *stated;
         if (!sameInputLayout(field.type, declared))
             return {};
         if (field.type->isNullable())

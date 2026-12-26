@@ -778,6 +778,26 @@ TEST_F(TiForthBoundExpressionTest, ValidateNativeInputCarriersBeforeBinding)
     ASSERT_TRUE(computed_fields.has_value());
     EXPECT_EQ((*computed_fields)[0].tp, TiDB::TypeDouble);
     EXPECT_FALSE(resolveInputFields(computed, {float_field}, {}, std::array<size_t, 1>{0}).has_value());
+
+    // CAST(a AS DOUBLE) and a: Go gives the first reference DECIMAL(48, 30).
+    const BoundFlashType decimal_field{TiDB::TypeNewDecimal, TiDB::ColumnFlagNotNull, 10, 2, 63, 0};
+    const NamesAndTypes decimals{{"a", std::make_shared<DataTypeDecimal<Decimal64>>(10, 2)}};
+    tipb::Projection casts;
+    ref(casts, 0, TiDB::TypeNewDecimal);
+    casts.mutable_exprs(0)->mutable_field_type()->set_flen(48);
+    casts.mutable_exprs(0)->mutable_field_type()->set_decimal(30);
+    ref(casts, 0, TiDB::TypeNewDecimal);
+    casts.mutable_exprs(1)->mutable_field_type()->set_flen(10);
+    casts.mutable_exprs(1)->mutable_field_type()->set_decimal(2);
+    for (const auto & scanned : {std::optional<BoundFlashType>{decimal_field}, std::optional<BoundFlashType>{}})
+    {
+        const auto fields = resolveInputFields(decimals, {scanned}, casts.exprs(), std::array<size_t, 1>{0});
+        ASSERT_TRUE(fields.has_value());
+        EXPECT_EQ((*fields)[0].width, 10);
+        EXPECT_EQ((*fields)[0].decimal, 2);
+    }
+    casts.mutable_exprs(0)->mutable_field_type()->set_tp(TiDB::TypeDouble);
+    EXPECT_FALSE(resolveInputFields(decimals, {decimal_field}, casts.exprs(), std::array<size_t, 1>{0}).has_value());
 }
 
 TEST_F(TiForthBoundExpressionTest, NativeInputLayoutsSeparatePhysicalCarriers)
@@ -792,6 +812,10 @@ TEST_F(TiForthBoundExpressionTest, NativeInputLayoutsSeparatePhysicalCarriers)
     const BoundFlashType datetime{TiDB::TypeDatetime, 0, 26, 6, 63, 0};
     const BoundFlashType duration{TiDB::TypeTime, 0, 17, 6, 63, 0};
     const BoundFlashType decimal{TiDB::TypeNewDecimal, 0, 10, 2, 63, 0};
+    const BoundFlashType json{TiDB::TypeJSON, 0, -1, 0, 63, 0};
+    const BoundFlashType year{TiDB::TypeYear, TiDB::ColumnFlagUnsigned, 4, 0, 63, 0};
+    const BoundFlashType enumeration{TiDB::TypeEnum, 0, 1, 0, -46, 0};
+    const BoundFlashType null{TiDB::TypeNull, 0, 0, 0, 63, 0};
 
     using TiForthBound::IntegerHandoff;
     const BoundFlashType int_width{TiDB::TypeLong, 0, 11, 0, 63, 0};
@@ -818,6 +842,13 @@ TEST_F(TiForthBoundExpressionTest, NativeInputLayoutsSeparatePhysicalCarriers)
         {"datetime", std::make_shared<DataTypeMyDateTime>(6), datetime, duration},
         {"duration", std::make_shared<DataTypeMyDuration>(6), duration, signed_int},
         {"unsupported declaration", std::make_shared<DataTypeString>(), bytes, decimal},
+        // Only the plan tells a JSON from a String and a YEAR from a SMALLINT.
+        {"json", std::make_shared<DataTypeString>(), json, signed_int},
+        {"year", makeNullable(std::make_shared<DataTypeInt16>()), year, unsigned_int, IntegerHandoff::Borrowed},
+        {"unsigned year", std::make_shared<DataTypeUInt16>(), year, signed_int, IntegerHandoff::Borrowed},
+        {"enum", std::make_shared<DataTypeEnum16>(DataTypeEnum16::Values{{"x", 1}}), enumeration, bytes,
+            IntegerHandoff::Borrowed},
+        {"null", makeNullable(std::make_shared<DataTypeNothing>()), null, signed_int},
     };
     for (const auto & test : cases)
     {

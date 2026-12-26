@@ -114,6 +114,12 @@ fn buffer<T>(ptr: *const T, count: usize, owner: &Arc<Page>) -> Result<Buffer, N
     };
     Ok(unsafe { Buffer::from_custom_allocation(ptr.cast(), bytes, owner.clone()) })
 }
+/// Whether `native` words are the `declared` ones as they are. TiFlash stores
+/// a YEAR that the plan does not flag UNSIGNED as Int16; no YEAR is negative.
+/// The host admits no other declaration of the other sign (`sameInputLayout`).
+fn reads_in_place(native: IntegerStorage, declared: IntegerStorage) -> bool {
+    native == declared || (native, declared) == (IntegerStorage::Int16, IntegerStorage::UInt16)
+}
 /// An integer column at its declared storage.
 fn integer(
     col: &Column,
@@ -125,7 +131,7 @@ fn integer(
 ) -> Result<ArrayRef, NativeError> {
     let native = native_storage(col.integer)
         .ok_or_else(|| NativeError::transport("missing native integer carrier"))?;
-    if native == declared {
+    if reads_in_place(native, declared) {
         return with_integer_storage!(declared, T => borrow::<T>(col, n, nulls, page));
     }
     // Admission matches signedness; only the width may differ.
@@ -386,8 +392,12 @@ fn borrowed_bytes(dtype: &DataType, col: &Column, n: usize) -> u64 {
         DataType::Boolean => n.div_ceil(8),
         DataType::Decimal128(..) if col.decimal == 3 => n * size_of::<i128>(),
         _ => {
+            let native = native_storage(col.integer);
             let declared = IntegerStorage::from_data_type(dtype);
-            if declared.is_some() && declared == native_storage(col.integer) {
+            if native
+                .zip(declared)
+                .is_some_and(|(n, d)| reads_in_place(n, d))
+            {
                 n * dtype.primitive_width().unwrap_or(0)
             } else {
                 0
@@ -1064,9 +1074,10 @@ pub(crate) mod native {
         };
         let values = (0..rows)
             .map(|row| {
-                valid(row).then(|| unsafe {
+                (valid(row) && output.kind != 16).then(|| unsafe {
                     match output.kind {
                         0 => i256::from_i128(i128::from(*output.values.cast::<i64>().add(row))),
+                        10 => i256::from_i128(i128::from(*output.values.cast::<u16>().add(row))),
                         13 => i256::from_i128(*output.values.cast::<i128>().add(row)),
                         14 => *output.values.cast::<i256>().add(row),
                         kind => panic!("unexpected result kind {kind}"),
@@ -1369,6 +1380,26 @@ mod tests {
         assert_eq!(&ordinals[..], &[0, 32767, 32768, 65535]);
         assert_eq!(ordinals.as_ptr().cast::<i16>(), words.as_ptr());
         assert_eq!(host.stats().allocations, 0);
+    }
+
+    /// TiFlash's YEAR is Int16, or UInt16 where the plan flags it UNSIGNED.
+    #[test]
+    fn a_year_of_either_native_type_is_borrowed() {
+        let years = [0i16, 1901, 2155];
+        for carrier in [2, 6] {
+            let host = TestHost::new(1 << 20);
+            let batch = import_columns(
+                &[column(&years, carrier, None)],
+                &[DataType::UInt16],
+                years.len(),
+                &host.memory(),
+            )
+            .unwrap();
+            let words = batch.column(0).as_primitive::<UInt16Type>().values();
+            assert_eq!(&words[..], &[0, 1901, 2155]);
+            assert_eq!(words.as_ptr().cast::<i16>(), years.as_ptr());
+            assert_eq!(host.stats().allocations, 0);
+        }
     }
 
     #[test]

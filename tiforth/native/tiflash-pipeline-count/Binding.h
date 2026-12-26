@@ -1,8 +1,6 @@
 #pragma once
 
 #include <Common/TiFlashException.h>
-#include <DataTypes/DataTypeArray.h>
-#include <DataTypes/DataTypeMyDuration.h>
 #include <DataTypes/DataTypeNullable.h>
 #include <Flash/Coprocessor/DAGCodec.h>
 #include <Flash/Coprocessor/DAGContext.h>
@@ -41,47 +39,20 @@ inline int32_t boundCollation(TiDB::TiDBCollatorPtr collator)
 }
 
 // The bridge's declaration of a native column, or nothing for a type no TiDB
-// plan hands an aggregate (ENUM, SET and BIT are never pushed). TiFlash
-// stores JSON as a String, so only the plan can tell them apart.
+// plan hands an aggregate. TiFlash stores JSON as a String, so only the plan
+// can tell them apart.
 inline std::optional<BoundFlashType> nativeType(const DataTypePtr & type, int32_t collation, bool json = false)
 {
-    const auto inner = removeNullable(type);
-    const int32_t flags = (type->isNullable() ? 0 : TiDB::ColumnFlagNotNull)
-        | (inner->isUnsignedInteger() ? TiDB::ColumnFlagUnsigned : 0);
-    int32_t tp;
-    switch (inner->getTypeId())
-    {
-        case TypeIndex::Int8: case TypeIndex::UInt8: tp = TiDB::TypeTiny; break;
-        case TypeIndex::Int16: case TypeIndex::UInt16: tp = TiDB::TypeShort; break;
-        case TypeIndex::Int32: case TypeIndex::UInt32: tp = TiDB::TypeLong; break;
-        case TypeIndex::Int64: case TypeIndex::UInt64: tp = TiDB::TypeLongLong; break;
-        case TypeIndex::Float32: tp = TiDB::TypeFloat; break;
-        case TypeIndex::Float64: tp = TiDB::TypeDouble; break;
-        case TypeIndex::MyDate:
-        case TypeIndex::MyDateTime:
-            // Packed civil words order and group as the values do. A TIMESTAMP
-            // is one too: the table scan has converted it to the session zone.
-            return BoundFlashType{TiDB::TypeLongLong, flags | TiDB::ColumnFlagUnsigned, -1, -1, 0, 0};
-        case TypeIndex::MyTime:
-            return BoundFlashType{TiDB::TypeTime, flags, -1,
-                static_cast<int32_t>(typeid_cast<const DataTypeMyDuration &>(*inner).getFsp()), 0, 0};
-        case TypeIndex::String:
-            if (json)
-                return BoundFlashType{TiDB::TypeJSON, flags, -1, -1, binary_collation, 0};
-            return BoundFlashType{TiDB::TypeVarString, flags, -1, 0, collation, 0};
-        case TypeIndex::Decimal32: case TypeIndex::Decimal64: case TypeIndex::Decimal128: case TypeIndex::Decimal256:
-            return BoundFlashType{TiDB::TypeNewDecimal, flags,
-                static_cast<int32_t>(getDecimalPrecision(*inner, 0)), static_cast<int32_t>(getDecimalScale(*inner, 0)),
-                0, 0};
-        case TypeIndex::Array:
-            if (typeid_cast<const DataTypeArray &>(*inner).getNestedType()->getTypeId() != TypeIndex::Float32)
-                return {};
-            tp = TiDB::TypeTiDBVectorFloat32;
-            break;
-        case TypeIndex::Nothing: tp = TiDB::TypeNull; break;
-        default: return {};
-    }
-    return BoundFlashType{tp, flags, -1, -1, binary_collation, 0};
+    const auto field = TiForthBound::nativeDeclaration(type, collation);
+    if (!field)
+        return {};
+    // Packed civil words order and group as the values do. A TIMESTAMP is
+    // one too: the table scan has converted it to the session zone.
+    if (field->tp == TiDB::TypeDate || field->tp == TiDB::TypeDatetime)
+        return BoundFlashType{TiDB::TypeLongLong, field->flags | TiDB::ColumnFlagUnsigned, -1, -1, 0, 0};
+    if (json && field->tp == TiDB::TypeVarString)
+        return BoundFlashType{TiDB::TypeJSON, field->flags, -1, -1, binary_collation, 0};
+    return field;
 }
 
 // A contract between TiFlash's planner and this adapter that does not hold:

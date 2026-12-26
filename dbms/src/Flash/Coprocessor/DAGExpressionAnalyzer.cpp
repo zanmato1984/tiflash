@@ -1896,6 +1896,20 @@ String DAGExpressionAnalyzer::appendCastForFunctionExpr(
     return expr_name;
 }
 
+String DAGExpressionAnalyzer::appendCastAfterProjection(
+    const tipb::Expr & expr,
+    const ExpressionActionsPtr & actions,
+    const String & expr_name)
+{
+    if (!isFunctionExpr(expr) || !exprHasValidFieldType(expr))
+        return expr_name;
+    const auto actual_type = actions->getSampleBlock().getByName(expr_name).type;
+    const auto declared_type = removeNullable(getDataTypeByFieldTypeForComputingLayer(expr.field_type()));
+    if (declared_type->equals(*removeNullable(actual_type)))
+        return expr_name;
+    return appendCast(actual_type->isNullable() ? makeNullable(declared_type) : declared_type, actions, expr_name);
+}
+
 void DAGExpressionAnalyzer::makeExplicitSet(
     const tipb::Expr & expr,
     const Block & sample_block,

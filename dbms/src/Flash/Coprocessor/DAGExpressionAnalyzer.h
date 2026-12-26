@@ -190,6 +190,12 @@ public:
 
     void appendCastAfterAgg(const ExpressionActionsPtr & actions, const tipb::Aggregation & agg);
 
+    /// The column of a Projection's result `expr` in the type TiDB declares. A nullable result stays nullable.
+    String appendCastAfterProjection(
+        const tipb::Expr & expr,
+        const ExpressionActionsPtr & actions,
+        const String & expr_name);
+
     std::pair<bool, std::vector<String>> buildExtraCastsAfterTS(
         const ExpressionActionsPtr & actions,
         const std::vector<UInt8> & may_need_add_cast_column,

@@ -72,18 +72,21 @@ const VECTOR: u32 = 11;
 /// The double Go widened a FLOAT value to.
 const FLOAT32: u32 = 12;
 
+const ENUM: i32 = 0xf7;
+/// Go `mysql.EnumSetAsIntFlag`.
+const ENUM_AS_INT_FLAG: u32 = 1 << 21;
+
 /// The declarations the page importer reads (`arrays::import`) and
-/// `arrays::output` writes back to TiFlash, by MySQL type code. ENUM (0xf7)
-/// stays declined, so routing is unchanged; the importer already reads
-/// TiFlash's Enum16 words as TiForth's UInt16 ordinal, see
-/// `arrays::native_storage`.
+/// `arrays::output` writes back to TiFlash, by MySQL type code. Go never
+/// pushes a SET, BIT or GEOMETRY into an expression.
 const CARRIED_CODES: &[i32] = &[
-    1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 0xe1, 15, 0xf6, 0xf9, 0xfa, 0xfb, 0xfc, 0xfd, 0xfe,
+    1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 0xe1, 15, 0xf5, 0xf6, ENUM, 0xf9, 0xfa, 0xfb, 0xfc,
+    0xfd, 0xfe,
 ];
 /// A Projection's working DECIMAL result is narrowed to the fitted carrier
 /// when it leaves TiForth (`arrays::narrow_output_decimals`).
 const TIFLASH_CARRIERS: CarrierSupport =
-    CarrierSupport::new(CARRIED_CODES, false, DecimalCarrier::Fitted)
+    CarrierSupport::new(CARRIED_CODES, true, DecimalCarrier::Fitted)
         .with_decimal_outputs(&[DecimalCarrier::Fitted, DecimalCarrier::Working]);
 
 /// TiFlash's process-wide binding: the standard catalog and the declarations
@@ -134,8 +137,14 @@ fn text<'a>(p: *const c_char) -> Result<&'a str, Failure> {
 }
 
 fn wire_field(ty: FieldType, charset: &str, elems: usize) -> WireField<'_> {
+    let mut wire = WireFieldType { elems, ..ty.wire() };
+    // Go pushes an ENUM only as the operand of a CAST from its number, and
+    // its number is all that TiFlash stores.
+    if wire.code == ENUM {
+        wire.flags |= ENUM_AS_INT_FLAG;
+    }
     WireField {
-        ty: WireFieldType { elems, ..ty.wire() },
+        ty: wire,
         collate: ty.collate,
         charset,
     }
@@ -211,6 +220,11 @@ impl Node<'_> {
         Ok(match self.tag {
             NULL => Constant::Null,
             INT64 => Constant::Int64(self.number.cast_signed()),
+            // `wire_field` reads an ENUM as its number, so its name is not sent.
+            UINT64 if self.declared.ty.code == ENUM => Constant::Enum {
+                number: self.number,
+                name: &[],
+            },
             UINT64 => Constant::Uint64(self.number),
             FLOAT32 => Constant::Float32(f64::from_bits(self.number)),
             FLOAT64 => Constant::Float64(f64::from_bits(self.number)),
@@ -361,11 +375,20 @@ pub unsafe fn bind(
     dag: &DagSettings,
 ) -> Result<Plan, Failure> {
     let binding = host_binding();
+    // `FieldType` has no ENUM member count; the references to a column do.
+    let elems = |slot: usize| {
+        let references = exprs
+            .iter()
+            .filter(|node| node.tag == COLUMN && node.number == slot as u64);
+        references.map(|node| node.field.elems).max().unwrap_or(0)
+    };
     let input = source
         .iter()
         .enumerate()
         .map(|(i, t)| {
-            let column = binding.column(&wire_field(*t, "", 0)).map_err(declined)?;
+            let column = binding
+                .column(&wire_field(*t, "", elems(i)))
+                .map_err(declined)?;
             Ok((i.to_string(), column))
         })
         .collect::<Result<Vec<_>, Failure>>()?;
@@ -508,7 +531,7 @@ mod tests {
         let mut field = bigint(0);
         for (code, expected_origin, expected_text) in [
             (8, "host_adapter", "missing output"),
-            (247, "tiforth_catalog_decline", "field type code 247"),
+            (248, "tiforth_catalog_decline", "field type code 248"),
         ] {
             field.tp = code;
             let mut failure: Option<(u16, String, String, String)> = None;
@@ -1119,6 +1142,67 @@ mod tests {
             .collect();
         assert_eq!(nullable, [true, true, false, false]);
         assert_eq!(plan.output_nullable, [true; 4]);
+    }
+
+    /// A JSON, a YEAR, an ENUM and a column of type NULL, each read by a call.
+    /// The YEAR and the NULL also leave as they are.
+    #[test]
+    fn json_year_enum_and_null_columns_enter_a_fragment() {
+        use crate::arrays::{native, testing};
+        let ty = |tp, collate| FieldType {
+            tp,
+            width: -1,
+            decimal: -1,
+            collate,
+            ..bigint(0)
+        };
+        let (json, year, null) = (ty(0xf5, 63), ty(13, 63), ty(6, 63));
+        let member = ty(ENUM, -46);
+        let mut nodes = [
+            node(json, COLUMN, 0, S::UNSPECIFIED, &[]),
+            node(bigint(0), CALL, 0, S::CAST_JSON_AS_INT, &[0]),
+            node(year, COLUMN, 1, S::UNSPECIFIED, &[]),
+            node(bigint(0), INT64, 1, S::UNSPECIFIED, &[]),
+            node(bigint(0), CALL, 0, S::PLUS_INT, &[2, 3]),
+            node(member, COLUMN, 2, S::UNSPECIFIED, &[]),
+            node(bigint(0), CALL, 0, S::CAST_INT_AS_INT, &[5]),
+            node(member, UINT64, 40_000, S::UNSPECIFIED, &[]),
+            node(bigint(0), CALL, 0, S::CAST_INT_AS_INT, &[7]),
+            node(null, COLUMN, 3, S::UNSPECIFIED, &[]),
+            node(bigint(0), CALL, 0, S::CAST_STRING_AS_INT, &[9]),
+            node(null, NULL, 0, S::UNSPECIFIED, &[]),
+        ];
+        for index in [5, 7] {
+            nodes[index].field.elems = 40_000;
+        }
+        let roots = [1, 2, 4, 6, 8, 9, 10, 11];
+        let plan = unsafe { bind(&[json, year, member, null], &nodes, &roots, false, &dag()) }
+            .unwrap_or_else(|failure| panic!("{failure:?}"));
+        // BinaryJSON's tag of a signed integer, then its eight bytes.
+        let five = [9_u8, 5, 0, 0, 0, 0, 0, 0, 0];
+        let years = [2024_i16, 0];
+        let ordinals = [40_000_u16.cast_signed(), 0];
+        let columns = [
+            testing::strings(&five, &[0, 9, 9], Some(&[0, 1])),
+            native::column(years.as_ptr().cast(), 0, None, 2),
+            native::column(ordinals.as_ptr().cast(), 0, None, 9),
+            native::column(std::ptr::null(), 0, None, 0),
+        ];
+        let output =
+            stream::execute(&plan, &columns, 2).unwrap_or_else(|failure| panic!("{failure:?}"));
+        assert_eq!(
+            output,
+            [
+                (0, written(&[Some(5), None])),
+                (10, written(&[Some(2024), Some(0)])),
+                (0, written(&[Some(2025), Some(1)])),
+                (0, written(&[Some(40_000), Some(0)])),
+                (0, written(&[Some(40_000); 2])),
+                (16, written(&[None; 2])),
+                (0, written(&[None; 2])),
+                (16, written(&[None; 2])),
+            ]
+        );
     }
 
     #[test]

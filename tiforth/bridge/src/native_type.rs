@@ -45,9 +45,8 @@ impl FieldType {
     }
     /// TiForth's shared mapping of this declaration. The code list is the
     /// set of native column carriers this bridge can import or emit.
-    /// ENUM (0xf7) is not in it; the page importer already reads TiFlash's
-    /// Enum16 words as TiForth's UInt16 ordinal, see `arrays::native_storage`
-    /// for the known difference above 32767.
+    /// An aggregate reads a YEAR as the SMALLINT that TiFlash stores and never
+    /// reads an ENUM, so neither is in it.
     pub(super) fn metadata(self) -> Result<FieldMetadata, NativeError> {
         let bytes = match self.tp {
             1..=12 | 0xe1 | 0xf5 | 0xf6 => None,
