@@ -137,6 +137,13 @@ fn wire_field(ty: FieldType, charset: &str, elems: usize) -> WireField<'_> {
     }
 }
 
+/// The type of a host column with this declaration.
+pub(super) fn column(ty: FieldType) -> Result<ResultType, Failure> {
+    host_binding()
+        .column(&wire_field(ty, "", 0))
+        .map_err(declined)
+}
+
 /// A call the bridge keeps native after binding: see `on_bound`.
 const JSON_UNQUOTE_DECLINE: Decline =
     Decline::Unsupported("JSON_UNQUOTE (TiFlash cannot render its invalid JSON conditions yet)");
@@ -353,10 +360,7 @@ pub unsafe fn bind(
     let input = source
         .iter()
         .enumerate()
-        .map(|(i, t)| {
-            let column = binding.column(&wire_field(*t, "", 0)).map_err(declined)?;
-            Ok((i.to_string(), column))
-        })
+        .map(|(i, &ty)| Ok((i.to_string(), column(ty)?)))
         .collect::<Result<Vec<_>, Failure>>()?;
     let declared = fields(&input);
     let schema = LogicalSchema::new(&declared).map_err(Failure::transport)?;
@@ -406,8 +410,9 @@ pub unsafe fn bind(
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::super::columns::Composition;
+    use super::super::order::{self, PlannedOrder};
     use super::*;
     use arrow_schema::DataType;
     use tiforth_host_binding::ScalarSig as S;
@@ -416,7 +421,7 @@ mod tests {
 
     const UNSIGNED: i32 = 32;
 
-    fn bigint(flags: i32) -> FieldType {
+    pub(in crate::bound) fn bigint(flags: i32) -> FieldType {
         FieldType {
             tp: 8,
             flags,
@@ -681,7 +686,7 @@ mod tests {
     }
 
     /// `x + 1` over one BIGINT column.
-    fn plus_one() -> Plan {
+    pub(in crate::bound) fn plus_one() -> Plan {
         let field = bigint(0);
         let nodes = [
             node(field, COLUMN, 0, S::UNSPECIFIED, &[]),
@@ -1411,6 +1416,47 @@ mod tests {
                 written(&[Some(250_125), Some(-35_000), Some(-999_999_890_000_001),])
             )]
         );
+    }
+
+    /// Go orders by the quotient it keeps, 0.166666666 ahead of 0.1667, also
+    /// where it presents both as 0.1667.
+    #[test]
+    fn an_order_compares_the_working_digits_of_a_decimal() {
+        let operand = decimal(10, 0, 0);
+        let quotient = decimal(14, 4, 0);
+        let exprs = [
+            node(operand, COLUMN, 0, S::UNSPECIFIED, &[]),
+            node(operand, COLUMN, 1, S::UNSPECIFIED, &[]),
+            node(quotient, CALL, 0, S::DIVIDE_DECIMAL, &[0, 1]),
+        ];
+        let plan = unsafe { bind(&[operand, operand], &exprs, &[2], false, &dag()) }.unwrap();
+        let left = coefficients(&[1667, 1, 5]);
+        let right = coefficients(&[10000, 6, 1]);
+        let columns = [decimal_column(&left, None), decimal_column(&right, None)];
+        for (limit, rows) in [(Some(2), 2), (None, 3)] {
+            let key = order::Key::computed(quotient, &plan, 0, false);
+            let order = unsafe { order::bind(&[key], limit, false, 1024) }.unwrap();
+            let members = [
+                stream::Member::Expression(stream::PlannedPipe {
+                    plan: &plan,
+                    budget: None,
+                    inputs: &[0, 1],
+                    carried: &[0],
+                }),
+                stream::Member::Order(PlannedOrder {
+                    order: &order,
+                    keys: &[1],
+                    carried: &[0, 1],
+                }),
+            ];
+            let (output, _, failure) = stream::execute_fragment_written(&members, &columns, 3);
+            assert!(failure.is_none(), "{failure:?}");
+            let expected = [
+                written(&[Some(1), Some(1667), Some(5)][..rows]),
+                written(&[Some(1667), Some(1667), Some(50000)][..rows]),
+            ];
+            assert_eq!(output, expected.map(|values| (13, values)));
+        }
     }
 
     /// Working words still flow between TiForth calls: only the root result

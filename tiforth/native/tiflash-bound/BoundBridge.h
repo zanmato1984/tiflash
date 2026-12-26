@@ -78,6 +78,30 @@ BoundFlashPlan * tiflash_bind_plan(
 bool tiflash_plan_may_report(const BoundFlashPlan *);
 bool tiflash_plan_warning_bound(const BoundFlashPlan *, size_t * warnings_per_row);
 void tiflash_drop_plan(BoundFlashPlan *);
+// A TopN or a Sort. Its keys are columns of the page it takes, by the slots in
+// its BoundFlashFragmentPipe.
+struct BoundFlashOrder;
+struct BoundFlashOrderKey
+{
+    BoundFlashType type;
+    // The Projection that computes the key and which of its results it is. Null
+    // for a column of the host.
+    const BoundFlashPlan * plan;
+    size_t result;
+    bool descending; // and NULL last, else first
+};
+// A TopN hands on `limit` rows, and a Sort, for a null limit, all of them. With
+// `per_lane` each lane orders its own rows. Otherwise the rows of all lanes come
+// in one order, on the lane whose input ends last. Declines as
+// tiflash_bind_plan.
+BoundFlashOrder * tiflash_bind_order(
+    const BoundFlashOrderKey *,
+    size_t count,
+    const uint64_t * limit,
+    bool per_lane,
+    size_t page_rows,
+    BoundFlashMessage);
+void tiflash_drop_order(BoundFlashOrder *);
 // The native carrier of an integer column. TiFlash stores every TiDB integer
 // at its declared width (TiDBTypes.h), and the bridge borrows that
 // ColumnVector<T> buffer. A carrier that differs from TiForth's declared width
@@ -159,8 +183,8 @@ struct BoundFlashOutput
     const uint8_t * validity;
     size_t bit_offset, valid_offset;
 };
-// One call of the pipe of a fragment's member: its position counted from the
-// source, the rows the call handed on and the time it took.
+// One call of a fragment's member: its position counted from the source, the
+// rows the call handed on and the time it took.
 struct BoundFlashPipeCall
 {
     size_t member, rows;
@@ -232,15 +256,18 @@ struct BoundFlashFragmentPipe
 {
     const BoundFlashPlan * plan;
     const BoundFlashWarningBudget * warning_budget;
-    // The page columns the plan reads, in its slot order.
+    // The page columns the plan reads, in its slot order, or those of the keys
+    // of the order.
     const size_t * input_slots;
     size_t input_count;
-    // The page columns a Projection hands on ahead of its results. A Filter
-    // hands on its page.
+    // The page columns that a Projection hands on ahead of its results, or an
+    // order. A Filter hands on its page.
     const size_t * carried_slots;
     size_t carried_count;
     // A LIMIT in place of a plan: the rows it passes over all lanes.
     const uint64_t * limit;
+    // A TopN or a Sort in place of a plan.
+    const BoundFlashOrder * order;
 };
 // The width of the host's pages, every column of which some pipe reads, the
 // columns of the last pipe's page that the host receives, and the sources of
@@ -269,7 +296,9 @@ BoundFlashRun * tiflash_start_expression_fragment(
 // A fragment that reads no column takes pages of none.
 // A call writes at most one page of output. Returns 0 when the lane is ready for
 // the next page of input, 1 for a new error, 2 when a sibling has already failed,
-// 3 when the call wrote a page and the lane must be resumed before the next push.
+// 3 when the lane has more to do and must be resumed before the next push. That
+// call may have written no page: an order takes its input in and sorts it in
+// steps.
 inline constexpr int bound_flash_cancelled = 2;
 inline constexpr int bound_flash_more = 3;
 int tiflash_push_plan(

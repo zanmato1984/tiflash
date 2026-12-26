@@ -384,6 +384,7 @@ mod tests {
                 None,
             ],
             page: page.clone(),
+            ordered: Vec::new(),
         };
         let aggregate = Schema::new(vec![expected.clone(), read.clone()]);
         let mut composition = compose();

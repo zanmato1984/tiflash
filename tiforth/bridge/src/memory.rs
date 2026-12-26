@@ -2,6 +2,8 @@
 use std::ffi::c_void;
 use std::ptr::{self, NonNull};
 use std::sync::Arc;
+#[cfg(test)]
+use std::sync::atomic::{AtomicUsize, Ordering};
 use tiforth_memory::{HostAllocator, HostBlock, HostRelease, MemoryError, RetainedLayout, SiteId};
 
 #[repr(C)]
@@ -44,6 +46,40 @@ impl FlashMemory {
 
 #[cfg(test)]
 impl FlashMemory {
+    /// As [`Self::system`]. `live` counts the bytes that TiForth holds.
+    pub(crate) fn metered(live: &Arc<AtomicUsize>) -> Self {
+        unsafe extern "C" fn grant(
+            account: *mut c_void,
+            size: usize,
+            align: usize,
+            charge: usize,
+            out: *mut *mut c_void,
+        ) -> i32 {
+            let live = unsafe { &*account.cast::<AtomicUsize>() };
+            live.fetch_add(charge, Ordering::Relaxed);
+            unsafe { (FlashMemory::system().alloc)(account, size, align, charge, out) }
+        }
+        unsafe extern "C" fn release(
+            account: *mut c_void,
+            ptr: *mut c_void,
+            size: usize,
+            charge: usize,
+        ) {
+            let live = unsafe { &*account.cast::<AtomicUsize>() };
+            live.fetch_sub(charge, Ordering::Relaxed);
+            unsafe { (FlashMemory::system().free)(account, ptr, size, charge) }
+        }
+        unsafe extern "C" fn close(account: *mut c_void) {
+            drop(unsafe { Arc::from_raw(account.cast_const().cast::<AtomicUsize>()) })
+        }
+        Self {
+            account: Arc::into_raw(live.clone()).cast_mut().cast(),
+            alloc: grant,
+            free: release,
+            drop: close,
+        }
+    }
+
     /// A service that grants every request from the system allocator. The
     /// release callback receives no alignment, so every grant uses `ALIGN`.
     pub(crate) fn system() -> Self {

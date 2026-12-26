@@ -6,6 +6,7 @@ use super::{
     native_type,
 };
 mod columns;
+mod order;
 mod plan;
 mod stream;
 use arrow_schema::ArrowError;
@@ -262,6 +263,28 @@ pub unsafe extern "C" fn tiflash_drop_plan(p: *mut plan::Plan) {
         drop(unsafe { Box::from_raw(p) })
     }
 }
+/// `limit` is null for a Sort.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tiflash_bind_order(
+    keys: *const order::Key,
+    key_count: usize,
+    limit: *const u64,
+    per_lane: bool,
+    page_rows: usize,
+    msg: Message,
+) -> *mut order::Order {
+    msg.run(|| unsafe {
+        let limit = limit.as_ref().copied();
+        order::bind(slice(keys, key_count)?, limit, per_lane, page_rows)
+    })
+    .map_or(ptr::null_mut(), |order| Box::into_raw(Box::new(order)))
+}
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tiflash_drop_order(order: *mut order::Order) {
+    if !order.is_null() {
+        drop(unsafe { Box::from_raw(order) })
+    }
+}
 #[repr(C)]
 pub struct WarningBudget {
     slots: usize,
@@ -271,14 +294,18 @@ pub struct WarningBudget {
 pub struct FragmentPipe {
     plan: *const plan::Plan,
     warning_budget: *const WarningBudget,
-    /// The page columns the plan reads, in its slot order.
+    /// The page columns the plan reads, in its slot order, or those of the
+    /// keys of the order.
     input_slots: *const usize,
     input_count: usize,
-    /// The page columns a Projection keeps, ahead of its results.
+    /// The page columns that a Projection keeps, ahead of its results, or an
+    /// order.
     carried_slots: *const usize,
     carried_count: usize,
     /// A LIMIT without a plan: the rows it passes over all lanes.
     limit: *const u64,
+    /// A TopN or a Sort without a plan.
+    order: *const order::Order,
 }
 
 /// `BoundFlashFragmentColumns`: the width of the host's pages, the columns of
@@ -294,6 +321,13 @@ pub struct FragmentColumns {
 
 impl FragmentPipe {
     unsafe fn member(&self) -> Result<stream::Member<'_>, Failure> {
+        if let Some(order) = unsafe { self.order.as_ref() } {
+            return Ok(stream::Member::Order(order::PlannedOrder {
+                order,
+                keys: unsafe { slice(self.input_slots, self.input_count) }?,
+                carried: unsafe { slice(self.carried_slots, self.carried_count) }?,
+            }));
+        }
         match unsafe { self.limit.as_ref() } {
             Some(&rows) => Ok(stream::Member::Limit(rows)),
             None => unsafe { self.planned() }.map(stream::Member::Expression),

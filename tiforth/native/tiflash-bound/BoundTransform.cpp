@@ -152,6 +152,12 @@ public:
             TiForthBlocks::exportMemory(account),
             {this, write, called, condition}};
     }
+    // The memory limit, if it refused this lane.
+    void checkMemory() const
+    {
+        if (account->failure)
+            std::rethrow_exception(account->failure);
+    }
     void attach(RunPtr shared_run)
     {
         run = std::move(shared_run);
@@ -165,12 +171,13 @@ public:
     OperatorStatus tryOutputImpl(Block & block) override
     {
         const BoundaryLane::Call call(boundary.get());
-        // The other pages of the last block, which a LIMIT below them does not
-        // end.
+        // The rest of the last block, or of what follows the lane's input, which
+        // a LIMIT below it does not end. TiFlash looks at the time and at a
+        // cancellation between two of these calls.
         if (more)
         {
             const auto status = resume(block);
-            if (status != OperatorStatus::HAS_OUTPUT || block.rows())
+            if (status != OperatorStatus::HAS_OUTPUT || block.rows() || more)
                 return status;
             block = {};
         }
@@ -231,13 +238,13 @@ private:
     }
 
     // The page a call of the bridge wrote. Without one, `block` has no rows,
-    // and no columns either once the lane has ended.
+    // and no columns either after the lane's last page.
     OperatorStatus takePage(int rc, Block & block)
     {
         if (!checkPush(rc))
             return OperatorStatus::CANCELLED;
         more = rc == bound_flash_more;
-        block = ended && !page_rows ? Block{} : finishOutput();
+        block = ended && !more && !page_rows ? Block{} : finishOutput();
         return OperatorStatus::HAS_OUTPUT;
     }
 
@@ -313,7 +320,7 @@ private:
                 block.getByPosition(slot).column = pending.getByPosition(slot).column->cut(next_row, rows);
             next_row += rows;
             const auto status = transformBlock(block);
-            if (status != OperatorStatus::HAS_OUTPUT || block.rows())
+            if (status != OperatorStatus::HAS_OUTPUT || block.rows() || more)
                 return status;
             if (tiflash_limit_satisfied(run.get()))
                 return finish(block);
@@ -348,8 +355,7 @@ private:
     }
     bool checkPush(int rc)
     {
-        if (account->failure)
-            std::rethrow_exception(account->failure);
+        checkMemory();
         if (callback_error)
             std::rethrow_exception(callback_error);
         if (rc == bound_flash_cancelled)
@@ -501,7 +507,7 @@ private:
     bool split_oversized_input;
     Block pending;
     size_t next_row = 0;
-    bool more = false; // the bridge owes a page
+    bool more = false; // the bridge has more to do before the next block
     bool ended = false; // the bridge has the end of the lane's input
     Observation & audit;
     size_t task_id;
@@ -590,6 +596,8 @@ void install(
         tiflash_drop_plan_run);
     if (!run)
     {
+        for (const auto & transform : transforms)
+            transform->checkMemory();
         audit.recordFailure(failure);
         failure.check(false);
     }

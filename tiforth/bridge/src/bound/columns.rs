@@ -5,13 +5,9 @@
 //! (`host_rows`). Each member's program sees the slots it was bound to; the
 //! page between the members holds the host's columns first and then the
 //! results computed so far that a later member or the host still needs.
-use super::{
-    Failure,
-    plan::Plan,
-    stream::{Member, PlannedPipe},
-};
+use super::{Failure, plan::Plan, stream::Member};
 use arrow_array::RecordBatch;
-use arrow_schema::{ArrowError, FieldRef, Schema, SchemaRef};
+use arrow_schema::{ArrowError, Field, FieldRef, Schema, SchemaRef};
 use broken_pipeline::{BpResult, OpOutput, PipeOperator, PipelineTypes, SharedPipeOp, TaskContext};
 use std::sync::{Arc, Mutex, OnceLock};
 use tiforth_memory::HostMemory;
@@ -21,13 +17,26 @@ use tiforth_operator::{
     expression_program::ProgramError,
     slot_projection::SlotProjection,
 };
-use tiforth_types::{BatchPage, ErrorCode, HostPage, Origin, PageColumn};
+use tiforth_types::{BatchPage, ErrorCode, HostPage, Origin, PageColumn, SqlKind, SqlType};
 
-/// How the program that reads a host column declares it.
+/// How the first member that reads a host column declares it.
 #[derive(Clone)]
 pub(crate) struct HostField {
     pub field: FieldRef,
     pub fsp: u8,
+}
+
+impl HostField {
+    pub(super) fn new(name: &str, ty: SqlType, nullable: bool) -> Result<Self, Failure> {
+        let arrow = ty.arrow_data_type().map_err(Failure::transport)?;
+        Ok(Self {
+            field: Arc::new(Field::new(name, arrow, nullable)),
+            fsp: match ty.kind {
+                SqlKind::DateTime { fsp } => fsp,
+                _ => 0,
+            },
+        })
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -38,11 +47,14 @@ pub(crate) enum ColumnSource<'a> {
     Result(&'a Plan, usize),
 }
 
-/// The page the last member hands on, and the host columns the fragment takes.
+/// The pages between the members, and the host columns the fragment takes.
 pub(crate) struct Composition<'a> {
-    /// The declaration of each host column; `None` when no expression reads it.
+    /// The declaration of each host column; `None` when no member reads it.
     pub hosts: Vec<Option<HostField>>,
+    /// The page the last member hands on.
     pub page: Vec<ColumnSource<'a>>,
+    /// The page each order of the fragment takes, from the source upward.
+    pub ordered: Vec<Vec<ColumnSource<'a>>>,
 }
 
 fn slot<T: Copy>(page: &[T], slot: usize) -> Result<T, Failure> {
@@ -55,36 +67,57 @@ impl<'a> Composition<'a> {
     pub(super) fn new(width: usize, members: &[Member<'a>]) -> Result<Self, Failure> {
         let mut hosts = vec![None; width];
         let mut page: Vec<_> = (0..width).map(ColumnSource::Host).collect();
+        let mut ordered = Vec::new();
         for member in members {
-            let Member::Expression(PlannedPipe {
-                plan,
-                inputs,
-                carried,
-                ..
-            }) = *member
-            else {
-                continue;
+            let (fields, inputs) = match member {
+                Member::Expression(planned) => (planned.plan.prepared.host_fields(), planned.inputs),
+                Member::Order(planned) => (planned.order.host_fields(), planned.keys),
+                Member::Limit(_) => continue,
             };
-            let declared = plan.prepared.host_fields();
-            if declared.len() != inputs.len() {
-                return Err(Failure::protocol("wrong TiFlash expression input width"));
+            if fields.len() != inputs.len() {
+                return Err(Failure::protocol("wrong TiFlash fragment input width"));
             }
-            for (field, &input) in declared.zip(inputs) {
+            for (field, &input) in fields.iter().zip(inputs) {
                 if let ColumnSource::Host(host) = slot(&page, input)? {
-                    hosts[host].get_or_insert(field);
+                    hosts[host].get_or_insert_with(|| field.clone());
                 }
             }
-            if !plan.prepared.filters() {
-                page = carried
+            let kept = |carried: &[usize]| {
+                carried
                     .iter()
                     .map(|&kept| slot(&page, kept))
-                    .chain(
-                        (0..plan.outputs.len()).map(|index| Ok(ColumnSource::Result(plan, index))),
-                    )
-                    .collect::<Result<_, _>>()?;
+                    .collect::<Result<Vec<_>, _>>()
+            };
+            match member {
+                Member::Expression(planned) if !planned.plan.prepared.filters() => {
+                    let plan = planned.plan;
+                    let mut next = kept(planned.carried)?;
+                    next.extend((0..plan.outputs.len()).map(|at| ColumnSource::Result(plan, at)));
+                    page = next;
+                }
+                Member::Order(planned) => {
+                    let next = kept(planned.carried)?;
+                    ordered.push(std::mem::replace(&mut page, next));
+                }
+                _ => {}
             }
         }
-        Ok(Self { hosts, page })
+        Ok(Self {
+            hosts,
+            page,
+            ordered,
+        })
+    }
+
+    /// The schema of the page that the `nth` order of the fragment takes.
+    pub(super) fn ordered(&self, nth: usize) -> Result<SchemaRef, Failure> {
+        let fields = self.ordered[nth].iter().map(|source| match *source {
+            ColumnSource::Host(host) => self.host(host).map(|host| host.field.clone()),
+            ColumnSource::Result(plan, index) => Ok(plan.result_schema()?.fields()[index].clone()),
+        });
+        Ok(Arc::new(Schema::new(
+            fields.collect::<Result<Vec<_>, _>>()?,
+        )))
     }
 
     /// The host's NOT NULL declaration of the page column at `exported`.
@@ -98,7 +131,7 @@ impl<'a> Composition<'a> {
     fn host(&self, host: usize) -> Result<&HostField, Failure> {
         self.hosts[host]
             .as_ref()
-            .ok_or_else(|| Failure::protocol("no TiFlash expression reads an imported column"))
+            .ok_or_else(|| Failure::protocol("no member of a TiFlash fragment reads an imported column"))
     }
 
     /// The import declaration of the host's page.
