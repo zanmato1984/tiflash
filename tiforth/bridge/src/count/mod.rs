@@ -34,7 +34,7 @@ use tiforth_functions::{
     aggregate::{
         self as functions, Aggregate, AggregateCall, ApproxDistinctInput, ApproxDistinctOutput,
         Binder, CountArgument, CountMode, DecimalAggregate, DecimalAggregateInput,
-        DecimalAggregateOutput, DistinctCountError, GroupConcatError,
+        DecimalAggregateOutput, DistinctCountError,
     },
     cast::CivilTimeZone,
     sql_key::SqlKeyError,
@@ -118,8 +118,7 @@ fn denied(error: &AggregateError) -> bool {
     match error {
         AggregateError::Memory(MemoryError::Denied)
         | AggregateError::Key(SqlKeyError::Memory(MemoryError::Denied))
-        | AggregateError::Distinct(DistinctCountError::Memory(MemoryError::Denied))
-        | AggregateError::GroupConcat(GroupConcatError::Memory(MemoryError::Denied)) => true,
+        | AggregateError::Distinct(DistinctCountError::Memory(MemoryError::Denied)) => true,
         AggregateError::Arrow(arrow_schema::ArrowError::ExternalError(inner)) => {
             inner.downcast_ref::<MemoryError>() == Some(&MemoryError::Denied)
                 || inner.downcast_ref::<AggregateError>().is_some_and(denied)
@@ -412,7 +411,6 @@ fn resource_failure(error: &AggregateError) -> bool {
             | AggregateError::Arrow(_)
             | AggregateError::Key(SqlKeyError::Memory(_))
             | AggregateError::Distinct(DistinctCountError::Memory(_))
-            | AggregateError::GroupConcat(GroupConcatError::Memory(_))
     )
 }
 
@@ -2017,7 +2015,6 @@ mod tests {
         let refusals = [
             AggregateError::Key(SqlKeyError::Memory(MemoryError::Denied)),
             AggregateError::Distinct(DistinctCountError::Memory(MemoryError::Denied)),
-            AggregateError::GroupConcat(GroupConcatError::Memory(MemoryError::Denied)),
             external(Box::new(MemoryError::Denied)),
             external(Box::new(AggregateError::Key(SqlKeyError::Memory(
                 MemoryError::Denied,
