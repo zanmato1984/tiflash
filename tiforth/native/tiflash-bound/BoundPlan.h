@@ -167,6 +167,10 @@ enum class IntegerHandoff
     Converted,
 };
 IntegerHandoff integerHandoff(const DataTypePtr & native, const BoundFlashType & declared);
+// The declaration of a native column by its type alone, or nothing for a type
+// no TiDB plan hands TiForth undeclared: an ENUM, SET or BIT. A JSON reads as
+// the String, and a YEAR as the integer, that TiFlash stores it in.
+std::optional<BoundFlashType> nativeDeclaration(const DataTypePtr & type, int32_t collation);
 // The declarations of the input columns `slots`, the ones the expressions read.
 // Nothing when TiForth cannot read one as it is declared.
 std::optional<std::vector<BoundFlashType>> resolveInputFields(
