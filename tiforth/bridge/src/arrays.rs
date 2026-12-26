@@ -660,12 +660,15 @@ const OUTPUT_NARROW_SITE: SiteId = SiteId::host(0x5186);
 /// TiFlash's Decimal columns keep no working header, so the native boundary
 /// is where Go's value is presented: rounded half up to the declared scale, as
 /// Go's `MyDecimal.String` rounds to `resultFrac` (types/mydecimal.go:277-282
-/// at 455ad14a). The result scale is the declared one, or a larger one under
-/// a constant that Go sends with more digits than it declares (a folded 1/3 is
-/// 0.333333333 declared DECIMAL(6,4)). A value with a smaller result scale, or
-/// whose rounded coefficient exceeds a declared precision below Go's cap, is an
-/// internal error, never a truncation. Working values between TiForth operators keep
-/// their words.
+/// at 455ad14a). The value's own result scale is the declared one, or a larger
+/// one under a constant that Go sends with more digits than it declares (a
+/// folded 1/3 is 0.333333333 declared DECIMAL(6,4)), or a smaller one: COALESCE
+/// returns an argument at the argument's scale, 1.23 under DECIMAL(11,3)
+/// (`builtin_compare.go:248-256`). A TiFlash column has one scale, so that value
+/// is 1.230 here, as native TiFlash writes it (TiForth #198). A value whose
+/// rounded coefficient exceeds a declared precision below Go's cap is an
+/// internal error, never a truncation. Working values between TiForth
+/// operators keep their words.
 pub(crate) fn narrow_output_decimals(
     batch: &RecordBatch,
     memory: &HostMemory,
@@ -691,15 +694,10 @@ fn narrow_output(
     precision: u8,
     scale: u8,
 ) -> Result<DecimalIntermediate, NativeError> {
-    let Some((_, _, _, result_scale, _)) = decimal.words() else {
+    if decimal.words().is_none() {
         return Err(NativeError::transport(
             "a working DECIMAL result is not in the words layout",
         ));
-    };
-    if result_scale < scale {
-        return Err(NativeError::transport(format!(
-            "a working DECIMAL result at scale {result_scale} is declared DECIMAL({precision},{scale})"
-        )));
     }
     let rounded = decimal
         .round_half_up(scale)
@@ -1777,6 +1775,44 @@ mod tests {
         assert_eq!(host.stats().live_bytes, 0);
     }
 
+    /// COALESCE over DECIMAL(10,2) and DECIMAL(5,3) returns each argument at
+    /// its own scale, and a quotient of one is printed with fewer digits.
+    #[test]
+    fn working_outputs_below_the_declared_scale_are_filled_with_zeros() {
+        let host = TestHost::new(1 << 20);
+        let batch = working_batch(
+            decimal_type(11, 3),
+            &[
+                Some(words(false, 9, 2, 2, &[1, 230_000_000])),
+                Some(words(true, 9, 3, 3, &[1, 234_000_000])),
+                None,
+                Some(words(false, 9, 0, 0, &[7])),
+            ],
+        );
+        let native = narrow_output_decimals(&batch, &host.memory())
+            .unwrap()
+            .unwrap();
+        let values = native.column(0).as_primitive::<Decimal128Type>();
+        assert_eq!(values.value(0), 1_230);
+        assert_eq!(values.value(1), -1_234);
+        assert!(values.is_null(2));
+        assert_eq!(values.value(3), 7_000);
+        drop(native);
+        // 1.24 / 3 keeps nine digits and is printed at six. The column's
+        // seventh digit is the quotient's, as native TiFlash computes it.
+        let batch = working_batch(
+            decimal_type(15, 7),
+            &[Some(words(false, 0, 9, 6, &[413_333_333]))],
+        );
+        let native = narrow_output_decimals(&batch, &host.memory())
+            .unwrap()
+            .unwrap();
+        let values = native.column(0).as_primitive::<Decimal128Type>();
+        assert_eq!(values.value(0), 4_133_333);
+        drop(native);
+        assert_eq!(host.stats().live_bytes, 0);
+    }
+
     #[test]
     fn working_outputs_outside_the_declaration_are_internal_errors() {
         let host = TestHost::new(1 << 20);
@@ -1788,10 +1824,10 @@ mod tests {
                 decimal_type(9, 4),
                 words(false, 9, 9, 4, &[99_999, 999_950_000]),
             ),
-            // A result scale below the declared one.
+            // 12345.6 needs seven digits as DECIMAL(6,2).
             (
-                decimal_type(10, 4),
-                words(false, 9, 3, 3, &[1, 500_000_000]),
+                decimal_type(6, 2),
+                words(false, 9, 1, 1, &[12_345, 600_000_000]),
             ),
         ] {
             let batch = working_batch(ty, &[Some(value)]);

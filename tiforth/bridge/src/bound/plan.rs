@@ -1775,6 +1775,36 @@ mod tests {
         );
     }
 
+    /// Go returns the selected argument of COALESCE at its own scale. The
+    /// column TiFlash writes has the declared one, so 1.23 is written 1.230.
+    #[test]
+    fn a_coalesce_of_two_scales_is_written_at_the_declared_scale() {
+        let (d1, d2, result) = (decimal(10, 2, 0), decimal(5, 3, 0), decimal(11, 3, 0));
+        let exprs = [
+            node(d1, COLUMN, 0, S::UNSPECIFIED, &[]),
+            node(d2, COLUMN, 1, S::UNSPECIFIED, &[]),
+            node(result, CALL, 0, S::COALESCE_DECIMAL, &[0, 1]),
+        ];
+        let plan = unsafe { bind(&[d1, d2], &exprs, &[2], false, &dag()) }
+            .unwrap_or_else(|failure| panic!("{failure:?}"));
+        assert_eq!(plan.outputs[0].1.physical_layout(), WORDS);
+        let left = coefficients(&[123, 0, -4_560, 0]);
+        let right = coefficients(&[9_999, -1_234, 0, 0]);
+        let columns = [
+            decimal_column(&left, Some(&[0, 1, 0, 1])),
+            decimal_column(&right, Some(&[0, 0, 1, 1])),
+        ];
+        let output = super::super::stream::execute(&plan, &columns, 4)
+            .unwrap_or_else(|failure| panic!("{failure:?}"));
+        assert_eq!(
+            output,
+            [(
+                13,
+                written(&[Some(1_230), Some(-1_234), Some(-45_600), None])
+            )]
+        );
+    }
+
     /// Working words still flow between TiForth calls: only the root result
     /// is narrowed. A Selection writes its fitted input columns back as
     /// before.
