@@ -62,7 +62,7 @@ inline std::optional<BoundFlashType> nativeType(const DataTypePtr & type, int32_
             // Packed civil words order and group as the values do. A TIMESTAMP
             // is one too: the table scan has converted it to the session zone.
             return BoundFlashType{TiDB::TypeLongLong, flags | TiDB::ColumnFlagUnsigned, -1, -1, 0, 0};
-        case TypeIndex::MyDuration:
+        case TypeIndex::MyTime:
             return BoundFlashType{TiDB::TypeTime, flags, -1,
                 static_cast<int32_t>(typeid_cast<const DataTypeMyDuration &>(*inner).getFsp()), 0, 0};
         case TypeIndex::String:

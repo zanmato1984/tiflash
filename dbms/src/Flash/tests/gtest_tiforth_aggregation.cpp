@@ -537,7 +537,7 @@ CATCH
 TEST_F(TiForthAggregationTest, CountDistinct)
 try
 {
-    for (const auto collation : {TiDB::ITiDBCollator::UTF8MB4_BIN, TiDB::ITiDBCollator::UTF8MB4_GENERAL_CI})
+    for (const int collation : {TiDB::ITiDBCollator::UTF8MB4_BIN, TiDB::ITiDBCollator::UTF8MB4_GENERAL_CI})
     {
         SCOPED_TRACE(collation);
         context.setCollation(collation);
@@ -690,7 +690,7 @@ try
     const auto high = [] {
         return gt(col("n"), lit(Field(static_cast<Int64>(5))));
     };
-    for (const auto collation :
+    for (const int collation :
          {TiDB::ITiDBCollator::BINARY, TiDB::ITiDBCollator::UTF8MB4_BIN, TiDB::ITiDBCollator::UTF8MB4_GENERAL_CI})
     {
         context.setCollation(collation);
