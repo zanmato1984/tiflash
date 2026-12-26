@@ -10,11 +10,14 @@
 #include <Core/Block.h>
 #include <DataTypes/DataTypeDecimal.h>
 #include <DataTypes/DataTypeNullable.h>
+#include <TiDB/Collation/Collator.h>
+#include <city.h>
 
 #include <algorithm>
 #include <bit>
 #include <limits>
 #include <optional>
+#include <string>
 #include <type_traits>
 
 #include "BoundBridge.h"
@@ -63,6 +66,66 @@ inline Int256 decimal256Coefficient(const UInt8 * word)
     return -Int256((std::numeric_limits<BoostUInt256>::max() ^ bits) + 1);
 }
 
+// A page slot that carries TiFlash's hash of several columns' values, as its
+// raw approximate DISTINCT (UniqVariadicHash) computes it: four bytes for each
+// row, NULL when any value is.
+struct RowHash
+{
+    size_t slot;
+    Names columns;
+    TiDB::TiDBCollators collators;
+};
+using RowHashes = std::vector<RowHash>;
+
+class RowHasher
+{
+public:
+    RowHasher(const Block & block, const RowHash & hash)
+    {
+        for (size_t i = 0; i < hash.columns.size(); ++i)
+        {
+            const auto & column = block.getByName(hash.columns[i]).column;
+            const auto * constant = typeid_cast<const ColumnConst *>(column.get());
+            const auto & stored = constant ? constant->getDataColumn() : *column;
+            const auto * nullable = typeid_cast<const ColumnNullable *>(&stored);
+            values.push_back(
+                {nullable ? nullable->getNestedColumn() : stored,
+                 nullable ? nullable->getNullMapData().data() : nullptr,
+                 hash.collators[i],
+                 constant != nullptr});
+        }
+    }
+
+    // Nothing for a row with a NULL.
+    std::optional<UInt32> operator()(size_t row)
+    {
+        std::optional<UInt64> hash;
+        for (const auto & value : values)
+        {
+            const size_t at = value.constant ? 0 : row;
+            if (value.nulls && value.nulls[at])
+                return {};
+            auto bytes = value.column.getDataAt(at);
+            if (value.collator)
+                bytes = value.collator->sortKeyFastPath(bytes.data, bytes.size, sort_key);
+            const auto next = CityHash_v1_0_2::CityHash64(bytes.data, bytes.size);
+            hash = hash ? CityHash_v1_0_2::Hash128to64(CityHash_v1_0_2::uint128(next, *hash)) : next;
+        }
+        return static_cast<UInt32>(*hash);
+    }
+
+private:
+    struct Value
+    {
+        const IColumn & column;
+        const UInt8 * nulls;
+        TiDB::TiDBCollatorPtr collator;
+        bool constant;
+    };
+    std::vector<Value> values;
+    std::string sort_key;
+};
+
 struct NativePage
 {
     Block block;
@@ -86,24 +149,30 @@ struct NativePage
     {
         std::vector<uint8_t> bytes;
         std::vector<int32_t> offsets;
+        std::vector<uint8_t> nulls;
     };
     std::vector<Converted> legacy;
     BoundFlashPage describe(
         const Names & wanted,
-        const std::vector<size_t> & prehashed = {},
-        UInt32 (*hash)(StringRef) = nullptr,
+        const RowHashes & hashes = {},
         BoundaryLane * lane = nullptr)
     {
         const auto hashed = [&](size_t slot) {
-            return hash && std::find(prehashed.begin(), prehashed.end(), slot) != prehashed.end();
+            return std::find_if(hashes.begin(), hashes.end(), [&](const auto & hash) { return hash.slot == slot; });
         };
         for (size_t slot = 0; slot < wanted.size(); ++slot)
         {
             const auto & name = wanted[slot];
-            const bool prehash = hashed(slot);
+            if (const auto hash = hashed(slot); hash != hashes.end())
+            {
+                arrays.push_back(hashRows(*hash));
+                if (lane)
+                    staged += stagedBytes(legacy.back());
+                continue;
+            }
             // Slots that read a column under different collations share its buffers.
             size_t same = 0;
-            while (same < slot && (wanted[same] != name || hashed(same) != prehash))
+            while (same < slot && (wanted[same] != name || hashed(same) != hashes.end()))
                 ++same;
             if (same < slot)
             {
@@ -130,17 +199,9 @@ struct NativePage
                 for (size_t i = 0; i < n; ++i)
                 {
                     const auto bytes = col.getDataAt(i);
-                    const size_t width = prehash ? sizeof(UInt32) : bytes.size;
-                    if (width > size_t(INT32_MAX) - copy.bytes.size())
+                    if (bytes.size > size_t(INT32_MAX) - copy.bytes.size())
                         throw std::overflow_error("Arrow Binary payload exceeds INT32");
-                    if (prehash)
-                    {
-                        const auto word = hash(bytes);
-                        for (unsigned shift = 0; shift < 32; shift += 8)
-                            copy.bytes.push_back(static_cast<UInt8>(word >> shift));
-                    }
-                    else
-                        copy.bytes.insert(copy.bytes.end(), bytes.data, bytes.data + bytes.size);
+                    copy.bytes.insert(copy.bytes.end(), bytes.data, bytes.data + bytes.size);
                     copy.offsets.push_back(static_cast<int32_t>(copy.bytes.size()));
                 }
                 a.values = copy.bytes.data();
@@ -217,7 +278,7 @@ struct NativePage
                 throw std::logic_error("unsupported native bound input carrier " + f.type->getName());
             arrays.push_back(a);
             if (lane)
-                staged += copy.bytes.size() + copy.offsets.size() * sizeof(int32_t);
+                staged += stagedBytes(copy);
         }
         if (lane)
         {
@@ -231,6 +292,37 @@ struct NativePage
             this,
             [](void * p) { delete static_cast<NativePage *>(p); },
             lane ? lane->bridge() : nullptr};
+    }
+    static size_t stagedBytes(const Converted & copy)
+    {
+        return copy.bytes.size() + copy.offsets.size() * sizeof(int32_t) + copy.nulls.size();
+    }
+    BoundFlashArray hashRows(const RowHash & row_hash)
+    {
+        auto & copy = legacy.emplace_back();
+        const size_t rows = block.rows();
+        if (rows > size_t(INT32_MAX) / sizeof(UInt32))
+            throw std::overflow_error("Arrow Binary payload exceeds INT32");
+        copy.bytes.reserve(rows * sizeof(UInt32));
+        copy.offsets.reserve(rows + 1);
+        copy.offsets.push_back(0);
+        copy.nulls.reserve(rows);
+        RowHasher hasher(block, row_hash);
+        for (size_t row = 0; row < rows; ++row)
+        {
+            const auto word = hasher(row);
+            copy.nulls.push_back(!word);
+            if (word)
+                for (unsigned shift = 0; shift < 32; shift += 8)
+                    copy.bytes.push_back(static_cast<UInt8>(*word >> shift));
+            copy.offsets.push_back(static_cast<int32_t>(copy.bytes.size()));
+        }
+        BoundFlashArray array{};
+        array.values = copy.bytes.data();
+        array.offsets = copy.offsets.data();
+        array.nulls = copy.nulls.data();
+        array.bytes = copy.bytes.size();
+        return array;
     }
     static BoundFlashInteger integerCarrier(TypeIndex type)
     {

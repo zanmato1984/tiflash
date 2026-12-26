@@ -293,7 +293,7 @@ private:
             audit.on_input(log->identifier(), block, block.getNames());
         auto owner = std::make_unique<NativePage>();
         owner->block = block;
-        const auto page = owner->describe(columns->input_names, {}, nullptr, lane);
+        const auto page = owner->describe(columns->input_names, {}, lane);
         owner.release();
         audit.source_rows += page.rows;
         if (lane)

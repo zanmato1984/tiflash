@@ -43,6 +43,8 @@ std::shared_ptr<const PreparedCount> prepareAggregate(
     const AggFuncRefKeyMap &,
     const Names & aggregate_call_names);
 PhysicalPlanNodePtr fragmentSource(const PreparedCount *);
+// The columns TiForth reads from the aggregate's input expressions.
+Names aggregateInputs(const PreparedCount *);
 size_t resultQueueCapacity(const PipelineExecutorContext &, size_t);
 void fullResultQueue(PipelineExecutorContext &, const void * queue);
 bool waitForCallerRelease(const PipelineExecutorContext &);

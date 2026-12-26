@@ -497,6 +497,9 @@ void PhysicalAggregation::finalizeImpl(const Names & parent_require)
     {
         before_agg_output.push_back(aggregation_key);
     }
+    // Native GROUP_CONCAT requires one tuple; TiForth reads its elements.
+    for (const auto & name : TiForthCount::aggregateInputs(tiforth_plan.get()))
+        before_agg_output.push_back(name);
 
     before_agg_actions->finalize(before_agg_output);
     child->finalize(before_agg_actions->getRequiredColumns());
