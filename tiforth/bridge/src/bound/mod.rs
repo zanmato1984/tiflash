@@ -8,7 +8,7 @@ use super::{
 mod columns;
 mod plan;
 mod stream;
-pub(crate) use columns::{Composition, HostField, PageColumn};
+pub(crate) use columns::{ColumnSource, Composition, HostField};
 use std::{
     ffi::{c_char, c_void},
     panic::{AssertUnwindSafe, catch_unwind},

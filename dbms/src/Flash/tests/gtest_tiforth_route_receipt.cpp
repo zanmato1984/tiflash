@@ -896,6 +896,49 @@ try
 }
 CATCH
 
+// A Projection that stays native hands on a literal as one value for all rows.
+TEST_F(TiForthRouteReceiptTest, AConstantColumnIsReadAsOneValue)
+try
+{
+    enablePipeline(true);
+    const UInt64 was_enabled = context.context->getSettingsRef().tiforth_enabled;
+    const UInt64 was_receipt = context.context->getSettingsRef().tiforth_route_receipt;
+    SCOPE_EXIT({
+        context.context->setSetting("tiforth_enabled", Field(was_enabled));
+        context.context->setSetting("tiforth_route_receipt", Field(was_receipt));
+    });
+    const auto value = lit(Field(String(100, 'v')));
+    // The mock declares this call UNSIGNED, which TiForth's catalog declines.
+    const auto declined = plusInt(col("a"), lit(Field(Int64{1})));
+    for (const auto * const other : {"u", "w"})
+    {
+        SCOPED_TRACE(other);
+        auto request = context.scan("test_db", "boundary")
+                           .project({value, declined})
+                           .filter(gt(col(value->getColumnName()), lit(Field(String(other)))))
+                           .build(context);
+        for (auto & condition : *request->mutable_root_executor()->mutable_selection()->mutable_conditions())
+            signedCalls(condition);
+        const auto off = runArm(request, false, true);
+        const auto on = runArm(request, true, true);
+        ASSERT_COLUMNS_EQ_UR(off.result, on.result);
+        EXPECT_EQ(on.rows, off.rows);
+        const auto records = byPlan(on.records);
+        const auto & filter = request->root_executor();
+        EXPECT_EQ(records.at(filter.executor_id())->getValue<String>("engine"), "tiforth");
+        EXPECT_EQ(records.at(filter.selection().child().executor_id())->getValue<String>("engine"), "native");
+        UInt64 converted = 0;
+        for (const auto & line : on.boundaries)
+            converted += Poco::JSON::Parser()
+                             .parse(line)
+                             .extract<Poco::JSON::Object::Ptr>()
+                             ->getValue<Poco::UInt64>("boundary_in_converted_bytes");
+        // The string and its two offsets.
+        EXPECT_EQ(converted, 100U + 2 * sizeof(Int32));
+    }
+}
+CATCH
+
 // The build tasks of an aggregation reach a LIMIT in no order, so it runs in
 // a fragment of its own, and the aggregation's record says so.
 TEST_F(TiForthRouteReceiptTest, AggregationEndsTheFragmentAtALimit)

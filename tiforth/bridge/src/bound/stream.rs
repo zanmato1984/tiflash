@@ -363,7 +363,7 @@ impl SinkOperator<TiForthTypes> for End {
         // apart; the output boundary starts after it.
         let boundary = lane.boundary.load(Ordering::Relaxed);
         let results = b
-            .with_page(Arc::new(b.page().project(&self.exports)?))
+            .with_page(b.page().project(&self.exports)?)
             .map_err(invalid)?;
         let results =
             unsafe { Boundary::materializing(boundary, || materialize(&results, &self.memory)) }?;
@@ -945,8 +945,7 @@ impl Run {
         }
         let batch = input
             .map(|p| {
-                arrays::import(Arc::new(p), &self.schema, &self.memory, &self.fsp)
-                    .map(|page| Batch::input(Arc::new(page)))
+                arrays::import(Arc::new(p), &self.schema, &self.memory, &self.fsp).map(Batch::input)
             })
             .transpose()?;
         *lane.offered.lock().unwrap() = Some(batch);

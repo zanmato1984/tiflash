@@ -22,8 +22,8 @@ use tiforth_memory::{
     BitmapLayout, HostMemory, RetainedLayout, ScalarLayout, SiteId, freeze_allocation,
 };
 use tiforth_types::{
-    DateTimeValue, DecimalIntermediate, DecimalIntermediateLayout, IntegerStorage, IntegerWord,
-    SqlKind, record_batch_with_source_validity, with_integer_storage,
+    BatchPage, DateTimeValue, DecimalIntermediate, DecimalIntermediateLayout, IntegerStorage,
+    IntegerWord, PageColumn, SqlKind, with_integer_storage,
 };
 
 // Host sites of the converting integer handoff (#bootstrap:#130). TiFlash
@@ -49,6 +49,8 @@ pub struct Column {
     /// Reads the coefficients of a Decimal256 column, whose layout only the
     /// host knows; null for any other column.
     coefficients: Option<ReadCoefficients>,
+    /// The buffers hold one value, which every row of the page has.
+    constant: bool,
 }
 /// Write `rows` coefficients of `values` from `first` as little-endian two's
 /// complement words.
@@ -399,7 +401,7 @@ pub fn import(
     schema: &SchemaRef,
     memory: &HostMemory,
     fsp: &[u8],
-) -> Result<RecordBatch, NativeError> {
+) -> Result<BatchPage, NativeError> {
     // Metered only with the host's route receipt (plan #190 §10).
     let metered = page.boundary;
     let Some(metered) = (unsafe { metered.as_mut() }) else {
@@ -416,8 +418,7 @@ fn convert_page(
     memory: &HostMemory,
     fsp: &[u8],
     mut metered: Option<&mut Boundary>,
-) -> Result<RecordBatch, NativeError> {
-    let n = page.rows;
+) -> Result<BatchPage, NativeError> {
     if page.width != schema.fields().len() {
         return Err(NativeError::transport("wrong input width"));
     }
@@ -427,11 +428,17 @@ fn convert_page(
         .enumerate()
     {
         let dtype = schema.field(i).data_type();
+        let n = if col.constant { 1 } else { page.rows };
+        let kept: fn(ArrayRef) -> PageColumn = if col.constant {
+            PageColumn::Constant
+        } else {
+            PageColumn::Dense
+        };
         if let Some(metered) = metered.as_deref_mut() {
             metered.borrowed_bytes += borrowed_bytes(dtype, col, n);
         }
         if dtype == &DataType::Null {
-            result.push(Arc::new(NullArray::new(n)) as ArrayRef);
+            result.push(kept(Arc::new(NullArray::new(n))));
             continue;
         }
         let nulls = if col.nulls.is_null() {
@@ -453,7 +460,7 @@ fn convert_page(
             }
         };
         if let Some(declared) = IntegerStorage::from_data_type(dtype) {
-            result.push(integer(col, declared, n, nulls, &page, memory)?);
+            result.push(kept(integer(col, declared, n, nulls, &page, memory)?));
             continue;
         }
         let array: ArrayRef = match dtype {
@@ -560,9 +567,9 @@ fn convert_page(
             }
             _ => return Err(NativeError::transport("unsupported native column encoding")),
         };
-        result.push(array);
+        result.push(kept(array));
     }
-    record_batch_with_source_validity(schema, result, n).map_err(NativeError::transport)
+    BatchPage::with_source_validity(schema, result, page.rows).map_err(NativeError::transport)
 }
 #[repr(C)]
 pub struct Output {
@@ -880,6 +887,7 @@ pub(crate) mod testing {
             integer: 4,
             decimal: 0,
             coefficients: None,
+            constant: false,
         }
     }
 
@@ -899,6 +907,7 @@ pub(crate) mod testing {
             integer: 0,
             decimal: 4,
             coefficients: Some(words),
+            constant: false,
         }
     }
 
@@ -913,6 +922,7 @@ pub(crate) mod testing {
             integer: 0,
             decimal: 0,
             coefficients: None,
+            constant: false,
         }
     }
 
@@ -927,6 +937,7 @@ pub(crate) mod testing {
             integer: 8,
             decimal: 0,
             coefficients: None,
+            constant: false,
         }
     }
 
@@ -969,6 +980,7 @@ pub(crate) mod native {
             integer,
             decimal: 0,
             coefficients: None,
+            constant: false,
         }
     }
 
@@ -1033,6 +1045,7 @@ mod tests {
             integer,
             decimal: 0,
             coefficients: None,
+            constant: false,
         }
     }
 
@@ -1042,7 +1055,10 @@ mod tests {
         rows: usize,
         memory: &HostMemory,
     ) -> Result<RecordBatch, NativeError> {
-        import_page(columns, types, rows, memory, ptr::null_mut())
+        let page = import_page(columns, types, rows, memory, ptr::null_mut())?;
+        Ok(RecordBatch::clone(
+            page.dense().expect("a page without constants"),
+        ))
     }
 
     fn import_page(
@@ -1051,7 +1067,7 @@ mod tests {
         rows: usize,
         memory: &HostMemory,
         boundary: *mut Boundary,
-    ) -> Result<RecordBatch, NativeError> {
+    ) -> Result<BatchPage, NativeError> {
         let schema = Arc::new(Schema::new(
             types
                 .iter()
@@ -1068,6 +1084,71 @@ mod tests {
             boundary,
         });
         import(page, &schema, memory, &vec![0; types.len()])
+    }
+
+    /// A host column that repeats one value arrives as that value, whatever
+    /// the page's rows: every conversion admits the bytes of one row.
+    #[test]
+    fn a_constant_column_is_imported_as_one_value() {
+        let constant = |column| Column {
+            constant: true,
+            ..column
+        };
+        for rows in [0, 1, 1000] {
+            let host = TestHost::new(1 << 20);
+            let live = Arc::new(boundary::Live::default());
+            let mut metered = Boundary::new(boundary::testing::tick, &live);
+            let dense = vec![5i64; rows];
+            let columns = [
+                constant(column(&[7i64], 4, None)),
+                constant(column(&[0i64], 4, Some(&[1]))),
+                constant(column(&[7i32], 3, None)),
+                constant(decimal(&[7i64], 2, None)),
+                Column {
+                    values: b"abc".as_ptr().cast(),
+                    offsets: [0, 3].as_ptr(),
+                    bytes: 3,
+                    ..constant(column::<u8>(&[], 0, None))
+                },
+                column(&dense, 4, None),
+            ];
+            let types = [
+                DataType::Int64,
+                DataType::Int64,
+                DataType::Int64,
+                DataType::Decimal128(18, 0),
+                DataType::Binary,
+                DataType::Int64,
+            ];
+            let page =
+                import_page(&columns, &types, rows, &host.memory(), &raw mut metered).unwrap();
+            assert_eq!(page.num_rows(), rows);
+            for slot in 0..5 {
+                assert!(page.column(slot).is_constant(), "slot {slot}");
+                assert_eq!(page.column(slot).into_array().len(), 1);
+            }
+            assert!(!page.column(5).is_constant());
+            assert!(page.column(1).into_array().is_null(0));
+            assert_eq!(
+                page.column(4).into_array().as_binary::<i32>().value(0),
+                b"abc"
+            );
+            let size = |layout: RetainedLayout| layout.layout().size() as u64;
+            let bitmap = size(BitmapLayout::try_new(1, 0).unwrap().retained_layout());
+            let widened = size(
+                ScalarLayout::<i64>::try_new(1, 0)
+                    .unwrap()
+                    .retained_layout(),
+            );
+            let coefficient = size(
+                ScalarLayout::<i128>::try_new(1, 0)
+                    .unwrap()
+                    .retained_layout(),
+            );
+            assert_eq!(metered.converted_bytes, bitmap + widened + coefficient);
+            // The two BIGINT values and the dense column.
+            assert_eq!(metered.borrowed_bytes, 16 + 8 * rows as u64);
+        }
     }
 
     /// With the receipt (plan #190 §10), an import counts the native bytes it
@@ -1388,6 +1469,7 @@ mod tests {
         let batch = import(page, &schema, &host.memory(), &[0]).unwrap();
         let values = batch
             .column(0)
+            .into_array()
             .as_any()
             .downcast_ref::<FixedSizeBinaryArray>()
             .unwrap();
