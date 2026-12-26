@@ -591,6 +591,53 @@ mod tests {
         assert_eq!(output, [(0, written(&[Some(3), Some(-4), Some(7)]))]);
     }
 
+    /// Row 4 overflows in the lower Projection and row 3 in the upper one.
+    /// With a LIMIT above, the rows ahead of the first failing row leave.
+    #[test]
+    fn a_limit_decides_which_rows_ahead_of_an_error_pass() {
+        let field = bigint(0);
+        let nodes = [
+            node(field, COLUMN, 0, S::UNSPECIFIED, &[]),
+            node(field, INT64, 1, S::UNSPECIFIED, &[]),
+            node(field, CALL, 0, S::PLUS_INT, &[0, 1]),
+        ];
+        let plan = unsafe { bind(&[field], &nodes, &[2], false, &dag()) }.unwrap();
+        let expression = stream::Member::Expression(stream::PlannedPipe {
+            plan: &plan,
+            budget: None,
+            inputs: None,
+        });
+        let values = [1_i64, 2, i64::MAX - 1, i64::MAX, 5];
+        let columns = [crate::arrays::testing::bigints(&values, None)];
+        let run = |members: &[stream::Member<'_>]| {
+            let (output, conditions, failure) =
+                stream::execute_fragment_written(members, &columns, values.len());
+            assert_eq!(conditions.len(), usize::from(failure.is_some()));
+            (output, conditions.first().map(|&(_, code, ..)| code))
+        };
+        for (limit, passed, failure) in [
+            (0, &[][..], None),
+            (1, &[Some(3)][..], None),
+            (2, &[Some(3), Some(4)], None),
+            (3, &[Some(3), Some(4)], Some(1690)),
+        ] {
+            let expected: Vec<_> = (!passed.is_empty())
+                .then(|| (0, written(passed)))
+                .into_iter()
+                .collect();
+            let above = [expression, expression, stream::Member::Limit(limit)];
+            assert_eq!(run(&above), (expected.clone(), failure), "above, {limit}");
+            // The third row passes this LIMIT and fails above it.
+            let between = [expression, stream::Member::Limit(limit), expression];
+            assert_eq!(run(&between), (expected, failure), "between, {limit}");
+        }
+        // Without a LIMIT the lower Projection fails the whole block first.
+        assert_eq!(run(&[expression, expression]), (Vec::new(), Some(1690)));
+        // Below every expression, the LIMIT keeps the failing rows out.
+        let below = [stream::Member::Limit(2), expression, expression];
+        assert_eq!(run(&below), (vec![(0, written(&[Some(3), Some(4)]))], None));
+    }
+
     #[test]
     fn selection_can_remove_a_physical_null_after_an_internal_projection() {
         const NOT_NULL: i32 = 1;

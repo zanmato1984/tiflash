@@ -27,12 +27,6 @@ struct Failure
     BoundFlashMessage receiver();
     void check(bool success) const;
 };
-struct ParentLimit
-{
-    explicit ParentLimit(UInt64 rows) : remaining(rows) {}
-    UInt64 remaining;
-    std::mutex mutex;
-};
 using RouteChildren = std::map<String, Names>;
 using FoldedRoutes = std::vector<std::pair<String, String>>;
 struct Observation
@@ -53,7 +47,9 @@ struct Observation
     // once the plan is built. Per-lane operators share these edges.
     RouteChildren route_children;
     std::map<String, FoldedRoutes> folded_routes;
-    std::map<String, std::pair<String, UInt64>> parent_limits;
+    // Why a TiForth root does not take the fragment below it as its input
+    // (tests/host-parity/routes.md, segment cuts).
+    std::map<String, String> segment_cuts;
     std::map<String, BoundFlashWarningBudget> warning_budgets;
     std::mutex stages_mutex;
     void recordStage(const String & id, Stage delta)
@@ -188,7 +184,12 @@ PhysicalPlanNodePtr planFilter(
     const String &,
     const tipb::Selection &,
     const PhysicalPlanNodePtr &);
-void limitChild(const PhysicalPlanNodePtr &, const String & parent_id, UInt64 rows);
+PhysicalPlanNodePtr planLimit(
+    const Context &,
+    const String &,
+    const String &,
+    const tipb::Limit &,
+    const PhysicalPlanNodePtr &);
 using PlanPtr = std::shared_ptr<BoundFlashPlan>;
 struct ExpressionInput
 {
@@ -198,6 +199,10 @@ struct ExpressionInput
     FoldedRoutes members;
 };
 std::optional<ExpressionInput> expressionInput(const PhysicalPlanNodePtr &);
+// An aggregation ends the fragment below it at a LIMIT: its build tasks would
+// reach the LIMIT in no order, and the LIMIT ends their input early.
+void recordSegmentCut(const Context &, const String & root_id, const PhysicalPlanNodePtr & child);
+String segmentCut(const Context &, const String & root_id);
 void recordExecutionFailure(const Context &, const Failure &);
 void recordFoldedInput(const Context &, const String & root_id, const FoldedRoutes &);
 void install(
@@ -209,8 +214,8 @@ void install(
     std::span<const BoundFlashFragmentPipe>,
     const Names & input_names,
     const Block & result,
+    bool reads_columns,
     bool carries_row_count,
     bool split_oversized_input,
-    const std::shared_ptr<ParentLimit> &,
     Observation &);
 } // namespace DB::TiForthBound

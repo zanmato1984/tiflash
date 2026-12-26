@@ -165,6 +165,8 @@ struct BoundFlashFragmentPipe
     const size_t * input_slots;
     size_t input_count;
     bool prune_inputs;
+    // A LIMIT in place of a plan: the rows it passes over all lanes.
+    const uint64_t * limit;
 };
 struct BoundFlashRun;
 // The pipe descriptors are borrowed for compilation. Lane memory leases transfer;
@@ -176,8 +178,13 @@ BoundFlashRun * tiflash_start_expression_fragment(
     size_t lane_count,
     BoundFlashMessage);
 // Non-null page transfers its owner regardless of outcome. A null page signals EOF.
+// A fragment of LIMITs alone takes pages of no columns; its write callback says
+// how many of the page's first rows pass.
 // Returns 0 on success, 1 for a new error, 2 when a sibling has already failed.
 inline constexpr int bound_flash_cancelled = 2;
 int tiflash_push_plan(const BoundFlashRun *, size_t task, const BoundFlashPage *, BoundFlashMessage);
+// A LIMIT of the run has all its rows. Signal EOF on each lane without
+// offering another page.
+bool tiflash_limit_satisfied(const BoundFlashRun *);
 void tiflash_drop_plan_run(BoundFlashRun *);
 }

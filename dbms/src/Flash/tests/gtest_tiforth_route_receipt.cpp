@@ -19,6 +19,10 @@
 #include "../../../../tiforth/native/tiflash-bound/BoundPlan.h"
 // clang-format on
 
+#include <Flash/Executor/PipelineExecutorContext.h>
+#include <Flash/Pipeline/Exec/PipelineExecBuilder.h>
+#include <Flash/Planner/PhysicalPlan.h>
+#include <Flash/Planner/PhysicalPlanVisitor.h>
 #include <Interpreters/Context.h>
 #include <Poco/JSON/Array.h>
 #include <Poco/JSON/Object.h>
@@ -31,6 +35,7 @@
 #include <ext/scope_guard.h>
 #include <limits>
 #include <map>
+#include <numeric>
 #include <optional>
 #include <string_view>
 #include <tuple>
@@ -46,6 +51,81 @@ UInt64 tick()
     static std::atomic<UInt64> now{0};
     return now += 1000;
 }
+
+class CollectingSinkOp : public SinkOp
+{
+public:
+    CollectingSinkOp(PipelineExecutorContext & exec, Blocks & blocks_)
+        : SinkOp(exec, "")
+        , blocks(blocks_)
+    {}
+    String getName() const override { return "CollectingSinkOp"; }
+
+protected:
+    OperatorStatus writeImpl(Block && block) override
+    {
+        if (!block)
+            return OperatorStatus::FINISHED;
+        blocks.push_back(std::move(block));
+        return OperatorStatus::NEED_INPUT;
+    }
+
+private:
+    Blocks & blocks;
+};
+
+// The Pipeline lanes of one TiForth execution, which the test steps one at a
+// time: the order in which lanes reach a shared LIMIT is the test's.
+class SteppedLanes
+{
+public:
+    SteppedLanes(Context & ctx, MockStorage * storage, tipb::DAGRequest & request, size_t concurrency)
+        : dag(request, "stepped_lanes", concurrency)
+        , exec("", "stepped_lanes", MemoryTracker::create(), &dag)
+        , blocks(concurrency)
+    {
+        TiFlashTestEnv::setUpTestContext(ctx, &dag, storage, TestType::EXECUTOR_TEST);
+        dag.switchToPipelineMode();
+        dag.tiforth = {.enabled = true, .route_receipt = true};
+        registration.emplace(ctx, observation, true);
+        PhysicalPlan plan(ctx, "stepped_lanes");
+        plan.build(&request);
+        const auto root = plan.outputAndOptimize();
+        PipelineExecGroupBuilder group;
+        PhysicalPlanVisitor::visitPostOrder(root, [&](const PhysicalPlanNodePtr & node) {
+            node->buildPipelineExecGroup(exec, group, ctx, concurrency);
+        });
+        RUNTIME_CHECK(group.concurrency() == concurrency, group.concurrency());
+        for (size_t lane = 0; lane < concurrency; ++lane)
+            group.getCurBuilder(lane).setSinkOp(std::make_unique<CollectingSinkOp>(exec, blocks[lane]));
+        lanes = group.build(false);
+        for (auto & lane : lanes)
+            lane->executePrefix();
+    }
+
+    // Reads at most one block from the lane's source.
+    OperatorStatus step(size_t lane) { return lanes[lane]->execute(); }
+    void drain(size_t lane)
+    {
+        while (step(lane) != OperatorStatus::FINISHED) {}
+    }
+    std::vector<Int64> rows(size_t lane) const
+    {
+        std::vector<Int64> values;
+        for (const auto & block : blocks[lane])
+            for (size_t row = 0; row < block.rows(); ++row)
+                values.push_back((*block.getByPosition(0).column)[row].get<Int64>());
+        return values;
+    }
+
+private:
+    DAGContext dag;
+    PipelineExecutorContext exec;
+    TiForthBound::Observation observation;
+    std::optional<TiForthBound::Registration> registration;
+    std::vector<Blocks> blocks;
+    PipelineExecGroup lanes;
+};
 } // namespace
 
 // The TiForth switch costs nothing while it is off (plan.md C-1). Without a
@@ -130,8 +210,12 @@ public:
                     signedCalls(expr);
                 executor = executor->mutable_projection()->mutable_child();
             }
+            else if (executor->has_limit())
+                executor = executor->mutable_limit()->mutable_child();
+            else if (executor->has_aggregation())
+                executor = executor->mutable_aggregation()->mutable_child();
             else
-                throw Exception("likeTiDB expects Selection and Projection over a table scan");
+                throw Exception("likeTiDB expects unary executors over a table scan");
         }
         for (auto & column : *executor->mutable_tbl_scan()->mutable_columns())
             if (column.tp() == TiDB::TypeString)
@@ -480,6 +564,260 @@ try
     const auto routes = byPlan(probe.records);
     ASSERT_TRUE(routes.contains(child.executor_id()));
     EXPECT_EQ(routes.at(child.executor_id())->getValue<String>("folded_into"), root.executor_id());
+}
+CATCH
+
+// Two lanes of four two-row blocks share one LIMIT. A lane stops before its
+// next block once another lane has taken the last row.
+TEST_F(TiForthRouteReceiptTest, LimitStopsEveryLaneBeforeItsNextBlock)
+try
+{
+    enablePipeline(true);
+    std::vector<Int64> values(16);
+    std::iota(values.begin(), values.end(), 1);
+    context.addMockTable(
+        {"test_db", "limit_lanes"},
+        {{"a", TiDB::TP::TypeLongLong, false}},
+        {toVec<Int64>("a", values)},
+        2);
+    const UInt64 was_block_size = context.context->getSettingsRef().max_block_size;
+    SCOPE_EXIT({ context.context->setSetting("max_block_size", Field(was_block_size)); });
+    context.context->setSetting("max_block_size", Field(UInt64{2}));
+
+    const auto positive = gt(col("a"), lit(Field(Int64{0})));
+    const auto scan = [&] {
+        return context.scan("test_db", "limit_lanes");
+    };
+    const std::vector<std::shared_ptr<tipb::DAGRequest>> requests{
+        likeTiDB(scan().limit(5).build(context)),
+        likeTiDB(scan().filter(positive).limit(5).build(context)),
+        likeTiDB(scan().project({plusInt(col("a"), lit(Field(Int64{0})))}).limit(5).build(context)),
+        likeTiDB(scan().limit(5).project({plusInt(col("a"), lit(Field(Int64{0})))}).build(context)),
+        likeTiDB(scan().filter(positive).limit(5).limit(9).build(context)),
+    };
+    for (size_t index = 0; index < requests.size(); ++index)
+    {
+        SCOPED_TRACE(index);
+        TiForthBound::ReceiptProbe probe;
+        probe.clock = tick;
+        TiForthBound::installReceiptProbe(&probe);
+        SCOPE_EXIT({ TiForthBound::installReceiptProbe(nullptr); });
+        {
+            SteppedLanes lanes(*context.context, context.mockStorage(), *requests[index], 2);
+            EXPECT_EQ(lanes.step(1), OperatorStatus::NEED_INPUT);
+            lanes.drain(0);
+            EXPECT_EQ(lanes.step(1), OperatorStatus::FINISHED);
+            EXPECT_EQ(lanes.rows(0), (std::vector<Int64>{1, 2, 3}));
+            EXPECT_EQ(lanes.rows(1), (std::vector<Int64>{9, 10}));
+        }
+        std::map<UInt64, UInt64> blocks;
+        for (const auto & line : probe.boundaries)
+        {
+            const auto record = Poco::JSON::Parser().parse(line).extract<Poco::JSON::Object::Ptr>();
+            blocks[record->getValue<Poco::UInt64>("lane")] += record->getValue<Poco::UInt64>("boundary_in_blocks");
+        }
+        EXPECT_EQ(blocks, (std::map<UInt64, UInt64>{{0, 2}, {1, 1}}));
+
+        // One fragment holds every executor above the scan.
+        const auto & root = requests[index]->root_executor();
+        for (const auto & [id, record] : byPlan(probe.records))
+        {
+            const auto name = record->getValue<String>("operator");
+            if (name != "Limit" && name != "Filter" && (name != "Projection" || id.ends_with(":final_projection")))
+                continue;
+            EXPECT_EQ(record->getValue<String>("engine"), "tiforth") << id;
+            EXPECT_EQ(record->optValue<String>("folded_into", root.executor_id()), root.executor_id()) << id;
+            EXPECT_EQ(record->has("folded_into"), id != root.executor_id()) << id;
+        }
+    }
+}
+CATCH
+
+// A LIMIT that has its rows never reports the error of a later row. One row
+// short, it hands on the rows ahead of the failing one and then the error
+// (Raft #refine:#189, 708ad974). The lanes count together.
+TEST_F(TiForthRouteReceiptTest, LimitDecidesWhetherALaterRowsErrorIsReported)
+try
+{
+    enablePipeline(true);
+    context.addMockTable(
+        {"test_db", "limit_errors"},
+        {{"a", TiDB::TP::TypeLongLong, false}},
+        {toVec<Int64>("a", {1, 2, 3, std::numeric_limits<Int64>::max(), 5, 6, 7, 8})},
+        2);
+    const auto next = plusInt(col("a"), lit(Field(Int64{1})));
+    const auto scan = [&] {
+        return context.scan("test_db", "limit_errors");
+    };
+    using Rows = std::vector<Int64>;
+    const auto expect_overflow = [](SteppedLanes & lanes, size_t lane) {
+        try
+        {
+            lanes.drain(lane);
+            ADD_FAILURE() << "expected a BIGINT overflow";
+        }
+        catch (const DB::Exception & e)
+        {
+            EXPECT_EQ(e.code(), 1690) << e.message();
+        }
+    };
+    for (const bool filter : {false, true})
+    {
+        const auto shift = filter ? 0 : 1;
+        const auto limited = [&](int rows) {
+            auto input = scan();
+            if (filter)
+                input.filter(gt(next, lit(Field(Int64{0}))));
+            else
+                input.project({next});
+            return likeTiDB(input.limit(rows).build(context));
+        };
+        const Rows ahead{1 + shift, 2 + shift, 3 + shift};
+        const Rows sibling{5 + shift, 6 + shift, 7 + shift, 8 + shift};
+        for (const int rows : {3, 4})
+        {
+            SCOPED_TRACE(fmt::format("filter={} one lane, limit {}", filter, rows));
+            SteppedLanes lanes(*context.context, context.mockStorage(), *limited(rows), 1);
+            if (rows == 3)
+                lanes.drain(0);
+            else
+                expect_overflow(lanes, 0);
+            EXPECT_EQ(lanes.rows(0), ahead);
+        }
+        for (const int rows : {7, 8})
+        {
+            SCOPED_TRACE(fmt::format("filter={} two lanes, limit {}", filter, rows));
+            SteppedLanes lanes(*context.context, context.mockStorage(), *limited(rows), 2);
+            EXPECT_EQ(lanes.step(0), OperatorStatus::NEED_INPUT);
+            EXPECT_EQ(lanes.step(1), OperatorStatus::NEED_INPUT);
+            if (rows == 7)
+            {
+                lanes.drain(0);
+                lanes.drain(1);
+            }
+            else
+                expect_overflow(lanes, 0);
+            EXPECT_EQ(lanes.rows(0), ahead);
+            EXPECT_EQ(lanes.rows(1), sibling);
+        }
+    }
+    // The failing row passes the LIMIT below the Projection, so its error is
+    // reported although the LIMIT has all its rows.
+    for (const int rows : {3, 4})
+    {
+        SCOPED_TRACE(fmt::format("projection above limit {}", rows));
+        const auto request = likeTiDB(scan().limit(rows).project({next}).build(context));
+        SteppedLanes lanes(*context.context, context.mockStorage(), *request, 1);
+        if (rows == 3)
+            lanes.drain(0);
+        else
+            expect_overflow(lanes, 0);
+        EXPECT_EQ(lanes.rows(0), (Rows{2, 3, 4}));
+    }
+}
+CATCH
+
+// A fragment of LIMITs alone leaves every column with the host.
+TEST_F(TiForthRouteReceiptTest, LimitAloneKeepsTheHostsColumns)
+try
+{
+    enablePipeline(true);
+    const UInt64 was_enabled = context.context->getSettingsRef().tiforth_enabled;
+    const UInt64 was_receipt = context.context->getSettingsRef().tiforth_route_receipt;
+    SCOPE_EXIT({
+        context.context->setSetting("tiforth_enabled", Field(was_enabled));
+        context.context->setSetting("tiforth_route_receipt", Field(was_receipt));
+    });
+    for (const int rows : {0, 1, 3, 4, 9})
+    {
+        SCOPED_TRACE(rows);
+        const auto request = context.scan("test_db", "boundary").limit(rows).build(context);
+        const auto off = runArm(request, false, true);
+        const auto on = runArm(request, true, true);
+        ASSERT_COLUMNS_EQ_R(off.result, on.result);
+        const auto id = request->root_executor().executor_id();
+        EXPECT_EQ(byPlan(off.records).at(id)->getValue<String>("reason"), "switch_off");
+        const auto record = byPlan(on.records).at(id);
+        EXPECT_EQ(record->getValue<String>("engine"), "tiforth");
+        EXPECT_FALSE(record->has("reason"));
+        for (const auto & line : on.boundaries)
+        {
+            const auto stats = Poco::JSON::Parser().parse(line).extract<Poco::JSON::Object::Ptr>();
+            EXPECT_EQ(stats->getValue<Poco::UInt64>("boundary_in_borrowed_bytes"), 0U) << line;
+            EXPECT_EQ(stats->getValue<Poco::UInt64>("boundary_in_converted_bytes"), 0U) << line;
+            EXPECT_EQ(stats->getValue<Poco::UInt64>("boundary_out_bytes"), 0U) << line;
+        }
+    }
+}
+CATCH
+
+// The build tasks of an aggregation reach a LIMIT in no order, so it runs in
+// a fragment of its own, and the aggregation's record says so.
+TEST_F(TiForthRouteReceiptTest, AggregationEndsTheFragmentAtALimit)
+try
+{
+    enablePipeline(true);
+    const UInt64 was_enabled = context.context->getSettingsRef().tiforth_enabled;
+    const UInt64 was_receipt = context.context->getSettingsRef().tiforth_route_receipt;
+    SCOPE_EXIT({
+        context.context->setSetting("tiforth_enabled", Field(was_enabled));
+        context.context->setSetting("tiforth_route_receipt", Field(was_receipt));
+    });
+    for (const bool limited : {false, true})
+    {
+        for (const size_t lanes : {1, 4})
+        {
+            SCOPED_TRACE(fmt::format("limited={} lanes={}", limited, lanes));
+            auto input = context.scan("test_db", "receipt").filter(gt(col("b"), lit(Field(Int64{4}))));
+            if (limited)
+                input.limit(2);
+            const auto request = likeTiDB(input.aggregation({Count(col("b"))}, {}).build(context));
+            const auto off = runArm(request, false, true, lanes);
+            const auto on = runArm(request, true, true, lanes);
+            ASSERT_COLUMNS_EQ_R(off.result, on.result);
+            const auto & aggregate = request->root_executor();
+            const auto & child = aggregate.aggregation().child();
+            const auto routes = byPlan(on.records);
+            const auto & root = routes.at(aggregate.executor_id());
+            EXPECT_EQ(root->getValue<String>("engine"), "tiforth");
+            EXPECT_EQ(root->optValue<String>("segment_cut", ""), limited ? "segment.chain_tasks" : "");
+            EXPECT_EQ(routes.at(child.executor_id())->getValue<String>("engine"), "tiforth");
+            EXPECT_EQ(
+                routes.at(child.executor_id())->optValue<String>("folded_into", ""),
+                limited ? "" : aggregate.executor_id());
+            if (limited)
+                EXPECT_EQ(
+                    routes.at(child.limit().child().executor_id())->getValue<String>("folded_into"),
+                    child.executor_id());
+        }
+    }
+}
+CATCH
+
+// Three rows of 900 MiB overflow Arrow's 32-bit offsets together. Takes about
+// 8 GiB, so run it by name.
+TEST_F(TiForthRouteReceiptTest, DISABLED_LimitSplitsAnOversizedBlock)
+try
+{
+    enablePipeline(true);
+    const String wide(900UL << 20, 'x');
+    context.addMockTable(
+        {"test_db", "oversized"},
+        {{"a", TiDB::TP::TypeLongLong, false}, {"s", TiDB::TP::TypeString, false}},
+        {toVec<Int64>("a", {1, 2, 3}), toVec<String>("s", {wide, wide, wide})},
+        1);
+    for (const int rows : {2, 3})
+    {
+        const auto request = likeTiDB(context.scan("test_db", "oversized")
+                                          .filter(gt(plusInt(col("a"), lit(Field(Int64{0}))), lit(Field(Int64{0}))))
+                                          .limit(rows)
+                                          .build(context));
+        SteppedLanes lanes(*context.context, context.mockStorage(), *request, 1);
+        lanes.drain(0);
+        std::vector<Int64> expected{1, 2, 3};
+        expected.resize(rows);
+        EXPECT_EQ(lanes.rows(0), expected);
+    }
 }
 CATCH
 

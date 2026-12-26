@@ -374,11 +374,11 @@ public:
         Block output,
         PlanPtr plan_,
         std::optional<std::vector<size_t>> input_slots_,
-        bool filter_,
+        bool filter,
         Observation & observation_)
         : PhysicalUnary(
               id,
-              filter_ ? PlanType::Filter : PlanType::Projection,
+              filter ? PlanType::Filter : PlanType::Projection,
               output.getNamesAndTypes(),
               child_->getFineGrainedShuffle(),
               req,
@@ -386,7 +386,6 @@ public:
         , sample(std::move(output))
         , plan(std::move(plan_))
         , input_slots(std::move(input_slots_))
-        , is_filter(filter_)
         , carries_row_count(!sample.columns())
         , observation(observation_)
     {
@@ -412,9 +411,20 @@ public:
         if (tiflash_plan_may_report(plan.get()))
             guardOversizedInputs();
     }
+    // A LIMIT computes nothing. On its own it keeps the child's columns.
+    PhysicalBound(
+        const String & id,
+        const String & req,
+        const PhysicalPlanNodePtr & child_,
+        UInt64 rows,
+        Observation & observation_)
+        : PhysicalUnary(id, PlanType::Limit, child_->getSchema(), child_->getFineGrainedShuffle(), req, child_)
+        , limit(rows)
+        , observation(observation_)
+    {}
     void allowFullReadWarnings(DAGContext & dag, const FullReadWarnings & full_read)
     {
-        if (is_filter || !dag.isCop())
+        if (tp() != PlanType::Projection || !dag.isCop())
             return;
         // Each column has its own Arrow Binary offset buffer. Adding a new
         // input batch must neither overflow its signed offsets nor overflow
@@ -423,7 +433,7 @@ public:
             || full_read.max_rows >= std::numeric_limits<size_t>::max() / sizeof(int32_t))
             return;
         auto * selection = dynamic_cast<PhysicalBound *>(child.get());
-        if (!selection || !selection->is_filter)
+        if (!selection || selection->tp() != PlanType::Filter)
             return;
         const auto scan_type = selection->child->tp();
         if (scan_type != PlanType::TableScan && scan_type != PlanType::MockTableScan)
@@ -458,23 +468,26 @@ public:
         observation.warning_budgets[execId()] = *warning_budget;
         observation.warning_budgets[selection->execId()] = *selection->warning_budget;
     }
-    void setParentLimit(const String & parent, UInt64 rows)
-    {
-        demand = std::make_shared<ParentLimit>(rows);
-        observation.parent_limits[execId()] = {parent, rows};
-    }
-    void foldPreviousExpressions(const Context & ctx)
+    void foldPredecessors(const Context & ctx)
     {
         auto predecessor = std::dynamic_pointer_cast<PhysicalBound>(child);
         if (!predecessor)
             return;
-        input_names = predecessor->input_names;
+        // The first expression decides which columns the fragment reads.
+        if (predecessor->readsColumns())
+            input_names = predecessor->input_names;
+        if (limit)
+        {
+            sample = predecessor->sample;
+            carries_row_count = predecessor->carries_row_count;
+        }
         child = predecessor->child;
         folded = std::move(predecessor->folded);
         folded.push_back(std::move(predecessor));
         // Boundaries between the stages retain the layout and row order of
-        // the offered page. Splitting a whole block could reorder errors.
-        split_oversized_input = false;
+        // the offered page. Splitting a whole block could reorder errors,
+        // except under a LIMIT, where the first failing row's error counts.
+        split_oversized_input = hasLimit() && readsColumns();
         if (routeReceipt(ctx))
         {
             observation.folded_routes.erase(folded.back()->execId());
@@ -483,9 +496,14 @@ public:
                 routes.emplace_back(member->execId(), member->tp().toString());
         }
     }
-    const Block & getSampleBlock() const override { return sample; }
+    const Block & getSampleBlock() const override { return readsColumns() ? sample : child->getSampleBlock(); }
     void finalizeImpl(const Names & required) override
     {
+        if (!readsColumns())
+        {
+            child->finalize(required);
+            return;
+        }
         FinalizeHelper::checkSampleBlockContainsParentRequire(sample, required);
         if (input_names.empty() && child->getSampleBlock().columns())
             child->finalize({child->getSampleBlock().getByPosition(0).name});
@@ -495,7 +513,7 @@ public:
 
     std::optional<ExpressionInput> fragmentInput() const
     {
-        if (demand || split_oversized_input)
+        if (hasLimit() || split_oversized_input)
             return {};
         FoldedRoutes members;
         members.reserve(folded.size() + 1);
@@ -504,21 +522,39 @@ public:
         members.emplace_back(execId(), tp().toString());
         return ExpressionInput{child, input_names, fragmentPipes(), std::move(members)};
     }
+    bool hasLimit() const
+    {
+        return anyMember([](const PhysicalBound & member) { return member.limit.has_value(); });
+    }
 
 private:
+    template <typename Predicate>
+    bool anyMember(Predicate && predicate) const
+    {
+        return predicate(*this)
+            || std::any_of(folded.begin(), folded.end(), [&](const auto & member) { return predicate(*member); });
+    }
+    // Without an expression TiForth only counts the rows of the host's block.
+    bool readsColumns() const
+    {
+        return anyMember([](const PhysicalBound & member) { return member.plan != nullptr; });
+    }
     std::vector<BoundFlashFragmentPipe> fragmentPipes() const
     {
         std::vector<BoundFlashFragmentPipe> pipes;
         pipes.reserve(folded.size() + 1);
+        bool first_expression = true;
         const auto append = [&](const PhysicalBound & member) {
             // NativePage already uses the first program's selected input names.
-            const bool prune = !pipes.empty() && member.input_slots.has_value();
+            const bool prune = !first_expression && member.input_slots.has_value();
+            first_expression &= !member.plan;
             pipes.push_back({
                 member.plan.get(),
                 member.warning_budget ? &*member.warning_budget : nullptr,
                 prune ? member.input_slots->data() : nullptr,
                 prune ? member.input_slots->size() : 0,
                 prune,
+                member.limit ? &*member.limit : nullptr,
             });
         };
         for (const auto & member : folded)
@@ -530,7 +566,7 @@ private:
     {
         // A warning-only parent used to make every bound filter yield rows.
         // Keep the offset check on those filters when their inputs are batched.
-        split_oversized_input = is_filter;
+        split_oversized_input = tp() == PlanType::Filter;
         if (auto * input = dynamic_cast<PhysicalBound *>(child.get()))
             input->guardOversizedInputs();
     }
@@ -549,21 +585,20 @@ private:
             execId(),
             pipes,
             input_names,
-            sample,
+            getSampleBlock(),
+            readsColumns(),
             carries_row_count,
             split_oversized_input,
-            demand,
             observation);
     }
     Block sample;
     PlanPtr plan;
     std::optional<std::vector<size_t>> input_slots;
+    std::optional<UInt64> limit;
     std::vector<std::shared_ptr<PhysicalBound>> folded;
-    bool is_filter;
-    bool carries_row_count;
+    bool carries_row_count = false;
     bool split_oversized_input = false;
     std::optional<BoundFlashWarningBudget> warning_budget;
-    std::shared_ptr<ParentLimit> demand;
     Names input_names;
     Observation & observation;
 };
@@ -748,7 +783,7 @@ PhysicalPlanNodePtr plan(
     if (full_read)
         physical->allowFullReadWarnings(*ctx.getDAGContext(), *full_read);
 #ifdef TIFORTH_SERVER_ADAPTER
-    physical->foldPreviousExpressions(ctx);
+    physical->foldPredecessors(ctx);
 #endif
     return physical;
 }
@@ -816,11 +851,6 @@ std::optional<std::vector<BoundFlashType>> resolveInputFields(
     return fields;
 }
 
-void limitChild(const PhysicalPlanNodePtr & child, const String & parent_id, UInt64 rows)
-{
-    if (auto * bound = dynamic_cast<PhysicalBound *>(child.get()))
-        bound->setParentLimit(parent_id, rows);
-}
 Registration::Registration(
     const Context & ctx, Observation & observation, bool on, std::optional<FullReadWarnings> full_read)
     : query(&ctx)
@@ -1106,6 +1136,27 @@ std::optional<ExpressionInput> expressionInput(const PhysicalPlanNodePtr & child
     return bound ? bound->fragmentInput() : std::nullopt;
 }
 
+void recordSegmentCut(const Context & ctx, const String & root_id, const PhysicalPlanNodePtr & child)
+{
+    const auto * bound = dynamic_cast<const PhysicalBound *>(child.get());
+    if (!bound || !bound->hasLimit())
+        return;
+    std::lock_guard lock(registration_mutex);
+    if (const auto it = registrations.find(&ctx); it != registrations.end())
+        it->second.audit->segment_cuts[root_id] = "segment.chain_tasks";
+}
+
+String segmentCut(const Context & ctx, const String & root_id)
+{
+    std::lock_guard lock(registration_mutex);
+    const auto registration = registrations.find(&ctx);
+    if (registration == registrations.end())
+        return {};
+    const auto & cuts = registration->second.audit->segment_cuts;
+    const auto found = cuts.find(root_id);
+    return found == cuts.end() ? String{} : found->second;
+}
+
 void recordExecutionFailure(const Context & ctx, const Failure & failure)
 {
     std::lock_guard lock(registration_mutex);
@@ -1210,4 +1261,27 @@ PhysicalPlanNodePtr planFilter(
     const tipb::Selection & p,
     const PhysicalPlanNodePtr & child)
 { return registered(ctx) ? plan(ctx, id, req, p.conditions(), p.SerializeAsString(), child, true) : nullptr; }
+PhysicalPlanNodePtr planLimit(
+    const Context & ctx,
+    const String & id,
+    const String & req,
+    const tipb::Limit & p,
+    const PhysicalPlanNodePtr & child)
+{
+    if (!registered(ctx))
+        return nullptr;
+    Observation * audit;
+    {
+        std::lock_guard lock(registration_mutex);
+        const auto it = registrations.find(&ctx);
+        if (it == registrations.end() || !it->second.enabled)
+            return nullptr;
+        audit = it->second.audit;
+    }
+    auto physical = std::make_shared<PhysicalBound>(id, req, child, p.limit(), *audit);
+#ifdef TIFORTH_SERVER_ADAPTER
+    physical->foldPredecessors(ctx);
+#endif
+    return physical;
+}
 } // namespace DB::TiForthBound

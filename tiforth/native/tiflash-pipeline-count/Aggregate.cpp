@@ -1836,6 +1836,8 @@ std::shared_ptr<const PreparedCount> prepareAggregate(
             plan->prefix = preparePrefix(plan->bound.get(), *plan->descriptor, child, before_aggregate);
             if (plan->prefix)
                 TiForthBound::recordFoldedInput(ctx, executor_id, plan->prefix->expressions.members);
+            else
+                TiForthBound::recordSegmentCut(ctx, executor_id, child);
         }
     }
     catch (const BindingDecline & decline)

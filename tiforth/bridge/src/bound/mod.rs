@@ -226,9 +226,18 @@ pub struct FragmentPipe {
     input_slots: *const usize,
     input_count: usize,
     prune_inputs: bool,
+    /// A LIMIT without a plan: the rows it passes over all lanes.
+    limit: *const u64,
 }
 
 impl FragmentPipe {
+    unsafe fn member(&self) -> Result<stream::Member<'_>, Failure> {
+        match unsafe { self.limit.as_ref() } {
+            Some(&rows) => Ok(stream::Member::Limit(rows)),
+            None => unsafe { self.planned() }.map(stream::Member::Expression),
+        }
+    }
+
     unsafe fn planned(&self) -> Result<stream::PlannedPipe<'_>, Failure> {
         let plan = unsafe { self.plan.as_ref() }
             .ok_or_else(|| Failure::protocol("missing TiFlash expression pipe plan"))?;
@@ -302,11 +311,11 @@ pub unsafe extern "C" fn tiflash_start_expression_fragment(
         let lanes = (0..lane_count)
             .map(|index| unsafe { ptr::read(lanes.add(index)) })
             .collect();
-        let pipes = unsafe { slice(pipes, pipe_count) }?
+        let members = unsafe { slice(pipes, pipe_count) }?
             .iter()
-            .map(|pipe| unsafe { pipe.planned() })
+            .map(|pipe| unsafe { pipe.member() })
             .collect::<Result<Vec<_>, Failure>>()?;
-        stream::Run::start_fragment(&pipes, lanes)
+        stream::Run::start_fragment(&members, lanes)
     })
     .map_or(ptr::null_mut(), |r| Box::into_raw(Box::new(r)))
 }
@@ -324,6 +333,10 @@ pub unsafe extern "C" fn tiflash_push_plan(
             .push(task, page)
     })
     .map_or(1, |status| status as i32)
+}
+#[unsafe(no_mangle)]
+pub extern "C" fn tiflash_limit_satisfied(run: &stream::Run) -> bool {
+    run.limit_satisfied()
 }
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn tiflash_drop_plan_run(p: *mut stream::Run) {

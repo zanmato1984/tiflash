@@ -500,13 +500,6 @@ protected:
                     physical->set("decline_source", stage.decline_source);
                     catalog_declined = true;
                 }
-                if (auto parent = observed.parent_limits.find(node.executor_id()); parent != observed.parent_limits.end())
-                {
-                    HostResult::Ptr limit = new HostResult;
-                    limit->set("executor_id", parent->second.first);
-                    limit->set("rows", U64(parent->second.second));
-                    physical->set("parent_limit", limit);
-                }
                 if (auto budget = observed.warning_budgets.find(node.executor_id()); budget != observed.warning_budgets.end())
                 {
                     HostResult::Ptr scope = new HostResult;

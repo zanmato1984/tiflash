@@ -41,7 +41,6 @@ const char * nativeReason(PlanType type)
 {
     switch (type.enum_value)
     {
-    case PlanType::Limit: return "F10";
     case PlanType::Filter: return "F05";
     case PlanType::Projection: return "F04";
     case PlanType::Aggregation:
@@ -87,7 +86,8 @@ void addRecord(
     const char * engine,
     const char * reason = nullptr,
     const String & cause = {},
-    const String & folded_into = {})
+    const String & folded_into = {},
+    const String & segment_cut = {})
 {
     Poco::JSON::Object record;
     record.set("host", "tiflash");
@@ -106,6 +106,8 @@ void addRecord(
         record.set("cause", cause);
     if (!folded_into.empty())
         record.set("folded_into", folded_into);
+    if (!segment_cut.empty())
+        record.set("segment_cut", segment_cut);
     std::ostringstream json;
     record.stringify(json);
     auto line = std::move(json).str();
@@ -148,7 +150,7 @@ void recordRoute(const Context & ctx, const PhysicalPlanNode & plan, Operator & 
         addRecord(metered, log, stmt, id, name, graph.at(id), on, "host");
     else if (metered)
     {
-        addRecord(metered, log, stmt, id, name, graph.at(id), on, "tiforth");
+        addRecord(metered, log, stmt, id, name, graph.at(id), on, "tiforth", nullptr, {}, {}, segmentCut(ctx, id));
         // A blocking aggregate opens both input sinks and a result source.
         // Folded input expressions open only with the sinks.
         if (type != PlanType::AggregationConvergent)

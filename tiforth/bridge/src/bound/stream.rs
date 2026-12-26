@@ -12,7 +12,7 @@ use std::{
     ffi::c_void,
     sync::{
         Arc, Mutex,
-        atomic::{AtomicBool, AtomicPtr, AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicPtr, Ordering},
     },
 };
 use tiforth_collation::charset::CharsetCondition;
@@ -27,12 +27,14 @@ use tiforth_operator::{
     Batch, TiForthTypes,
     batch_rows::materialize,
     expression_program::{ExpressionConfig, ProgramError},
+    limit::Limit,
     projection::Projection,
     selection::{SelectionPipe, SelectionPlan},
     slot_projection::SlotProjection,
 };
 use tiforth_types::{
-    LogicalField, LogicalSchema, RecordBatchLayout, SqlKind, statement::RenderedCondition,
+    DeferredError, LogicalField, LogicalSchema, RecordBatchLayout, SqlKind,
+    statement::RenderedCondition,
 };
 
 #[repr(C)]
@@ -164,7 +166,20 @@ struct Lane {
     offered: Mutex<Option<Option<Batch>>>,
     boundary: AtomicPtr<Boundary>,
     done: AtomicBool,
-    pending_pipes: AtomicUsize,
+    /// The pipes BP still has to resume for this lane, upstream first. BP
+    /// resumes the last one next.
+    pending: Mutex<Vec<Pending>>,
+}
+
+/// A pipe that returned `SourcePipeHasMore`.
+struct Pending {
+    /// Its position in the fragment, counted from the source.
+    pipe: usize,
+    /// The error its input batch carried, which it forwards on its output.
+    input_error: Option<DeferredError>,
+    /// Its own error, which its output carried and which it raises when it
+    /// is resumed. Without one it has more rows of the same native block.
+    raises: Option<DeferredError>,
 }
 
 impl From<HostLane> for Lane {
@@ -175,7 +190,7 @@ impl From<HostLane> for Lane {
             offered: Mutex::default(),
             boundary: AtomicPtr::default(),
             done: AtomicBool::new(false),
-            pending_pipes: AtomicUsize::new(0),
+            pending: Mutex::default(),
         }
     }
 }
@@ -327,8 +342,11 @@ impl SinkOperator<TiForthTypes> for End {
 }
 struct Pipe {
     end: Arc<End>,
+    index: usize,
     inner: SharedPipeOp<TiForthTypes>,
-    has_next_pipe: bool,
+    /// The next pipe receives an output's deferred error with its rows.
+    /// Otherwise that error fails the block here.
+    forwards_errors: bool,
     selected_inputs: Option<SlotProjection>,
 }
 
@@ -361,40 +379,50 @@ impl PipeOperator<TiForthTypes> for Pipe {
     fn pipe(&self, ctx: &Ctx, tid: usize, input: Option<Batch>) -> Step {
         let lane = self.end.lane(tid)?;
         unsafe { (lane.sink.pipe)(lane.sink.state) };
-        if input.is_none() {
-            let pending = lane.pending_pipes.fetch_sub(1, Ordering::Relaxed);
-            if pending == 0 {
-                return Err(invalid("BP expression resumed without an offer"));
+        let input_error = match &input {
+            Some(batch) => batch.deferred_error().cloned(),
+            None => {
+                let resumed = lane.pending.lock().unwrap().pop();
+                resumed
+                    .ok_or_else(|| invalid("BP expression resumed without an offer"))?
+                    .input_error
             }
-        }
+        };
         let input = project_input(self.selected_inputs.as_ref(), ctx, tid, input)?;
         let out = self.inner.pipe(ctx, tid, input)?;
-        // Rows handed on ahead of a row's error end this push too: the host
-        // emits them as this block's output, and the error is raised when
-        // the next push re-enters the operator (#187). Failing this push
-        // would discard the rows the sink already wrote.
         let deferred = match &out {
             OpOutput::PipeEven(batch) | OpOutput::SourcePipeHasMore(batch) => {
                 batch.deferred_error()
             }
             _ => None,
         };
-        // TiFlash evaluates a native block through one whole operator
-        // before the next sees any rows. The deferred error in an
-        // intermediate result belongs to that block, ahead of the next pipe.
-        if let Some(error) = deferred.filter(|_| self.has_next_pipe) {
+        if let Some(error) = deferred.filter(|_| !self.forwards_errors) {
             return Err(error.take());
         }
-        let ahead_of_error = deferred.is_some() && matches!(out, OpOutput::SourcePipeHasMore(_));
+        let mut pending = lane.pending.lock().unwrap();
         if matches!(out, OpOutput::SourcePipeHasMore(_)) {
-            lane.pending_pipes.fetch_add(1, Ordering::Relaxed);
+            // An operator that fails on an earlier row settles its input's
+            // error. Until then the output forwards that error.
+            let raises = deferred
+                .filter(|_| input_error.as_ref().is_none_or(DeferredError::is_settled))
+                .cloned();
+            pending.push(Pending {
+                pipe: self.index,
+                input_error,
+                raises,
+            });
         }
-        // A downstream pipe can return one result while an upstream pipe
-        // still has rows to deliver from the same native block.
+        // Rows handed on ahead of a row's error end this push: the host
+        // emits them as this block's output, and the next push raises the
+        // error (#187). Failing this push would discard the rows the sink
+        // already wrote. Any other pending pipe still has rows to deliver
+        // from the same native block.
         lane.done.store(
-            ahead_of_error || lane.pending_pipes.load(Ordering::Relaxed) == 0,
+            lane.offered.lock().unwrap().is_none()
+                && pending.last().is_none_or(|pipe| pipe.raises.is_some()),
             Ordering::Relaxed,
         );
+        drop(pending);
         Ok(out)
     }
 }
@@ -524,10 +552,22 @@ pub(super) enum PushStatus {
     Cancelled = 2,
 }
 
+/// A LIMIT and its position in the fragment, counted from the source.
+struct PlacedLimit(usize, Arc<Limit>);
+
+/// The columns a fragment takes from the host and hands back.
+struct HostColumns {
+    schema: SchemaRef,
+    fsp: Vec<u8>,
+    declared: Declared,
+    narrow: Option<HostMemory>,
+}
+
 pub struct Run {
     task: Task<TiForthTypes>,
     context: Ctx,
     input: Arc<End>,
+    limits: Vec<PlacedLimit>,
     schema: SchemaRef,
     memory: HostMemory,
     fsp: Vec<u8>,
@@ -537,10 +577,19 @@ const _: fn() = || {
     shared::<Run>();
 };
 
+#[derive(Clone, Copy)]
 pub(super) struct PlannedPipe<'a> {
     pub plan: &'a Plan,
     pub budget: Option<ReadOnlyWarningBudget>,
     pub inputs: Option<&'a [usize]>,
+}
+
+/// One TiFlash executor of a streaming fragment, from its source upward.
+#[derive(Clone, Copy)]
+pub(super) enum Member<'a> {
+    Expression(PlannedPipe<'a>),
+    /// The rows all lanes of the run may pass together.
+    Limit(u64),
 }
 
 pub(crate) struct InputPrefix<T: PipelineTypes> {
@@ -634,27 +683,42 @@ where
 }
 
 impl Run {
+    /// A fragment without an expression reads no column: the host offers row
+    /// counts, and the run says how many of each block's first rows pass.
     pub(super) fn start_fragment(
-        plans: &[PlannedPipe<'_>],
+        members: &[Member<'_>],
         host_lanes: Vec<HostLane>,
     ) -> Result<Self, Failure> {
-        let first = plans
-            .first()
-            .ok_or_else(|| Failure::protocol("empty TiFlash expression fragment"))?
-            .plan;
-        let last = plans.last().expect("nonempty expression fragment").plan;
+        if members.is_empty() {
+            return Err(Failure::protocol("empty TiFlash fragment"));
+        }
+        let expressions = || {
+            members.iter().filter_map(|member| match member {
+                Member::Expression(planned) => Some(planned.plan),
+                Member::Limit(_) => None,
+            })
+        };
+        let last_expression = members
+            .iter()
+            .rposition(|member| matches!(member, Member::Expression(_)));
         let lane_memory = Arc::new(LaneMemory::default());
         let memory = HostMemory::new(lane_memory.clone());
-        let mut pipes = Vec::with_capacity(plans.len());
-        for (
-            index,
-            &PlannedPipe {
+        let mut pipes = Vec::with_capacity(members.len());
+        let mut limits = Vec::new();
+        for (index, &member) in members.iter().enumerate() {
+            let PlannedPipe {
                 plan,
                 budget,
                 inputs,
-            },
-        ) in plans.iter().enumerate()
-        {
+            } = match member {
+                Member::Expression(planned) => planned,
+                Member::Limit(rows) => {
+                    let limit = Arc::new(Limit::new(0, rows));
+                    limits.push(PlacedLimit(index, limit.clone()));
+                    pipes.push((limit as SharedPipeOp<TiForthTypes>, None));
+                    continue;
+                }
+            };
             let mut config = ExpressionConfig::default()
                 .context(plan.prepared.statement.clone())
                 .diagnostics(|_, level, condition| {
@@ -673,7 +737,7 @@ impl Run {
                 memory.clone(),
                 config,
                 host_lanes.len(),
-                index + 1 == plans.len(),
+                Some(index) == last_expression,
             )?;
             lane_memory.check_protocol()?;
             pipes.push((
@@ -681,35 +745,75 @@ impl Run {
                 inputs.map(|slots| SlotProjection::select(slots.into())),
             ));
         }
-        let (declared, narrow) = match last.prepared.operator {
-            Operator::Selection(_) => (Declared::Input(last.prepared.schema.clone()), None),
-            Operator::Projection => (
-                Declared::Outputs(arrays::DeclaredOutput::new(last.output_nullable.clone())),
-                Some(memory.clone()),
-            ),
+        let (schema, fsp) = expressions().next().map_or_else(
+            || (Arc::new(Schema::empty()), Vec::new()),
+            |first| (first.prepared.schema.clone(), first.prepared.fsp.clone()),
+        );
+        let (declared, narrow) = match expressions().next_back() {
+            Some(last) => match last.prepared.operator {
+                Operator::Selection(_) => (Declared::Input(last.prepared.schema.clone()), None),
+                Operator::Projection => (
+                    Declared::Outputs(arrays::DeclaredOutput::new(last.output_nullable.clone())),
+                    Some(memory.clone()),
+                ),
+            },
+            None => (Declared::Input(schema.clone()), None),
         };
-        let run = Self::assemble(
-            pipes,
+        let columns = HostColumns {
+            schema,
+            fsp,
             declared,
             narrow,
-            memory,
-            host_lanes,
-            first.prepared.schema.clone(),
-            first.prepared.fsp.clone(),
-        );
+        };
+        let run = Self::assemble(pipes, limits, columns, memory, host_lanes);
         lane_memory.check_protocol()?;
         run
     }
+
+    /// Whether a LIMIT of the fragment has all its rows, on whichever lane.
+    /// The host then offers no further block and ends each lane.
+    pub(super) fn limit_satisfied(&self) -> bool {
+        self.last_satisfied_limit().is_some()
+    }
+
+    fn last_satisfied_limit(&self) -> Option<usize> {
+        self.limits
+            .iter()
+            .rev()
+            .find(|PlacedLimit(_, limit)| limit.remaining_input() == 0)
+            .map(|&PlacedLimit(pipe, _)| pipe)
+    }
+
+    /// A satisfied LIMIT never reaches the rows after its last one, so the
+    /// errors held below it are not raised, whichever lane took that row. An
+    /// operator above it still raises the error of a row that passed.
+    fn settle_beyond_limit(&self, lane: &Lane) {
+        let Some(limit) = self.last_satisfied_limit() else {
+            return;
+        };
+        for pending in lane.pending.lock().unwrap().iter() {
+            if pending.pipe < limit
+                && let Some(error) = &pending.raises
+            {
+                error.settle();
+            }
+        }
+    }
+
     /// The BP task that runs all pipes between a native offer and the output sink.
     fn assemble(
         pipes: Vec<(SharedPipeOp<TiForthTypes>, Option<SlotProjection>)>,
-        declared: Declared,
-        narrow: Option<HostMemory>,
+        limits: Vec<PlacedLimit>,
+        columns: HostColumns,
         memory: HostMemory,
         host_lanes: Vec<HostLane>,
-        schema: SchemaRef,
-        fsp: Vec<u8>,
     ) -> Result<Self, Failure> {
+        let HostColumns {
+            schema,
+            fsp,
+            declared,
+            narrow,
+        } = columns;
         let input = Arc::new(End {
             lanes: host_lanes
                 .into_iter()
@@ -719,6 +823,11 @@ impl Run {
             narrow,
             memory: memory.clone(),
         });
+        // TiFlash evaluates a native block through one whole operator before
+        // the next sees any rows, so an operator's error comes ahead of the
+        // next one. A LIMIT is the exception: the rows ahead of the error
+        // must reach it first, since they can satisfy it.
+        let whole_blocks = limits.is_empty();
         let count = pipes.len();
         let metered = pipes
             .into_iter()
@@ -726,8 +835,9 @@ impl Run {
             .map(|(index, (inner, selected_inputs))| {
                 Arc::new(Pipe {
                     end: input.clone(),
+                    index,
                     inner,
-                    has_next_pipe: index + 1 < count,
+                    forwards_errors: !whole_blocks || index + 1 == count,
                     selected_inputs,
                 }) as SharedPipeOp<TiForthTypes>
             })
@@ -742,6 +852,7 @@ impl Run {
             task,
             context,
             input,
+            limits,
             schema,
             memory,
             fsp,
@@ -771,6 +882,7 @@ impl Run {
         input: Option<arrays::Page>,
     ) -> Result<PushStatus, Failure> {
         let eof = input.is_none();
+        self.settle_beyond_limit(lane);
         if let Some(page) = &input {
             lane.boundary.store(page.boundary(), Ordering::Relaxed);
         }
@@ -834,11 +946,11 @@ pub(super) fn execute_written(
     rows: usize,
 ) -> (Written, Conditions, Option<Failure>) {
     execute_fragment_written(
-        &[PlannedPipe {
+        &[Member::Expression(PlannedPipe {
             plan,
             budget: None,
             inputs: None,
-        }],
+        })],
         columns,
         rows,
     )
@@ -851,15 +963,16 @@ pub(super) fn execute_fragment(
     columns: &[arrays::Column],
     rows: usize,
 ) -> Result<Written, Failure> {
-    let (written, _, failure) = execute_fragment_written(plans, columns, rows);
+    let members: Vec<_> = plans.iter().copied().map(Member::Expression).collect();
+    let (written, _, failure) = execute_fragment_written(&members, columns, rows);
     failure.map_or(Ok(written), Err)
 }
 
 /// As [`execute_fragment`], keeping what the run wrote back and the
 /// conditions it reported, up to a failure.
 #[cfg(test)]
-fn execute_fragment_written(
-    plans: &[PlannedPipe<'_>],
+pub(super) fn execute_fragment_written(
+    members: &[Member<'_>],
     columns: &[arrays::Column],
     rows: usize,
 ) -> (Written, Conditions, Option<Failure>) {
@@ -906,7 +1019,7 @@ fn execute_fragment_written(
     };
     let failure = (|| {
         let run = Run::start_fragment(
-            plans,
+            members,
             vec![HostLane {
                 memory: FlashMemory::system(),
                 sink,
@@ -1013,7 +1126,8 @@ mod tests {
 
     /// A Selection as the core contract describes it (#187): a page whose
     /// row fails hands on the rows before that row as a batch carrying the
-    /// error, and raises the error when BP re-enters it with `None`.
+    /// error, and raises the error when BP re-enters it with `None`, unless a
+    /// LIMIT has settled it.
     struct FailsAfter {
         /// Rows of each page handed on ahead of its error.
         ahead: usize,
@@ -1030,8 +1144,8 @@ mod tests {
                 .ok_or_else(|| invalid("unexpected test task"))?;
             let Some(page) = input else {
                 return match pending.lock().unwrap().take() {
-                    Some(error) => Err(error.take()),
-                    None => Ok(OpOutput::PipeSinkNeedsMore),
+                    Some(error) if !error.is_settled() => Err(error.take()),
+                    _ => Ok(OpOutput::PipeSinkNeedsMore),
                 };
             };
             let error = tiforth_types::DeferredError::new(invalid(ROW_ERROR));
@@ -1058,6 +1172,15 @@ mod tests {
         0
     }
 
+    fn one_column(schema: SchemaRef) -> HostColumns {
+        HostColumns {
+            schema: schema.clone(),
+            fsp: vec![0],
+            declared: Declared::Input(schema),
+            narrow: None,
+        }
+    }
+
     static DECLARED_VALUE: [LogicalField<'static>; 1] = [LogicalField {
         id: 0,
         name: "0",
@@ -1074,8 +1197,8 @@ mod tests {
         let logical = LogicalSchema::new(&DECLARED_VALUE).unwrap();
         let run = Run::assemble(
             vec![(build(logical, memory.clone()), None)],
-            Declared::Input(schema.clone()),
-            None,
+            Vec::new(),
+            one_column(schema),
             memory,
             vec![HostLane {
                 memory: FlashMemory::system(),
@@ -1085,8 +1208,6 @@ mod tests {
                     ..Sink::DETACHED
                 },
             }],
-            schema,
-            vec![0],
         )?;
         let values = [7, 99];
         let nulls = [0, 1];
@@ -1126,16 +1247,16 @@ mod tests {
     fn limit_can_stop_before_a_physical_null_reaches_the_host() {
         let memory = HostMemory::new(Arc::new(LaneMemory::default()));
         let mut written = Rows::new();
-        receive_physical_null(
-            memory,
-            |_, _| Arc::new(tiforth_operator::limit::Limit::new(0, 1)),
-            &mut written,
-        )
-        .unwrap();
+        receive_physical_null(memory, |_, _| Arc::new(Limit::new(0, 1)), &mut written).unwrap();
         assert_eq!(written, [values(&[7])]);
     }
 
     fn failing_run(ahead: usize, written: &mut [&mut Rows]) -> Run {
+        failing_run_under(ahead, None, written)
+    }
+
+    /// Each page fails after `ahead` rows; `limit` counts over all lanes.
+    fn failing_run_under(ahead: usize, limit: Option<u64>, written: &mut [&mut Rows]) -> Run {
         let schema = Arc::new(Schema::new(vec![Field::new("0", DataType::Int64, true)]));
         let memory = HostMemory::new(Arc::new(LaneMemory::default()));
         let lanes = written
@@ -1153,16 +1274,15 @@ mod tests {
             ahead,
             pending: (0..written.len()).map(|_| Mutex::default()).collect(),
         });
-        Run::assemble(
-            vec![(inner, None)],
-            Declared::Input(schema.clone()),
-            None,
-            memory,
-            lanes,
-            schema,
-            vec![0],
-        )
-        .unwrap_or_else(|failure| panic!("{failure:?}"))
+        let mut pipes: Vec<(SharedPipeOp<TiForthTypes>, _)> = vec![(inner, None)];
+        let mut limits = Vec::new();
+        if let Some(rows) = limit {
+            let limit = Arc::new(Limit::new(0, rows));
+            pipes.push((limit.clone(), None));
+            limits.push(PlacedLimit(1, limit));
+        }
+        Run::assemble(pipes, limits, one_column(schema), memory, lanes)
+            .unwrap_or_else(|failure| panic!("{failure:?}"))
     }
 
     #[test]
@@ -1191,8 +1311,8 @@ mod tests {
             let mut written = Rows::new();
             let run = Run::assemble(
                 vec![(upstream, None), (downstream, None)],
-                Declared::Input(schema.clone()),
-                None,
+                Vec::new(),
+                one_column(schema),
                 memory,
                 vec![HostLane {
                     memory: FlashMemory::system(),
@@ -1202,8 +1322,6 @@ mod tests {
                         ..Sink::DETACHED
                     },
                 }],
-                schema,
-                vec![0],
             )
             .unwrap();
             let input = vec![1; failing_row + 1];
@@ -1285,5 +1403,153 @@ mod tests {
         assert_row_error(push(&run, 0, &[4]));
         drop(run);
         assert!(written.is_empty());
+    }
+
+    /// The rows ahead of the error are exactly the LIMIT's: the error is
+    /// settled, and nothing is left to raise (Raft #refine:#189, 708ad974).
+    #[test]
+    fn a_limit_satisfied_ahead_of_a_row_error_settles_it() {
+        let mut written = Rows::new();
+        let run = failing_run_under(2, Some(2), &mut [&mut written]);
+        assert!(!run.limit_satisfied());
+        push(&run, 0, &[1, 2, 3]).unwrap_or_else(|failure| panic!("{failure:?}"));
+        assert!(run.limit_satisfied());
+        assert_eq!(run.push(0, None).unwrap(), PushStatus::Complete);
+        drop(run);
+        assert_eq!(written, [values(&[1, 2])]);
+    }
+
+    /// One row short: the rows reach the host, then the error.
+    #[test]
+    fn a_limit_one_row_short_hands_on_its_rows_before_the_error() {
+        let mut written = Rows::new();
+        let run = failing_run_under(2, Some(3), &mut [&mut written]);
+        push(&run, 0, &[1, 2, 3]).unwrap_or_else(|failure| panic!("{failure:?}"));
+        assert!(!run.limit_satisfied());
+        assert_row_error(run.push(0, None));
+        drop(run);
+        assert_eq!(written, [values(&[1, 2])]);
+    }
+
+    /// One lane holds an error when another takes the last row, so ending the
+    /// lanes does not raise it.
+    #[test]
+    fn lanes_share_the_rows_of_one_limit() {
+        for (limit, satisfied) in [(4, true), (5, false)] {
+            let mut first = Rows::new();
+            let mut second = Rows::new();
+            let run = failing_run_under(2, Some(limit), &mut [&mut first, &mut second]);
+            push(&run, 0, &[1, 2, 3]).unwrap();
+            assert!(!run.limit_satisfied());
+            push(&run, 1, &[4, 5, 6]).unwrap();
+            assert_eq!(run.limit_satisfied(), satisfied);
+            if satisfied {
+                assert_eq!(run.push(0, None).unwrap(), PushStatus::Complete);
+                assert_eq!(run.push(1, None).unwrap(), PushStatus::Complete);
+            } else {
+                assert_row_error(run.push(0, None));
+            }
+            drop(run);
+            assert_eq!(first, [values(&[1, 2])]);
+            assert_eq!(second, [values(&[4, 5])]);
+        }
+    }
+
+    /// Passes each batch on with its error, in two pieces.
+    struct Halves(Mutex<Option<Batch>>);
+    impl PipeOperator<TiForthTypes> for Halves {
+        fn name(&self) -> &str {
+            "halves"
+        }
+        fn pipe(&self, _: &Ctx, _: usize, input: Option<Batch>) -> Step {
+            let mut rest = self.0.lock().unwrap();
+            let Some(batch) = input else {
+                return Ok(OpOutput::PipeEven(rest.take().unwrap()));
+            };
+            let half = batch.len() / 2;
+            *rest = Some(batch.narrow(half, batch.len() - half).map_err(invalid)?);
+            Ok(OpOutput::SourcePipeHasMore(
+                batch.narrow(0, half).map_err(invalid)?,
+            ))
+        }
+    }
+
+    /// A pipe that only forwards its input's error still owes the rest of
+    /// that input's rows, and they precede the error.
+    #[test]
+    fn a_forwarded_error_waits_for_the_rows_ahead_of_it() {
+        let schema = Arc::new(Schema::new(vec![Field::new("0", DataType::Int64, true)]));
+        let limit = Arc::new(Limit::new(0, 9));
+        let mut written = Rows::new();
+        let run = Run::assemble(
+            vec![
+                (
+                    Arc::new(FailsAfter {
+                        ahead: 4,
+                        pending: [Mutex::default()].into(),
+                    }) as _,
+                    None,
+                ),
+                (Arc::new(Halves(Mutex::default())) as _, None),
+                (limit.clone() as _, None),
+            ],
+            vec![PlacedLimit(2, limit)],
+            one_column(schema),
+            HostMemory::new(Arc::new(LaneMemory::default())),
+            vec![HostLane {
+                memory: FlashMemory::system(),
+                sink: Sink {
+                    state: std::ptr::from_mut(&mut written).cast(),
+                    write: record,
+                    ..Sink::DETACHED
+                },
+            }],
+        )
+        .unwrap();
+        push(&run, 0, &[1, 2, 3, 4, 5]).unwrap();
+        assert_row_error(run.push(0, None));
+        drop(run);
+        assert_eq!(written, [values(&[1, 2]), values(&[3, 4])]);
+    }
+
+    /// A fragment of LIMITs reads no column: a page is its row count, and the
+    /// host cuts its own block to the rows that pass.
+    #[test]
+    fn a_limit_only_fragment_counts_rows_without_columns() {
+        unsafe extern "C" fn count(
+            state: *mut c_void,
+            _: *const arrays::Output,
+            width: usize,
+            rows: usize,
+        ) -> i32 {
+            assert_eq!(width, 0);
+            unsafe { &mut *state.cast::<Vec<usize>>() }.push(rows);
+            0
+        }
+        let mut lanes = [Vec::<usize>::new(), Vec::new()];
+        let run = Run::start_fragment(
+            &[Member::Limit(7), Member::Limit(9)],
+            lanes
+                .iter_mut()
+                .map(|passed| HostLane {
+                    memory: FlashMemory::system(),
+                    sink: Sink {
+                        state: std::ptr::from_mut(passed).cast(),
+                        write: count,
+                        ..Sink::DETACHED
+                    },
+                })
+                .collect(),
+        )
+        .unwrap();
+        run.push(0, Some(arrays::native::page(&[], 4))).unwrap();
+        run.push(1, Some(arrays::native::page(&[], 5))).unwrap();
+        assert!(run.limit_satisfied());
+        // Another lane took the rest between the host's check and its push.
+        run.push(0, Some(arrays::native::page(&[], 5))).unwrap();
+        drop(run);
+        assert_eq!(lanes, [vec![4], vec![3]]);
+        let run = Run::start_fragment(&[], Vec::new());
+        assert_eq!(run.err().unwrap().origin, b"tiforth_protocol\0");
     }
 }

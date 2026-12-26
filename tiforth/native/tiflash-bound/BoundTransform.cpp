@@ -48,9 +48,9 @@ public:
         Context & ctx_,
         const Names & names,
         const Block & result_,
+        bool reads_columns_,
         bool carries_row_count_,
         bool split_oversized_input_,
-        std::shared_ptr<ParentLimit> demand_,
         Observation & audit_,
         const String & executor_id,
         size_t lane,
@@ -59,9 +59,9 @@ public:
         , ctx(ctx_)
         , input_names(names)
         , result(result_)
+        , reads_columns(reads_columns_)
         , carries_row_count(carries_row_count_)
         , split_oversized_input(split_oversized_input_)
-        , demand(std::move(demand_))
         , audit(audit_)
         , task_id(lane)
         , account(
@@ -88,73 +88,76 @@ public:
     }
     String getName() const override { return "TiForthBoundExpressionTransformOp"; }
     void operatePrefixImpl() override { recordOpen(log); }
-    void transformHeaderImpl(Block & b) override { b = result; }
+    void transformHeaderImpl(Block & b) override
+    {
+        if (reads_columns)
+            b = result;
+    }
     OperatorStatus tryOutputImpl(Block & block) override
     {
         const BoundaryLane::Call call(boundary.get());
-        if (pending)
-            return nextSurvivor(block);
-        if (demand)
-        {
-            std::lock_guard lock(demand->mutex);
-            if (!demand->remaining)
-            {
-                block = {};
-                return OperatorStatus::HAS_OUTPUT;
-            }
-        }
-        return OperatorStatus::NEED_INPUT;
+        // Stop before the source reads another block.
+        if (tiflash_limit_satisfied(run.get()))
+            return finish(block);
+        return pending ? nextRange(block) : OperatorStatus::NEED_INPUT;
     }
     OperatorStatus transformImpl(Block & block) override
     {
         const BoundaryLane::Call call(boundary.get());
-        if (block && block.rows() && split_oversized_input && exceedsArrowOffsets(block))
+        audit.eof += !block;
+        if (!block || tiflash_limit_satisfied(run.get()))
+            return finish(block);
+        if (block.rows() && split_oversized_input && exceedsArrowOffsets(block, 0, block.rows()))
         {
             pending = std::move(block);
             next_row = 0;
-            return nextSurvivor(block);
+            return nextRange(block);
         }
-        std::unique_lock<std::mutex> guard;
-        if (demand)
+        return transformBlock(block);
+    }
+
+private:
+    // End this lane's input. It raises an error the lane still holds, unless
+    // a LIMIT has its rows without the failing one.
+    OperatorStatus finish(Block & block)
+    {
+        pending = {};
+        block = {};
+        if (!checkPush(tiflash_push_plan(run.get(), task_id, nullptr, failure.receiver())))
+            return OperatorStatus::CANCELLED;
+        return OperatorStatus::HAS_OUTPUT;
+    }
+
+    OperatorStatus transformBlock(Block & block)
+    {
+        resetOutput();
+        if (!reads_columns)
         {
-            guard = std::unique_lock(demand->mutex);
-            if (demand->remaining == 0)
-            {
-                block = {};
-                return OperatorStatus::HAS_OUTPUT;
-            }
-        }
-        if (!block)
-        {
-            if (!checkPush(tiflash_push_plan(run.get(), task_id, nullptr, failure.receiver())))
+            if (!pushRowCount(block.rows()))
                 return OperatorStatus::CANCELLED;
-            ++audit.eof;
+            if (const auto dropped = block.rows() - emitted)
+                for (auto & column : block)
+                {
+                    auto kept = (*std::move(column.column)).mutate();
+                    kept->popBack(dropped);
+                    column.column = std::move(kept);
+                }
             return OperatorStatus::HAS_OUTPUT;
         }
-        resetOutput();
-        if (demand)
-        {
-            for (size_t i = 0; i < block.rows() && demand->remaining; ++i)
-            {
-                const auto before = emitted;
-                if (!pushRow(block, i))
-                    return OperatorStatus::CANCELLED;
-                demand->remaining -= emitted - before;
-            }
-        }
-        else if (!push(std::move(block)))
+        if (!push(std::move(block)))
             return OperatorStatus::CANCELLED;
         block = finishOutput();
         return OperatorStatus::HAS_OUTPUT;
     }
 
-private:
     void resetOutput()
     {
+        emitted = 0;
+        if (!reads_columns)
+            return;
         output = result.cloneEmptyColumns();
         for (const auto slot : constant_outputs)
             output[slot] = result.getByPosition(slot).type->createColumn();
-        emitted = 0;
     }
 
     Block finishOutput()
@@ -177,7 +180,7 @@ private:
         return placed;
     }
 
-    bool exceedsArrowOffsets(const Block & block) const
+    bool exceedsArrowOffsets(const Block & block, size_t first, size_t rows) const
     {
         constexpr size_t bound = std::numeric_limits<Int32>::max();
         for (const auto & name : input_names)
@@ -186,58 +189,54 @@ private:
             const auto kind = removeNullable(field.type)->getTypeId();
             if (kind != TypeIndex::String && kind != TypeIndex::Array)
                 continue;
-            const auto native_bytes = field.column->byteSize();
-            if (native_bytes > bound || (field.column->isColumnConst() && native_bytes > bound / block.rows()))
+            const auto native_bytes = field.column->byteSize(first, rows);
+            if (native_bytes > bound || (field.column->isColumnConst() && native_bytes > bound / rows))
                 return true;
         }
         return false;
     }
 
-    // Feed an input row by row when its column bytes would overflow Arrow's
-    // 32-bit offsets, or under a parent's row demand. PipelineExec drains the
-    // downstream transforms and the sink before asking for another block.
-    OperatorStatus nextSurvivor(Block & block)
+    // Feed a block whose column bytes would overflow Arrow's 32-bit offsets
+    // in ranges of rows that fit. PipelineExec drains the downstream
+    // transforms and the sink before asking for the next range.
+    OperatorStatus nextRange(Block & block)
     {
-        std::unique_lock<std::mutex> guard;
-        if (demand)
-        {
-            guard = std::unique_lock(demand->mutex);
-            if (!demand->remaining)
-            {
-                pending = {};
-                block = {};
-                return OperatorStatus::HAS_OUTPUT;
-            }
-        }
-        resetOutput();
         while (next_row < pending.rows())
         {
-            if (!pushRow(pending, next_row++))
-                return OperatorStatus::CANCELLED;
-            if (emitted)
-            {
-                if (demand)
-                    --demand->remaining;
-                if (next_row == pending.rows())
-                    pending = {};
-                block = finishOutput();
-                return OperatorStatus::HAS_OUTPUT;
-            }
+            size_t rows = pending.rows() - next_row;
+            while (rows > 1 && exceedsArrowOffsets(pending, next_row, rows))
+                rows = (rows + 1) / 2;
+            block = pending.cloneEmpty();
+            for (size_t slot = 0; slot < pending.columns(); ++slot)
+                block.getByPosition(slot).column = pending.getByPosition(slot).column->cut(next_row, rows);
+            next_row += rows;
+            const auto status = transformBlock(block);
+            if (status != OperatorStatus::HAS_OUTPUT || block.rows())
+                return status;
+            if (tiflash_limit_satisfied(run.get()))
+                return finish(block);
         }
         pending = {};
+        block = {};
         return OperatorStatus::NEED_INPUT;
     }
 
-    bool pushRow(const Block & input, size_t index)
+    // Only LIMITs: the host keeps its columns, whatever their types.
+    bool pushRowCount(size_t rows)
     {
-        Columns row;
-        for (const auto & column : input)
-            row.push_back(column.column->cut(index, 1));
-        const auto before = emitted;
-        if (!push(input.cloneWithColumns(std::move(row))))
-            return false;
-        TiForthBlocks::require(emitted - before <= 1, "a single input row expanded");
-        return true;
+        auto * lane = boundary.get();
+        const UInt64 arrived = lane ? lane->arrival() : 0;
+        audit.source_rows += rows;
+        if (lane)
+        {
+            lane->staged(0, rows);
+            lane->beforeImport();
+        }
+        const BoundFlashPage page{nullptr, 0, rows, nullptr, [](void *) {}, lane ? lane->bridge() : nullptr};
+        const int rc = tiflash_push_plan(run.get(), task_id, &page, failure.receiver());
+        if (lane)
+            lane->imported(arrived);
+        return checkPush(rc);
     }
     bool push(Block block)
     {
@@ -391,11 +390,11 @@ private:
     Context & ctx;
     Names input_names;
     Block result;
+    bool reads_columns;
     bool carries_row_count;
     bool split_oversized_input;
     Block pending;
     size_t next_row = 0;
-    std::shared_ptr<ParentLimit> demand;
     Observation & audit;
     size_t task_id;
     std::shared_ptr<TiForthBlocks::Account> account;
@@ -416,9 +415,9 @@ void install(
     std::span<const BoundFlashFragmentPipe> pipes,
     const Names & inputs,
     const Block & result,
+    bool reads_columns,
     bool carries_row_count,
     bool split_oversized_input,
-    const std::shared_ptr<ParentLimit> & demand,
     Observation & audit)
 {
     const auto concurrency = group.concurrency();
@@ -436,9 +435,9 @@ void install(
                 ctx,
                 inputs,
                 result,
+                reads_columns,
                 carries_row_count,
                 split_oversized_input,
-                demand,
                 audit,
                 executor_id,
                 lane,
