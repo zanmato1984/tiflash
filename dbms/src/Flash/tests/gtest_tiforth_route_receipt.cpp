@@ -832,6 +832,48 @@ try
 }
 CATCH
 
+// GROUP BY s reads s under its collation and COUNT(s) as bytes. Both read the
+// one Arrow copy of the strings, whether or not a Filter feeds the aggregation.
+TEST_F(TiForthRouteReceiptTest, AStringReadUnderTwoCollationsIsConvertedOnce)
+try
+{
+    enablePipeline(true);
+    const UInt64 was_enabled = context.context->getSettingsRef().tiforth_enabled;
+    const UInt64 was_receipt = context.context->getSettingsRef().tiforth_route_receipt;
+    SCOPE_EXIT({
+        context.context->setSetting("tiforth_enabled", Field(was_enabled));
+        context.context->setSetting("tiforth_route_receipt", Field(was_receipt));
+    });
+    const auto converted = [&](bool filter, const ASTPtr & counted) {
+        auto input = context.scan("test_db", "boundary");
+        if (filter)
+            input.filter(gt(col("a"), lit(Field(Int64{1}))));
+        const auto request = likeTiDB(input.aggregation({Count(counted)}, {col("s")}).build(context));
+        auto & aggregation = *request->mutable_root_executor()->mutable_aggregation();
+        aggregation.mutable_group_by(0)->mutable_field_type()->set_collate(-TiDB::ITiDBCollator::UTF8MB4_GENERAL_CI);
+        const auto off = runArm(request, false, true);
+        const auto on = runArm(request, true, true);
+        EXPECT_TRUE(columnsEqual(off.result, on.result, /*_restrict=*/false));
+        for (const auto & [id, record] : byPlan(on.records))
+            EXPECT_NE(record->getValue<String>("engine"), "native") << id;
+        UInt64 bytes = 0;
+        for (const auto & line : on.boundaries)
+        {
+            const auto stats = Poco::JSON::Parser().parse(line).extract<Poco::JSON::Object::Ptr>();
+            bytes += stats->getValue<Poco::UInt64>("boundary_in_converted_bytes");
+        }
+        return bytes;
+    };
+    for (const bool filter : {false, true})
+    {
+        SCOPED_TRACE(filter);
+        const auto once = converted(filter, col("a"));
+        EXPECT_GT(once, 0U);
+        EXPECT_EQ(converted(filter, col("s")), once);
+    }
+}
+CATCH
+
 // The build tasks of an aggregation reach a LIMIT in no order, so it runs in
 // a fragment of its own, and the aggregation's record says so.
 TEST_F(TiForthRouteReceiptTest, AggregationEndsTheFragmentAtALimit)
@@ -1267,6 +1309,88 @@ TEST_F(TiForthRouteReceiptTest, ProjectionFeedsDecimalSumWithoutAnIntermediateBl
     EXPECT_GE(converted, 8U * 32);
     EXPECT_GE(peak, 8U * 32);
 }
+
+// The bridge borrows a DECIMAL of up to 128 bits, so the coefficient that
+// TiFlash left under a NULL enters TiForth too. One beyond the declared
+// precision changes no result and raises no error.
+TEST_F(TiForthRouteReceiptTest, ADecimalUnderANullIsNeverRead)
+try
+{
+    enablePipeline(true);
+    const UInt64 was_enabled = context.context->getSettingsRef().tiforth_enabled;
+    const UInt64 was_receipt = context.context->getSettingsRef().tiforth_route_receipt;
+    SCOPE_EXIT({
+        context.context->setSetting("tiforth_enabled", Field(was_enabled));
+        context.context->setSetting("tiforth_route_receipt", Field(was_receipt));
+    });
+    const auto declare = [](tipb::Expr & expr, int precision) {
+        auto & type = *expr.mutable_field_type();
+        type.set_tp(TiDB::TypeNewDecimal);
+        type.set_flag(0);
+        type.set_flen(precision);
+        type.set_decimal(2);
+    };
+    const auto check = [&]<typename T>(int precision, UInt32 stored_precision) {
+        SCOPED_TRACE(precision);
+        const auto type = makeNullable(std::make_shared<DataTypeDecimal<T>>(precision, 2));
+        const auto poisoned = [&](const String & name, const std::vector<std::optional<Int64>> & cells) {
+            auto column = type->createColumn();
+            auto & nullable = typeid_cast<ColumnNullable &>(*column);
+            auto & values = typeid_cast<ColumnDecimal<T> &>(nullable.getNestedColumn()).getData();
+            for (const auto & cell : cells)
+            {
+                const Int256 stored = cell ? Int256(*cell) : DecimalMaxValue::get(stored_precision);
+                values.push_back(T(static_cast<typename T::NativeType>(stored)));
+                nullable.getNullMapData().push_back(!cell);
+            }
+            return ColumnWithTypeAndName{std::move(column), type, name};
+        };
+        const String table = "under_null_" + std::to_string(precision);
+        context.addMockTable(
+            {"test_db", table},
+            {{"d", TiDB::TP::TypeNewDecimal}, {"e", TiDB::TP::TypeNewDecimal}},
+            {poisoned("d", {150, {}, 325, {}, 75}), poisoned("e", {100, 200, {}, {}, 200})});
+        const auto scan = [&] {
+            return context.scan("test_db", table);
+        };
+        const auto sum = scan().project({plusDecimal(col("d"), col("e"))}).build(context);
+        auto & plus = *sum->mutable_root_executor()->mutable_projection()->mutable_exprs(0);
+        declare(plus, precision + 1);
+        const auto compared = likeTiDB(scan().filter(gt(col("d"), col("e"))).build(context));
+        auto & greater = *compared->mutable_root_executor()->mutable_selection()->mutable_conditions(0);
+        greater.set_sig(tipb::ScalarFuncSig::GTDecimal);
+        const auto total = scan().aggregation({Sum(col("d"))}, {}).build(context);
+        auto & call = *total->mutable_root_executor()->mutable_aggregation()->mutable_agg_func(0);
+        call.set_aggfuncmode(tipb::AggFunctionMode::CompleteMode);
+        declare(call, 65);
+        for (auto * expr : {&plus, &greater, &call})
+            for (auto & argument : *expr->mutable_children())
+                declare(argument, precision);
+        for (const auto & [name, request] :
+             std::map<String, std::shared_ptr<tipb::DAGRequest>>{{"+", sum}, {">", compared}, {"SUM", total}})
+        {
+            SCOPED_TRACE(name);
+            auto * executor = request->mutable_root_executor();
+            executor = executor->has_projection() ? executor->mutable_projection()->mutable_child()
+                : executor->has_selection()       ? executor->mutable_selection()->mutable_child()
+                                                  : executor->mutable_aggregation()->mutable_child();
+            for (auto & column : *executor->mutable_tbl_scan()->mutable_columns())
+            {
+                column.set_columnlen(precision);
+                column.set_decimal(2);
+            }
+            const auto off = runArm(request, false, true);
+            const auto on = runArm(request, true, true);
+            ASSERT_COLUMNS_EQ_R(off.result, on.result);
+            for (const auto & [id, record] : byPlan(on.records))
+                EXPECT_NE(record->getValue<String>("engine"), "native") << id;
+        }
+    };
+    check.operator()<Decimal32>(5, 9);
+    check.operator()<Decimal64>(12, 18);
+    check.operator()<Decimal128>(30, 38);
+}
+CATCH
 
 TEST_F(TiForthRouteReceiptTest, AutoAggregationFeedsFinalCount)
 {
@@ -1755,6 +1879,13 @@ try
 
         const auto rows = coefficients.size();
         const bool wide = carrier == BoundFlashDecimal256;
+        // A block can have no row.
+        auto none = std::make_unique<TiForthBound::NativePage>();
+        none->block = Block{{type->createColumn(), type, "d"}};
+        const auto empty = none->describe({"d"});
+        EXPECT_EQ(empty.rows, 0U);
+        if (wide)
+            empty.columns[0].coefficients(empty.columns[0].values, 0, 0, nullptr);
         ASSERT_EQ(array.coefficients != nullptr, wide);
         std::vector<Int128> words(rows * 2);
         if (wide)

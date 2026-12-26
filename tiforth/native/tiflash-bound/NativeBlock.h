@@ -96,8 +96,22 @@ struct NativePage
         BoundaryLane * lane = nullptr)
     {
         const auto n = block.rows();
-        for (const auto & name : wanted)
+        const auto hashed = [&](size_t slot) {
+            return hash && std::find(prehashed.begin(), prehashed.end(), slot) != prehashed.end();
+        };
+        for (size_t slot = 0; slot < wanted.size(); ++slot)
         {
+            const auto & name = wanted[slot];
+            const bool prehash = hashed(slot);
+            // Slots that read a column under different collations share its buffers.
+            size_t same = 0;
+            while (same < slot && (wanted[same] != name || hashed(same) != prehash))
+                ++same;
+            if (same < slot)
+            {
+                arrays.push_back(arrays[same]);
+                continue;
+            }
             const auto & f = block.getByName(name);
             auto converted = f.column->convertToFullColumnIfConst();
             // A constant expanded for the bridge is host staging.
@@ -116,8 +130,6 @@ struct NativePage
                 // produces the compatible Arrow Binary offsets/payload once per input.
                 copy.offsets.reserve(n + 1);
                 copy.offsets.push_back(0);
-                const bool prehash = hash
-                    && std::find(prehashed.begin(), prehashed.end(), arrays.size()) != prehashed.end();
                 for (size_t i = 0; i < n; ++i)
                 {
                     const auto bytes = col.getDataAt(i);
