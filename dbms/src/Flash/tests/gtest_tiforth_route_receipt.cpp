@@ -1382,6 +1382,73 @@ TEST_F(TiForthRouteReceiptTest, ProjectionFeedsBlockingCountWithoutAnIntermediat
     }
 }
 
+// SELECT COUNT(u) FROM (SELECT JSON_UNQUOTE(s) u FROM t). The Projection runs as
+// the aggregate's input, and COUNT reads no value of it. Its error still fails the
+// statement with Go's code and text, which is 1105 where Go gives no code.
+TEST_F(TiForthRouteReceiptTest, AnErrorInFrontOfABlockingCountKeepsItsCode)
+try
+{
+    enablePipeline(true);
+    const UInt64 was_enabled = context.context->getSettingsRef().tiforth_enabled;
+    const UInt64 was_receipt = context.context->getSettingsRef().tiforth_route_receipt;
+    SCOPE_EXIT({
+        context.context->setSetting("tiforth_enabled", Field(was_enabled));
+        context.context->setSetting("tiforth_route_receipt", Field(was_receipt));
+    });
+    const auto unquoted = [&](const String & table, const String & value) {
+        context.addMockTable(
+            {"test_db", table},
+            {{"s", TiDB::TP::TypeString}},
+            {toNullableVec<String>("s", {R"("a")", {}, value})});
+        const auto request = likeTiDB(
+            context.scan("test_db", table).project({col("s")}).aggregation({Count(col("s"))}, {}).build(context));
+        auto & projection
+            = *request->mutable_root_executor()->mutable_aggregation()->mutable_child()->mutable_projection();
+        auto argument = projection.exprs(0);
+        argument.mutable_field_type()->set_collate(-TiDB::ITiDBCollator::UTF8MB4_BIN);
+        tipb::Expr call;
+        call.set_tp(tipb::ExprType::ScalarFunc);
+        call.set_sig(tipb::ScalarFuncSig::JsonUnquoteSig);
+        *call.mutable_field_type() = argument.field_type();
+        *call.add_children() = argument;
+        *projection.mutable_exprs(0) = call;
+        return request;
+    };
+    const auto valid = unquoted("unquoted", "b");
+    const auto trailing = unquoted("unquoted_trailing", R"("a"b")");
+    const auto surrogate = unquoted("unquoted_surrogate", R"("\ud800")");
+    const auto expect_error = [&](const auto & request, size_t lanes, int code, const String & text) {
+        try
+        {
+            runArm(request, true, true, lanes);
+            ADD_FAILURE() << "expected " << text;
+        }
+        catch (const DB::Exception & error)
+        {
+            EXPECT_EQ(error.code(), code);
+            EXPECT_EQ(error.message(), text);
+        }
+    };
+    for (const size_t lanes : {1, 4})
+    {
+        SCOPED_TRACE(lanes);
+        const auto selected = runArm(valid, true, true, lanes);
+        ASSERT_COLUMNS_EQ_UR(runArm(valid, false, true, lanes).result, selected.result);
+        const auto & aggregate = valid->root_executor();
+        const auto routes = byPlan(selected.records);
+        const auto & projection = aggregate.aggregation().child().executor_id();
+        ASSERT_TRUE(routes.contains(projection));
+        EXPECT_EQ(routes.at(projection)->getValue<String>("folded_into"), aggregate.executor_id());
+        expect_error(
+            trailing,
+            lanes,
+            3140,
+            "Invalid JSON text: The document root must not be followed by other values.");
+        expect_error(surrogate, lanes, 1105, "Invalid unicode: d800");
+    }
+}
+CATCH
+
 TEST_F(TiForthRouteReceiptTest, ProjectionFeedsDecimalSumWithoutAnIntermediateBlock)
 {
     enablePipeline(true);
