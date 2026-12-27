@@ -1,6 +1,7 @@
 #pragma once
 
 #include "../projection/tiflash/ProjectionBridge.h"
+#include "../tiflash-spill/SpillBridge.h"
 #include "../tiflash/Barriers.h"
 
 #include <cstddef>
@@ -217,6 +218,19 @@ struct BoundFlashChunks
     size_t bytes; // held memory, without the buffers a BoundFlashPage lends
     void (*release)(const void *);
 };
+// Where TiFlash writes the bytes of rows for a temporary file, in order. `write` is
+// false if TiForth does not take them.
+struct BoundFlashOutputBytes
+{
+    void * state;
+    bool (*write)(void *, const uint8_t *, size_t bytes);
+};
+// The same bytes again. `read` is false if there are not as many.
+struct BoundFlashInputBytes
+{
+    void * state;
+    bool (*read)(void *, uint8_t *, size_t bytes);
+};
 // What TiForth calls for the chunks of one source, from any lane at any time.
 struct BoundFlashSource
 {
@@ -230,6 +244,12 @@ struct BoundFlashSource
     // and copies no value; its `bytes` are without those of the parts.
     int (*list)(const void * columns, const void * const * parts, size_t count, BoundFlashChunks *, BoundFlashMessage);
     int (*gather)(const void * columns, BoundFlashHostRows, BoundFlashChunks *, BoundFlashMessage);
+    // Rows that a join puts into a temporary file: how many bytes `encode` writes
+    // for them, those bytes, and the rows again as one chunk. The bytes are read by
+    // the process that wrote them.
+    int (*encoded_size)(const void * columns, BoundFlashHostRows, size_t * bytes, BoundFlashMessage);
+    int (*encode)(const void * columns, BoundFlashHostRows, BoundFlashOutputBytes, BoundFlashMessage);
+    int (*decode)(const void * columns, size_t rows, BoundFlashInputBytes, BoundFlashChunks *, BoundFlashMessage);
 };
 // A source for every run and join that has its columns. The host keeps it until
 // the last of them started. The columns live as long as any of them.
@@ -380,16 +400,36 @@ struct BoundFlashJoinPage
     const BoundFlashColumns * const * sources;
     size_t source_count;
 };
+// Where a join puts the partitions of its inputs that it does not keep in memory.
+struct BoundFlashJoinSpill
+{
+    FlashSpillFiles files;
+    // How much of the build input stays in memory.
+    size_t target_build_bytes;
+    // While the build goes on, the lanes ask with the bytes that they hold together
+    // how many of them may stay. Several lanes ask at the same time. `build`
+    // outlives the join and the runs.
+    void * build;
+    size_t (*allowed_build_bytes)(void * build, size_t held);
+    // Of a page in the files.
+    size_t max_page_rows;
+    // How often a partition is divided again that is still too large.
+    uint8_t max_restore_rounds;
+};
+static_assert(sizeof(FlashSpillFiles) == 80);
+static_assert(sizeof(BoundFlashJoinSpill) == 120);
 // One join of a query. A run builds it, and then another one probes it. All of
-// the description is borrowed for the call. A page that the join hands on has the
-// sources of the probe side and then those of the build side, or those of the one
-// side that it returns, and up to `page_rows` rows. Null with origin
-// "tiforth_catalog_decline" for a join that TiForth does not run.
+// the description is borrowed for the call, but the files transfer regardless of
+// outcome. A page that the join hands on has the sources of the probe side and then
+// those of the build side, or those of the one side that it returns, and up to
+// `page_rows` rows. A join without a `spill` keeps its build input in memory. Null
+// with origin "tiforth_catalog_decline" for a join that TiForth does not run.
 BoundFlashJoinRun * tiflash_make_join(
     const BoundFlashJoin *,
     const BoundFlashJoinPage * left,
     const BoundFlashJoinPage * right,
     size_t page_rows,
+    const BoundFlashJoinSpill *,
     BoundFlashMessage);
 void tiflash_drop_join(BoundFlashJoinRun *);
 struct BoundFlashRun;
@@ -412,19 +452,26 @@ BoundFlashRun * tiflash_start_expression_fragment(
 // A call writes at most one page of output. Returns 0 when the lane is ready for
 // the next page of input, 1 for a new error, 2 when a sibling has already failed,
 // 3 when the call wrote a page and the lane must be resumed before the next push,
-// 4 when it must be resumed once a barrier has let it go on.
+// 4 when it must be resumed once a barrier has let it go on, 5 or 6 when it must be
+// resumed after tiflash_run_io, which reads or writes temporary files.
 inline constexpr int bound_flash_cancelled = 2;
 inline constexpr int bound_flash_more = 3;
 inline constexpr int bound_flash_waiting = 4;
+inline constexpr int bound_flash_reads = 5;
+inline constexpr int bound_flash_writes = 6;
 int tiflash_push_plan(
     const BoundFlashRun *,
     size_t task,
     const BoundFlashPage *,
     const BoundFlashChunks *,
     BoundFlashMessage);
-// Continue after bound_flash_more or bound_flash_waiting, with the same results as
+// Continue after bound_flash_more and the results above it, with the same results as
 // a push. The last call may write no page.
 int tiflash_resume_plan(const BoundFlashRun *, size_t task, BoundFlashMessage);
+// The disk work of the lane after bound_flash_reads or bound_flash_writes, once, on a
+// thread that may wait for it. The next resume reports its failure. Returns 0, or 1
+// if there is no work.
+int tiflash_run_io(const BoundFlashRun *, size_t task, BoundFlashMessage);
 // A LIMIT of the run has all its rows. Signal EOF on each lane without
 // offering another page.
 bool tiflash_limit_satisfied(const BoundFlashRun *);

@@ -408,9 +408,12 @@ pub unsafe extern "C" fn tiflash_make_join(
     left: &join::NativePage<'_>,
     right: &join::NativePage<'_>,
     page_rows: usize,
+    spill: *const join::NativeSpill,
     msg: Message,
 ) -> *mut Arc<join::Join> {
-    msg.run(|| unsafe { join::Join::new(join, [left, right], page_rows) })
+    // The host transfers the files whatever comes of the join.
+    let spill = (!spill.is_null()).then(|| unsafe { ptr::read(spill) });
+    msg.run(|| unsafe { join::Join::new(join, [left, right], page_rows, spill) })
         .map_or(ptr::null_mut(), |join| {
             Box::into_raw(Box::new(Arc::new(join)))
         })
@@ -496,6 +499,15 @@ pub unsafe extern "C" fn tiflash_resume_plan(
             .resume(task)
     })
     .map_or(1, |status| status as i32)
+}
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tiflash_run_io(p: *const stream::Run, task: usize, msg: Message) -> i32 {
+    msg.run(|| {
+        unsafe { p.as_ref() }
+            .ok_or_else(|| Failure::transport_text("missing TiFlash expression run".into()))?
+            .run_io(task)
+    })
+    .map_or(1, |()| 0)
 }
 #[unsafe(no_mangle)]
 pub extern "C" fn tiflash_limit_satisfied(run: &stream::Run) -> bool {

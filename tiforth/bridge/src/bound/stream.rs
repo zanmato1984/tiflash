@@ -12,6 +12,7 @@ use crate::boundary::Boundary;
 #[cfg(test)]
 use crate::host_rows::testing;
 use crate::host_rows::{PageRows, Rows, Sources};
+use crate::spill::job::{self, Direction, Job};
 use crate::stages::{HostBarriers, Stages, Turn};
 use arrow_schema::{ArrowError, DataType, Field, FieldRef, Schema, SchemaRef};
 use broken_pipeline::{
@@ -180,6 +181,8 @@ struct Lane {
     /// The pipes BP still has to resume for this lane, upstream first. BP
     /// resumes the last one next.
     pending: Mutex<Vec<Pending>>,
+    /// What the lane waits for on an I/O thread before its next step.
+    job: Mutex<Option<Job>>,
 }
 
 /// A pipe that BP calls again without another batch.
@@ -204,6 +207,7 @@ impl From<HostLane> for Lane {
             written: AtomicBool::new(false),
             more: AtomicBool::new(false),
             pending: Mutex::default(),
+            job: Mutex::default(),
         }
     }
 }
@@ -572,10 +576,14 @@ impl PipeOperator<TiForthTypes> for Pipe {
             }
         };
         let out = (self.place).finish(lane, since, self.inner.pipe(ctx, tid, input))?;
-        // A join gives the lane back after many pairs, with or without a page.
+        // A join gives the lane back after many pairs, with or without a page,
+        // and to wait for its temporary files.
         if matches!(
             out,
-            OpOutput::SourcePipeHasMore(_) | OpOutput::PipeYield | OpOutput::PipeYieldBack
+            OpOutput::SourcePipeHasMore(_)
+                | OpOutput::PipeYield
+                | OpOutput::PipeYieldBack
+                | OpOutput::Blocked(_)
         ) {
             // An operator that fails on an earlier row settles its input's
             // error. Until then the output forwards that error.
@@ -752,6 +760,18 @@ pub(super) enum PushStatus {
     More = 3,
     /// The host's barrier has the lane, and the host resumes it from there.
     Waiting = 4,
+    /// The host runs the lane's job on an I/O thread, and then resumes it.
+    Reads = 5,
+    Writes = 6,
+}
+
+impl From<Direction> for PushStatus {
+    fn from(direction: Direction) -> Self {
+        match direction {
+            Direction::Reads => Self::Reads,
+            Direction::Writes => Self::Writes,
+        }
+    }
 }
 
 /// A LIMIT and its position in the fragment, counted from the source.
@@ -1180,8 +1200,10 @@ impl Run {
             .collect();
         let run = Self {
             lanes,
-            // Each join can have rows left when the lanes have ended its input.
-            most_stages: 1 + probed.len() + sink.frontend().len(),
+            // Each join can have rows left when the lanes have ended its input:
+            // those without a partner, and those in its temporary files, which
+            // it seals first.
+            most_stages: 1 + 2 * probed.len() + sink.frontend().len(),
             chain: Mutex::new(Some(Chain { links, sink })),
             stages: OnceLock::new(),
             barriers,
@@ -1332,7 +1354,10 @@ impl Run {
         input: Option<(arrays::Page, HostPage)>,
     ) -> Result<(), Failure> {
         let mut status = self.offer(task, input)?;
-        while status == PushStatus::More {
+        while status != PushStatus::Complete {
+            if matches!(status, PushStatus::Reads | PushStatus::Writes) {
+                std::thread::scope(|scope| scope.spawn(|| self.run_io(task)).join()).unwrap()?;
+            }
             status = self.resume(task)?;
         }
         Ok(())
@@ -1348,11 +1373,20 @@ impl Run {
             return Ok(PushStatus::Complete);
         }
         let status = lane.enter(|| call(lane))?;
-        lane.more.store(
-            matches!(status, PushStatus::More | PushStatus::Waiting),
-            Ordering::Relaxed,
-        );
+        let more = !matches!(status, PushStatus::Complete | PushStatus::Cancelled);
+        lane.more.store(more, Ordering::Relaxed);
         Ok(status)
+    }
+
+    /// Run the job of a lane after [`PushStatus::Reads`] or
+    /// [`PushStatus::Writes`], on a thread that may wait for the disk. What
+    /// became of it, the lane finds when it is resumed.
+    pub(super) fn run_io(&self, task: usize) -> Result<(), Failure> {
+        let lane = self.lanes.lane(task).map_err(Failure::transport)?;
+        let job = lane.job.lock().unwrap().take();
+        let job = job.ok_or_else(|| Failure::protocol("a TiFlash lane without a storage job"))?;
+        lane.enter(|| job.run());
+        Ok(())
     }
 
     /// Run the lane until the host has a page or the lane needs input. One BP
@@ -1364,7 +1398,14 @@ impl Run {
             return Ok(PushStatus::Cancelled);
         };
         loop {
-            match stages.step(task).map_err(Failure::run)? {
+            if let Some(job) = &*lane.job.lock().unwrap() {
+                return Ok(job.direction.into());
+            }
+            // A step can start a job and still hand on a page or finish.
+            let (turn, job) = job::step(|| stages.step(task));
+            let waits = job.is_some();
+            *lane.job.lock().unwrap() = job;
+            match turn.map_err(Failure::run)? {
                 Turn::Finished if eof => return Ok(PushStatus::Complete),
                 Turn::Ran if !eof && lane.is_done() => {
                     if lane.written.load(Ordering::Relaxed)
@@ -1381,6 +1422,7 @@ impl Run {
                     return Ok(PushStatus::More);
                 }
                 Turn::Ran => {}
+                Turn::Blocked if waits => {}
                 Turn::Waits => return Ok(PushStatus::Waiting),
                 Turn::Cancelled => return Ok(PushStatus::Cancelled),
                 turn => {

@@ -21,6 +21,7 @@
 
 #include <ext/scope_guard.h>
 #include <functional>
+#include <string_view>
 
 #include "../../../../tiforth/native/tiflash-bound/Gather.h"
 
@@ -392,6 +393,109 @@ try
     ASSERT_EQ(source.gather(source.columns, {list.chunks, &outside, 1, nullptr, nullptr, 1}, &refused, message), 1);
     ASSERT_EQ(refused.chunks, nullptr);
     ASSERT_FALSE(error.empty());
+}
+CATCH
+
+// Rows that a join put into a temporary file and reads again.
+TEST_F(TiForthGatherTest, RowsComeBackFromTheirBytes)
+try
+{
+    String error;
+    const BoundFlashMessage message{
+        &error,
+        [](void * state, uint16_t, const char *, const char *, const char * text, size_t size) {
+            static_cast<String *>(state)->assign(text, size);
+        }};
+    const std::vector<MakeColumn> makes{
+        numbers<UInt8>(),
+        numbers<Int16>(),
+        numbers<Float32>(),
+        decimals<Decimal128>(30, 1),
+        decimals<Decimal256>(60, 1),
+        strings,
+        vectors,
+        constants};
+    for (size_t make = 0; make < makes.size(); ++make)
+    {
+        for (const bool nullable : {false, true})
+        {
+            SCOPED_TRACE(fmt::format("column {}, nullable: {}", make, nullable));
+            const auto blocks = makeBlocks(makes[make], nullable ? 0b010 : 0);
+            const auto header = makeHeader(blocks[0], nullable);
+            const auto source = TiForthBound::makeSource(typesOf(header), nullable);
+            const auto list = makeList(header, blocks);
+            const auto one = makeChunk(header, blocks[1]);
+
+            std::vector<HostRun> runs{{2, 40, 2}, {0, 0, 40}, {1, 7, 1}};
+            std::vector<Location> run_rows{{2, 40}, {2, 41}};
+            for (UInt32 i = 0; i < 40; ++i)
+                run_rows.emplace_back(0, i);
+            run_rows.emplace_back(1, 7);
+            if (nullable)
+            {
+                runs.push_back({NO_CHUNK, 0, 3});
+                run_rows.insert(run_rows.end(), 3, {NO_CHUNK, NO_ROW});
+            }
+            const HostRun whole{0, 0, 41};
+            std::vector<Location> whole_rows;
+            for (UInt32 i = 0; i < 41; ++i)
+                whole_rows.emplace_back(1, i);
+            const std::vector<std::pair<BoundFlashHostRows, std::vector<Location>>> cases{
+                {{list.get(), runs.data(), runs.size(), nullptr, nullptr, run_rows.size()}, run_rows},
+                {{one.get(), &whole, 1, nullptr, nullptr, whole_rows.size()}, whole_rows},
+                {{one.get(), nullptr, 0, nullptr, nullptr, 0}, {}}};
+            for (const auto & [rows, locations] : cases)
+            {
+                size_t size = 0;
+                ASSERT_EQ(source.encoded_size(source.columns, rows, &size, message), 0) << error;
+                String bytes;
+                const BoundFlashOutputBytes output{&bytes, [](void * state, const uint8_t * from, size_t count) {
+                                                       static_cast<String *>(state)->append(
+                                                           reinterpret_cast<const char *>(from),
+                                                           count);
+                                                       return true;
+                                                   }};
+                ASSERT_EQ(source.encode(source.columns, rows, output, message), 0) << error;
+                ASSERT_EQ(bytes.size(), size);
+
+                std::string_view left = bytes;
+                const BoundFlashInputBytes input{&left, [](void * state, uint8_t * to, size_t count) {
+                                                     auto & rest = *static_cast<std::string_view *>(state);
+                                                     if (count > rest.size())
+                                                         return false;
+                                                     memcpy(to, rest.data(), count);
+                                                     rest.remove_prefix(count);
+                                                     return true;
+                                                 }};
+                BoundFlashChunks restored{};
+                ASSERT_EQ(source.decode(source.columns, locations.size(), input, &restored, message), 0) << error;
+                SCOPE_EXIT({ restored.release(restored.chunks); });
+                ASSERT_TRUE(left.empty());
+                const HostRun all{0, 0, static_cast<UInt32>(locations.size())};
+                ASSERT_BLOCK_EQ(
+                    expect(header, blocks, locations),
+                    page(header, static_cast<const HostChunks *>(restored.chunks)->gather(std::span(&all, 1))));
+                if (locations.empty())
+                    continue;
+
+                ASSERT_GT(restored.bytes, 0);
+                left = std::string_view(bytes).substr(0, size - 1);
+                error.clear();
+                BoundFlashChunks none{};
+                ASSERT_EQ(source.decode(source.columns, locations.size(), input, &none, message), 1);
+                ASSERT_EQ(none.chunks, nullptr);
+                ASSERT_FALSE(error.empty());
+                const auto refuse = [](void *, const uint8_t *, size_t) {
+                    return false;
+                };
+                const BoundFlashOutputBytes full{nullptr, refuse};
+                error.clear();
+                ASSERT_EQ(source.encode(source.columns, rows, full, message), 1);
+                ASSERT_FALSE(error.empty());
+            }
+            source.drop(source.columns);
+        }
+    }
 }
 CATCH
 

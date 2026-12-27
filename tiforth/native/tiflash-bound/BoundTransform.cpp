@@ -90,6 +90,8 @@ struct SharedRun
     bool split_oversized_input;
     // Nobody waits for the blocks of the source.
     bool local_source;
+    // The joins that the lanes build or probe.
+    std::vector<JoinRunPtr> joins;
     size_t stages = 0;
     // They outlive the run.
     TiForthBridge::Barriers barriers;
@@ -122,6 +124,8 @@ public:
         Page, // `receive` has got a page
         NeedsInput,
         Waits, // at a barrier, for other lanes
+        Reads, // from temporary files, in `runIO`
+        Writes, // to them
         Ended, // TiForth has the end of the input and owes no page
         Cancelled,
     };
@@ -203,13 +207,20 @@ protected:
                 return Turn::NeedsInput;
             if (!succeeded(rc))
                 return Turn::Cancelled;
-            owed = rc == bound_flash_more || rc == bound_flash_waiting;
+            owed = rc >= bound_flash_more;
             if (written)
                 return Turn::Page;
             if (rc == bound_flash_waiting)
                 return Turn::Waits;
+            if (rc == bound_flash_reads)
+                return Turn::Reads;
+            if (rc == bound_flash_writes)
+                return Turn::Writes;
         }
     }
+    // The work that the lane waits for after Reads or Writes. The next `advance` has
+    // its outcome.
+    void runIO() { failure.check(tiflash_run_io(shared->run.get(), number, failure.receiver()) == 0); }
 
     enum class Took
     {
@@ -310,12 +321,17 @@ private:
 
     bool succeeded(int rc)
     {
-        if (account->failure)
-            std::rethrow_exception(account->failure);
         if (callback_error)
             std::rethrow_exception(callback_error);
+        // A join that is refused memory can go on with temporary files.
+        const auto refused = std::exchange(account->failure, nullptr);
         if (rc == 1)
         {
+            for (const auto & join : shared->joins)
+                if (join->files)
+                    join->files->rethrowFailure();
+            if (refused)
+                std::rethrow_exception(refused);
             audit.recordFailure(failure);
             failure.check(false);
         }
@@ -451,6 +467,12 @@ public:
         block = {};
         return output(block);
     }
+    OperatorStatus executeIOImpl() override
+    {
+        runIO();
+        // The pipeline goes on with `tryOutput`.
+        return OperatorStatus::HAS_OUTPUT;
+    }
 
 private:
     OperatorStatus output(Block & block)
@@ -466,6 +488,10 @@ private:
             return OperatorStatus::NEED_INPUT;
         case Turn::Waits:
             return OperatorStatus::WAIT_FOR_NOTIFY;
+        case Turn::Reads:
+            return OperatorStatus::IO_IN;
+        case Turn::Writes:
+            return OperatorStatus::IO_OUT;
         case Turn::Cancelled:
             return OperatorStatus::CANCELLED;
         }
@@ -637,6 +663,12 @@ public:
         take(std::move(block));
         return built();
     }
+    OperatorStatus executeIOImpl() override
+    {
+        runIO();
+        // The pipeline goes on with `prepare`.
+        return OperatorStatus::NEED_INPUT;
+    }
 
 private:
     OperatorStatus built()
@@ -652,6 +684,10 @@ private:
             return OperatorStatus::NEED_INPUT;
         case Turn::Waits:
             return OperatorStatus::WAIT_FOR_NOTIFY;
+        case Turn::Reads:
+            return OperatorStatus::IO_IN;
+        case Turn::Writes:
+            return OperatorStatus::IO_OUT;
         case Turn::Cancelled:
             return OperatorStatus::CANCELLED;
         }
@@ -665,7 +701,7 @@ private:
 // The join that takes the pages of a run, and the keys that its operators read.
 struct BuildTarget
 {
-    const BoundFlashJoinRun * join;
+    JoinRunPtr join;
     std::vector<size_t> keys;
 };
 
@@ -691,6 +727,11 @@ auto start(
     shared->host = plan.host;
     shared->split_oversized_input = plan.split_oversized_input;
     shared->local_source = !plan.fragment.source()->subtreeContainsExchangeReceiver();
+    for (const auto & join : plan.joins)
+        if (join)
+            shared->joins.push_back(join);
+    if (build)
+        shared->joins.push_back(build->join);
 
     const auto receipt = fragmentBoundaryReceipt(ctx, executor_id, req);
     std::vector<decltype(make(shared, FoldedProfile(0), size_t(0)))> operators;
@@ -706,7 +747,7 @@ auto start(
 
     auto pipes = fragmentPipes(plan.fragment, columns);
     for (size_t pipe = 0; pipe < pipes.size(); ++pipe)
-        pipes[pipe].join = plan.joins[pipe].get();
+        pipes[pipe].join = plan.joins[pipe] ? plan.joins[pipe]->run.get() : nullptr;
     const auto sources = handles(*plan.host, columns.sources);
     std::vector<BoundFlashLane> lanes;
     lanes.reserve(concurrency);
@@ -731,7 +772,7 @@ auto start(
          exports.size(),
          sources.data(),
          sources.size(),
-         build ? build->join : nullptr,
+         build ? build->join->run.get() : nullptr,
          build ? columns.exports.data() : nullptr,
          build ? columns.exports.size() : 0},
         shared->barriers.exports(),
@@ -770,6 +811,7 @@ std::variant<JoinRunPtr, ProgramDecline> makeJoin(
     const JoinColumns & columns,
     const HostSources & host,
     size_t page_rows,
+    const std::optional<JoinSpill> & spill,
     Observation & audit)
 {
     std::array<std::vector<const BoundFlashColumns *>, 2> sources;
@@ -799,9 +841,34 @@ std::variant<JoinRunPtr, ProgramDecline> makeJoin(
         .output = columns.output.data(),
         .output_count = columns.output.size(),
     };
+    std::optional<BoundFlashJoinSpill> files;
+    if (spill)
+        files = {
+            .files = TiForthSpill::bridge(spill->files),
+            .target_build_bytes = spill->target_build_bytes,
+            .build = spill->context.get(),
+            .allowed_build_bytes = [](void * build, size_t held) noexcept {
+                return static_cast<TiForthSpill::JoinSpillContext *>(build)->allowed(held);
+            },
+            .max_page_rows = spill->max_page_rows,
+            // Each round divides a partition by 32. What is too large after so many
+            // has too many rows of one key, and then no round makes it smaller.
+            .max_restore_rounds = 4,
+        };
     Failure failure;
-    if (auto * made = tiflash_make_join(&stated, &pages[0], &pages[1], page_rows, failure.receiver()))
-        return JoinRunPtr(made, tiflash_drop_join);
+    auto * made = tiflash_make_join(
+        &stated,
+        &pages[0],
+        &pages[1],
+        page_rows,
+        files ? &*files : nullptr,
+        failure.receiver());
+    if (made)
+        return std::make_shared<const JoinRun>(JoinRun{
+            .run = {made, tiflash_drop_join},
+            .files = spill ? spill->files : nullptr,
+            .context = spill ? spill->context : nullptr,
+        });
     if (failure.origin != "tiforth_catalog_decline")
     {
         audit.recordFailure(failure);
@@ -862,7 +929,7 @@ void installBuild(
 {
     if (!group.concurrency())
         return;
-    BuildTarget build{.join = target.get(), .keys = {}};
+    BuildTarget build{.join = target, .keys = {}};
     for (const auto & filter : join.key_filters)
     {
         const auto & key = placed.keys[filter.key];

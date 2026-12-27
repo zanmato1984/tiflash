@@ -149,6 +149,94 @@ fn handle(chunks: &HostChunks) -> Option<*const c_void> {
 type List =
     unsafe extern "C" fn(*const c_void, *const *const c_void, usize, *mut Chunks, Message) -> i32;
 type Gather = unsafe extern "C" fn(*const c_void, Rows, *mut Chunks, Message) -> i32;
+type EncodedSize = unsafe extern "C" fn(*const c_void, Rows, *mut usize, Message) -> i32;
+type Encode = unsafe extern "C" fn(*const c_void, Rows, Output, Message) -> i32;
+type Decode = unsafe extern "C" fn(*const c_void, usize, Input, *mut Chunks, Message) -> i32;
+
+/// `BoundFlashOutputBytes`: takes the bytes that TiFlash writes, in order. False
+/// if they did not fit.
+#[repr(C)]
+pub struct Output {
+    state: *mut c_void,
+    write: unsafe extern "C" fn(*mut c_void, *const u8, usize) -> bool,
+}
+
+/// `BoundFlashInputBytes`: fills TiFlash's buffer with the next bytes. False if
+/// there are not as many.
+#[repr(C)]
+pub struct Input {
+    state: *mut c_void,
+    read: unsafe extern "C" fn(*mut c_void, *mut u8, usize) -> bool,
+}
+
+/// A stream for one call of TiFlash, and why it ended early.
+struct Stream<T> {
+    inner: T,
+    failure: Option<io::Error>,
+}
+
+impl<T> Stream<T> {
+    fn new(inner: T) -> Self {
+        Self {
+            inner,
+            failure: None,
+        }
+    }
+
+    /// Whether `result` is no failure, which TiFlash then does not know.
+    fn passed(&mut self, result: io::Result<()>) -> bool {
+        self.failure = result.err();
+        self.failure.is_none()
+    }
+
+    /// The outcome of the call: the stream's own failure ahead of TiFlash's.
+    fn finish<R>(self, called: Result<R, HostError>) -> Result<R, HostError> {
+        self.failure.map_or(called, |failure| Err(failure.into()))
+    }
+}
+
+type Sink<'a> = Stream<&'a mut dyn FnMut(&[u8]) -> io::Result<()>>;
+type Bytes<'a> = Stream<&'a mut dyn Read>;
+
+impl Sink<'_> {
+    fn output(&mut self) -> Output {
+        unsafe extern "C" fn write(state: *mut c_void, bytes: *const u8, size: usize) -> bool {
+            let sink = unsafe { &mut *state.cast::<Sink<'_>>() };
+            let bytes = match size {
+                0 => &[],
+                _ => unsafe { std::slice::from_raw_parts(bytes, size) },
+            };
+            let result = (sink.inner)(bytes);
+            sink.passed(result)
+        }
+        Output {
+            state: ptr::from_mut(self).cast(),
+            write,
+        }
+    }
+}
+
+impl Bytes<'_> {
+    fn input(&mut self) -> Input {
+        unsafe extern "C" fn read(state: *mut c_void, bytes: *mut u8, size: usize) -> bool {
+            let source = unsafe { &mut *state.cast::<Bytes<'_>>() };
+            let bytes = match size {
+                0 => &mut [],
+                _ => {
+                    // TiFlash's buffer is new and may hold anything.
+                    unsafe { bytes.write_bytes(0, size) };
+                    unsafe { std::slice::from_raw_parts_mut(bytes, size) }
+                }
+            };
+            let result = source.inner.read_exact(bytes);
+            source.passed(result)
+        }
+        Input {
+            state: ptr::from_mut(self).cast(),
+            read,
+        }
+    }
+}
 
 /// `BoundFlashSource`: the host columns that always take the same rows, and
 /// what TiFlash does with chunks of them.
@@ -159,6 +247,9 @@ pub struct Source {
     drop: unsafe extern "C" fn(*mut c_void),
     list: List,
     gather: Gather,
+    encoded_size: EncodedSize,
+    encode: Encode,
+    decode: Decode,
 }
 // TiFlash lets every lane call a source at any time.
 unsafe impl Send for Source {}
@@ -174,9 +265,14 @@ impl Source {
     /// The chunks that a call of TiFlash gives.
     fn receive(&self, call: impl FnOnce(*mut Chunks, Message) -> i32) -> Result<Chunks, HostError> {
         let mut chunks = Chunks::NONE;
+        self.call(|message| call(&mut chunks, message))?;
+        Ok(chunks)
+    }
+
+    fn call(&self, call: impl FnOnce(Message) -> i32) -> Result<(), HostError> {
         let mut failure = None;
-        match call(&mut chunks, Message::receiver(&mut failure)) {
-            0 => Ok(chunks),
+        match call(Message::receiver(&mut failure)) {
+            0 => Ok(()),
             2 => Err(HostError::Denied),
             _ => {
                 let failure = failure
@@ -203,9 +299,7 @@ impl HostColumns for Source {
     }
 
     fn gather(&self, rows: &HostRows) -> Result<HostChunks, HostError> {
-        let count = u32::try_from(rows.len()).map_err(|_| {
-            ArrowError::from(Failure::protocol("too many rows for one TiFlash chunk"))
-        })?;
+        let count = chunk_rows(rows.len())?;
         let page = PageRows::new(std::slice::from_ref(rows));
         self.receive(|out, message| unsafe {
             (self.gather)(self.columns, page.rows[0], out, message)
@@ -213,29 +307,41 @@ impl HostColumns for Source {
         .map(|chunks| chunks.into_one(count))
     }
 
-    fn encoded_len(&self, _: &HostRows) -> Result<usize, HostError> {
-        Err(no_temporary_file())
+    fn encoded_len(&self, rows: &HostRows) -> Result<usize, HostError> {
+        let page = PageRows::new(std::slice::from_ref(rows));
+        let mut bytes = 0;
+        self.call(|message| unsafe {
+            (self.encoded_size)(self.columns, page.rows[0], &mut bytes, message)
+        })?;
+        Ok(bytes)
     }
 
     fn encode(
         &self,
-        _: &HostRows,
-        _: &mut dyn FnMut(&[u8]) -> io::Result<()>,
+        rows: &HostRows,
+        output: &mut dyn FnMut(&[u8]) -> io::Result<()>,
     ) -> Result<(), HostError> {
-        Err(no_temporary_file())
+        let page = PageRows::new(std::slice::from_ref(rows));
+        let mut sink = Sink::new(output);
+        let called = self.call(|message| unsafe {
+            (self.encode)(self.columns, page.rows[0], sink.output(), message)
+        });
+        sink.finish(called)
     }
 
-    fn decode(&self, _: usize, _: &mut dyn Read) -> Result<HostChunks, HostError> {
-        Err(no_temporary_file())
+    fn decode(&self, rows: usize, input: &mut dyn Read) -> Result<HostChunks, HostError> {
+        let count = chunk_rows(rows)?;
+        let mut source = Bytes::new(input);
+        let called = self.receive(|out, message| unsafe {
+            (self.decode)(self.columns, rows, source.input(), out, message)
+        });
+        Ok(source.finish(called)?.into_one(count))
     }
 }
 
-/// No operator that spills runs in TiFlash with columns of the host.
-fn no_temporary_file() -> HostError {
-    ArrowError::from(Failure::protocol(
-        "TiFlash writes no host columns to a temporary file",
-    ))
-    .into()
+fn chunk_rows(rows: usize) -> Result<u32, ArrowError> {
+    let count = u32::try_from(rows);
+    count.map_err(|_| Failure::protocol("too many rows for one TiFlash chunk").into())
 }
 
 /// `BoundFlashColumns`: a source as TiFlash holds it, to give it to every
@@ -337,6 +443,9 @@ pub(crate) mod testing {
                 drop: drop_columns,
                 list,
                 gather,
+                encoded_size,
+                encode,
+                decode,
             };
             let sources = nullable.iter().map(source);
             sources.map(|source| Arc::new(source) as _).collect()
@@ -411,6 +520,59 @@ pub(crate) mod testing {
         }
         let bytes = 8 * values.len();
         unsafe { *out = keep(held, vec![values], bytes) };
+        0
+    }
+
+    /// A number and whether it is one.
+    const NUMBER: usize = 9;
+
+    unsafe extern "C" fn encoded_size(
+        _: *const c_void,
+        rows: Rows,
+        out: *mut usize,
+        _: Message,
+    ) -> i32 {
+        unsafe { *out = NUMBER * rows.rows };
+        0
+    }
+
+    unsafe extern "C" fn encode(
+        _: *const c_void,
+        rows: Rows,
+        out: Output,
+        message: Message,
+    ) -> i32 {
+        for value in unsafe { numbers(&rows) } {
+            let mut bytes = [0; NUMBER];
+            bytes[0] = value.is_some().into();
+            bytes[1..].copy_from_slice(&value.unwrap_or(0).to_le_bytes());
+            if !unsafe { (out.write)(out.state, bytes.as_ptr(), bytes.len()) } {
+                message.run(|| Err::<(), _>(Failure::protocol("no room")));
+                return 1;
+            }
+        }
+        0
+    }
+
+    unsafe extern "C" fn decode(
+        columns: *const c_void,
+        rows: usize,
+        input: Input,
+        out: *mut Chunks,
+        message: Message,
+    ) -> i32 {
+        let held = unsafe { &*columns.cast::<Arc<()>>() }.clone();
+        let mut values = Numbers::new();
+        for _ in 0..rows {
+            let mut bytes = [0; NUMBER];
+            if !unsafe { (input.read)(input.state, bytes.as_mut_ptr(), bytes.len()) } {
+                message.run(|| Err::<(), _>(Failure::protocol("too few bytes")));
+                return 1;
+            }
+            let number = i64::from_le_bytes(*bytes.last_chunk().unwrap());
+            values.push((bytes[0] != 0).then_some(number));
+        }
+        unsafe { *out = keep(held, vec![values], 8 * rows) };
         0
     }
 
@@ -515,6 +677,36 @@ mod tests {
             );
         }
         drop((rows, parts, list, columns, first, second, sources));
+        assert_eq!(host.held(), 0);
+    }
+
+    #[test]
+    fn rows_come_back_from_their_bytes() {
+        let host = Host::default();
+        let sources = host.sources(&[true]);
+        let page = host.page(&sources, vec![vec![Some(5), None, Some(-7), Some(9)]]);
+        let columns = page.sources()[0].columns().clone();
+        let rows = page.sources()[0].slice(1, 2);
+        let mut bytes = Vec::new();
+        let mut put = |part: &[u8]| {
+            bytes.extend_from_slice(part);
+            Ok(())
+        };
+        columns.encode(&rows, &mut put).unwrap();
+        assert_eq!(bytes.len(), columns.encoded_len(&rows).unwrap());
+        let chunk = columns.decode(2, &mut bytes.as_slice()).unwrap();
+        let restored = HostRows::whole(columns.clone(), chunk);
+        assert_eq!(read(&[restored]), [vec![None, Some(-7)]]);
+
+        // The reason is the stream's, not TiFlash's.
+        let full = columns.encode(&rows, &mut |_| Err(io::Error::other("the disk is full")));
+        assert!(full.unwrap_err().to_string().contains("the disk is full"));
+        let short = columns.decode(3, &mut bytes.as_slice()).err().unwrap();
+        let HostError::Failed(ArrowError::IoError(_, reason)) = short else {
+            panic!("a short read is not a failure of the stream: {short}");
+        };
+        assert_eq!(reason.kind(), io::ErrorKind::UnexpectedEof);
+        drop((rows, page, columns, sources));
         assert_eq!(host.held(), 0);
     }
 

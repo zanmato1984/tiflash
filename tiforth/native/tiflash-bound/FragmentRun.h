@@ -3,8 +3,11 @@
 #include <Core/ColumnsWithTypeAndName.h>
 
 #include <memory>
+#include <optional>
 #include <vector>
 
+#include "../tiflash-spill/Files.h"
+#include "../tiflash-spill/JoinSpillContext.h"
 #include "BoundPlan.h"
 #include "Fragment.h"
 #include "Gather.h"
@@ -46,13 +49,33 @@ private:
 // By their numbers in the FragmentColumns.
 using HostSources = std::vector<HostColumns>;
 
-using JoinRunPtr = std::shared_ptr<BoundFlashJoinRun>;
+// How a join keeps to a limit on its memory.
+struct JoinSpill
+{
+    TiForthSpill::FilesPtr files;
+    TiForthSpill::JoinSpillContextPtr context;
+    // How much of the build side stays in memory.
+    size_t target_build_bytes;
+    // Of a page in the files.
+    size_t max_page_rows;
+};
+// One join of a query for the runs that build and probe it.
+struct JoinRun
+{
+    std::unique_ptr<BoundFlashJoinRun, decltype(&tiflash_drop_join)> run;
+    // The files have the reason when a run fails that cannot write or read them.
+    // Both are null for a join that keeps its build side in memory.
+    TiForthSpill::FilesPtr files;
+    TiForthSpill::JoinSpillContextPtr context;
+};
+using JoinRunPtr = std::shared_ptr<const JoinRun>;
 // Why a join does not run in TiForth, or the join.
 std::variant<JoinRunPtr, ProgramDecline> makeJoin(
     const Join &,
     const JoinColumns &,
     const HostSources &,
     size_t page_rows,
+    const std::optional<JoinSpill> &,
     Observation &);
 
 // What the lanes of a pipeline run over the blocks of a fragment's source.

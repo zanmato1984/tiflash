@@ -11,8 +11,10 @@ use super::*;
 use crate::arrays;
 use crate::host_rows::{Rows, testing};
 use crate::memory::FlashMemory;
+use crate::spill::files::mock::Disk;
 use crate::stages::{HostBarriers, testing::Threads};
 use std::ffi::c_void;
+use std::sync::atomic::Ordering;
 use tiforth_host_binding::ScalarSig;
 
 type Row = Vec<Option<i64>>;
@@ -121,11 +123,15 @@ fn drive(
 ) -> Option<Failure> {
     let rows = table.columns[0].len();
     let lane = |lane: usize| -> Result<(), Failure> {
-        let finish = |mut status: PushStatus| {
-            while matches!(status, PushStatus::More | PushStatus::Waiting) {
+        let finish = |mut status: PushStatus| -> Result<(), Failure> {
+            loop {
+                match status {
+                    PushStatus::More | PushStatus::Waiting => {}
+                    PushStatus::Reads | PushStatus::Writes => run.run_io(lane)?,
+                    _ => return Ok(()),
+                }
                 status = run.resume(lane)?;
             }
-            Ok::<_, Failure>(())
         };
         for first in (0..rows).step_by(block).skip(lane).step_by(lanes) {
             let taken = first..rows.min(first + block);
@@ -190,10 +196,37 @@ impl Page<'_> {
 }
 
 fn make(native: &NativeJoin, left: &Page<'_>, right: &Page<'_>, page_rows: usize) -> Arc<Join> {
+    make_spilling(native, [left, right], page_rows, None)
+}
+
+fn make_spilling(
+    native: &NativeJoin,
+    [left, right]: [&Page<'_>; 2],
+    page_rows: usize,
+    spill: Option<NativeSpill>,
+) -> Arc<Join> {
     let join = left.stated(|left| {
-        right.stated(|right| unsafe { Join::new(native, [left, right], page_rows) })
+        right.stated(|right| unsafe { Join::new(native, [left, right], page_rows, spill) })
     });
     Arc::new(join.unwrap_or_else(|failure| panic!("{failure:?}")))
+}
+
+/// Keep up to `target_build_bytes` of a build input in memory.
+/// The host allows `allowed` bytes at any time.
+fn spill(disk: &Arc<Disk>, target_build_bytes: usize, allowed: usize) -> NativeSpill {
+    unsafe extern "C" fn same(allowed: *mut c_void, _: usize) -> usize {
+        allowed.addr()
+    }
+    NativeSpill {
+        files: disk.files(0),
+        target_build_bytes,
+        pressure: Pressure {
+            build: std::ptr::without_provenance_mut(allowed),
+            allowed: same,
+        },
+        max_page_rows: 5,
+        max_restore_rounds: 2,
+    }
 }
 
 /// What a join of the columns 0 of both sides returns.
@@ -330,10 +363,21 @@ fn build(join: &Arc<Join>, sources: &Sources, host: &testing::Host, table: &Tabl
     );
 }
 
+/// Of the 45 or 60 rows of a build input, this leaves some in memory.
+const PART: usize = 4000;
+
 /// The run that probes is there before the one that builds, as for a pipeline
 /// with fine grained shuffle.
 #[test]
 fn every_mode_returns_the_rows_of_a_nested_loop() {
+    std::thread::scope(|scope| {
+        for (number, mode) in MODES.into_iter().enumerate() {
+            scope.spawn(move || returns_the_rows_of_a_nested_loop(number as u32, mode));
+        }
+    });
+}
+
+fn returns_the_rows_of_a_nested_loop(number: u32, mode: JoinMode) {
     let less = conditions(&[ScalarSig::LT_INT]);
     let tables = |bits: usize| {
         let rows = |rows, empty: usize| if bits >> 4 == empty { 0 } else { rows };
@@ -341,117 +385,134 @@ fn every_mode_returns_the_rows_of_a_nested_loop() {
         [left, Table::new(rows(45, 2), 11, 2000)]
     };
     let keys = [equal(0, 0)];
-    for (number, mode) in MODES.into_iter().enumerate() {
-        // Both inputs have rows, or the left or the right one has none.
-        for bits in 0..48 {
-            let tables = tables(bits);
-            let set = |bit: usize| bits >> bit & 1 != 0;
-            let case = Case {
-                mode,
-                build_left: set(0),
-                filters: [set(1), set(2)],
-                pair: set(3),
-            };
-            let lanes = [(1, 1), (3, 2)][usize::from(set(0) ^ set(3))];
-            let context = format!("{mode:?} {bits:06b}");
-            let host = testing::Host::default();
-            let sources = [host.sources(&[true]), host.sources(&[true])];
-            let width = |side: usize| 2 + usize::from(case.filters[side]);
-            let returned = case.returned();
-            let marks = matches!(mode, JoinMode::Mark | JoinMode::AntiMark);
-            let output: Vec<_> = [
-                returned[0].then_some(1),
-                returned[1].then_some(width(0) + 1),
-                marks.then_some(NO_COLUMN),
-            ]
+    // Both inputs have rows, or the left or the right one has none. The
+    // build input stays in memory, or none or a part of it does, as the target or
+    // the host wants it.
+    const MAX: usize = usize::MAX;
+    let kept = [None, Some([1, MAX]), Some([PART, MAX]), Some([MAX, PART])];
+    let mut whole = 0;
+    for (bits, kept_bytes) in (0..48).flat_map(|bits| kept.map(|kept| (bits, kept))) {
+        let tables = tables(bits);
+        let set = |bit: usize| bits >> bit & 1 != 0;
+        let case = Case {
+            mode,
+            build_left: set(0),
+            filters: [set(1), set(2)],
+            pair: set(3),
+        };
+        let lanes = [(1, 1), (3, 2)][usize::from(set(0) ^ set(3))];
+        let context = format!("{mode:?} {bits:06b} {kept_bytes:?}");
+        let host = testing::Host::default();
+        let sources = [host.sources(&[true]), host.sources(&[true])];
+        let width = |side: usize| 2 + usize::from(case.filters[side]);
+        let returned = case.returned();
+        let marks = matches!(mode, JoinMode::Mark | JoinMode::AntiMark);
+        let output: Vec<_> = [
+            returned[0].then_some(1),
+            returned[1].then_some(width(0) + 1),
+            marks.then_some(NO_COLUMN),
+        ]
+        .into_iter()
+        .flatten()
+        .collect();
+        let places = [1, width(0) + 1];
+        let flag = |side: usize| if case.filters[side] { 2 } else { NO_COLUMN };
+        let native = NativeJoin {
+            mode: number,
+            build_left: case.build_left,
+            keys: keys.as_ptr(),
+            key_count: 1,
+            left_filter: flag(0),
+            right_filter: flag(1),
+            conditions: if case.pair { &less } else { std::ptr::null() },
+            condition_places: places.as_ptr(),
+            condition_place_count: 2,
+            in_equalities: 0,
+            output: output.as_ptr(),
+            output_count: output.len(),
+        };
+        let pages = [0, 1].map(|side| {
+            let mut page = Page::new(width(side), &sources[side]);
+            if case.filters[side] {
+                page.results[2] = Below::PASSED;
+            }
+            page
+        });
+        let disk = Arc::new(Disk::default());
+        let files = kept_bytes.map(|[target, allowed]| spill(&disk, target, allowed));
+        let join = make_spilling(&native, pages.each_ref(), 7, files);
+        drop(pages);
+
+        let (build, probe) = (usize::from(!case.build_left), usize::from(case.build_left));
+        let mut members: Vec<_> = case.filters[probe]
+            .then(|| flagging(&less))
             .into_iter()
-            .flatten()
             .collect();
-            let places = [1, width(0) + 1];
-            let flag = |side: usize| if case.filters[side] { 2 } else { NO_COLUMN };
-            let native = NativeJoin {
-                mode: number as u32,
-                build_left: case.build_left,
-                keys: keys.as_ptr(),
-                key_count: 1,
-                left_filter: flag(0),
-                right_filter: flag(1),
-                conditions: if case.pair { &less } else { std::ptr::null() },
-                condition_places: places.as_ptr(),
-                condition_place_count: 2,
-                in_equalities: 0,
-                output: output.as_ptr(),
-                output_count: output.len(),
-            };
-            let pages = [0, 1].map(|side| {
-                let mut page = Page::new(width(side), &sources[side]);
-                if case.filters[side] {
-                    page.results[2] = Below::PASSED;
-                }
-                page
-            });
-            let join = make(&native, &pages[0], &pages[1], 7);
-            drop(pages);
+        members.push(Member::Join(&join));
+        let exports: Vec<_> = (0..output.len()).collect();
+        let kept = join.named().len();
+        assert_eq!(kept, returned.iter().filter(|&&side| side).count());
+        let mut probed = Received::lanes(lanes.0, kept);
+        let probe_threads = Threads::default();
+        let fragment = Fragment {
+            sources: sources[probe].clone(),
+            ..Fragment::of(&members, 2, &exports)
+        };
+        let probe_run = start(fragment, &probe_threads, &mut probed);
 
-            let (build, probe) = (usize::from(!case.build_left), usize::from(case.build_left));
-            let mut members: Vec<_> = case.filters[probe]
-                .then(|| flagging(&less))
-                .into_iter()
-                .collect();
-            members.push(Member::Join(&join));
-            let exports: Vec<_> = (0..output.len()).collect();
-            let kept = join.named().len();
-            assert_eq!(kept, returned.iter().filter(|&&side| side).count());
-            let mut probed = Received::lanes(lanes.0, kept);
-            let probe_threads = Threads::default();
-            let fragment = Fragment {
-                sources: sources[probe].clone(),
-                ..Fragment::of(&members, 2, &exports)
-            };
-            let probe_run = start(fragment, &probe_threads, &mut probed);
-
-            let members: Vec<_> = case.filters[build]
-                .then(|| flagging(&less))
-                .into_iter()
-                .collect();
-            let slots: Vec<_> = (0..width(build)).collect();
-            let mut built = Received::lanes(lanes.1, 0);
-            let build_threads = Threads::default();
-            let fragment = Fragment {
-                sources: sources[build].clone(),
-                build: Some((&join, &slots)),
-                ..Fragment::of(&members, 2, &[])
-            };
-            let build_run = start(fragment, &build_threads, &mut built);
-            drop(sources);
-            let failure = drive(&build_run, lanes.1, &host, &tables[build], 8);
-            assert!(failure.is_none(), "{context}: {failure:?}");
-            drop(build_run);
-            // No probe row has a partner, and no other row is asked for.
-            use JoinMode::*;
-            let settled = tables[build].columns[0].is_empty()
-                && matches!(mode, Inner | BuildOuter | Semi | BuildSemi | BuildAnti);
-            assert_eq!(probe_run.settled(), settled, "{context}");
-            let failure = drive(&probe_run, lanes.0, &host, &tables[probe], 9);
-            assert!(failure.is_none(), "{context}: {failure:?}");
-            drop(probe_run);
-            assert!(built.iter().all(|lane| lane.rows.is_empty()));
-            assert!(
-                probed
-                    .iter()
-                    .all(|lane| lane.pages.iter().all(|&rows| rows <= 7))
-            );
-            let rows = probed.into_iter().flat_map(|lane| lane.rows).collect();
-            assert_eq!(
-                sorted(rows),
-                sorted(case.expected(&tables[0], &tables[1])),
-                "{context}"
-            );
-            // The join itself still knows the two sources.
-            assert_eq!(host.held(), 2, "{context}");
-            drop(join);
-            assert_eq!(host.held(), 0, "{context}");
+        let members: Vec<_> = case.filters[build]
+            .then(|| flagging(&less))
+            .into_iter()
+            .collect();
+        let slots: Vec<_> = (0..width(build)).collect();
+        let mut built = Received::lanes(lanes.1, 0);
+        let build_threads = Threads::default();
+        let fragment = Fragment {
+            sources: sources[build].clone(),
+            build: Some((&join, &slots)),
+            ..Fragment::of(&members, 2, &[])
+        };
+        let build_run = start(fragment, &build_threads, &mut built);
+        drop(sources);
+        let failure = drive(&build_run, lanes.1, &host, &tables[build], 8);
+        assert!(failure.is_none(), "{context}: {failure:?}");
+        drop(build_run);
+        let build_rows = tables[build].columns[0].len();
+        let stored = disk.stored_bytes();
+        match kept_bytes {
+            None => assert_eq!(stored, 0, "{context}"),
+            Some([1, _]) => {
+                assert_eq!(stored > 0, build_rows > 0, "{context}");
+                whole = stored;
+            }
+            Some(_) if build_rows == 0 => assert_eq!(stored, 0, "{context}"),
+            Some(_) => assert!(0 < stored && stored < whole, "{context}: {stored} {whole}"),
         }
+        // No probe row has a partner, and no other row is asked for.
+        use JoinMode::*;
+        let settled =
+            build_rows == 0 && matches!(mode, Inner | BuildOuter | Semi | BuildSemi | BuildAnti);
+        assert_eq!(probe_run.settled(), settled, "{context}");
+        let failure = drive(&probe_run, lanes.0, &host, &tables[probe], 9);
+        assert!(failure.is_none(), "{context}: {failure:?}");
+        drop(probe_run);
+        assert!(built.iter().all(|lane| lane.rows.is_empty()));
+        assert!(
+            probed
+                .iter()
+                .all(|lane| lane.pages.iter().all(|&rows| rows <= 7))
+        );
+        let rows = probed.into_iter().flat_map(|lane| lane.rows).collect();
+        assert_eq!(
+            sorted(rows),
+            sorted(case.expected(&tables[0], &tables[1])),
+            "{context}"
+        );
+        assert_eq!(disk.extents(), 0, "{context}");
+        // The join itself still knows the two sources.
+        assert_eq!(host.held(), 2, "{context}");
+        drop(join);
+        assert_eq!(host.held(), 0, "{context}");
     }
 }
 
@@ -485,15 +546,21 @@ fn a_fragment_probes_two_joins_below_a_limit() {
     let mut full = expected.clone();
     full.extend(alone.map(|(b, _)| vec![None, None, b[1], None, None, None, b[2]]));
     assert!(full.len() > expected.len());
-    for (mode, expected) in [(1, sorted(expected)), (3, sorted(full))] {
+    let results = [(1, sorted(expected)), (3, sorted(full))];
+    for (mode, expected, spills) in results
+        .iter()
+        .flat_map(|(mode, rows)| [false, true].map(|spills| (*mode, rows, spills)))
+    {
         for limit in [None, Some(1), Some(20), Some(expected.len() as u64 + 1)] {
+            let disk = Arc::new(Disk::default());
+            let files = || spills.then(|| spill(&disk, 1, usize::MAX));
             let host = testing::Host::default();
             let [ps, r#as, bs] = [(); 3].map(|()| host.sources(&[true]));
-            let first = make(
+            let first = make_spilling(
                 &inner(&[equal(0, 0)], &[1, 3, 0]),
-                &Page::new(2, &ps),
-                &Page::new(2, &r#as),
+                [&Page::new(2, &ps), &Page::new(2, &r#as)],
                 16,
+                files(),
             );
             let left = Page {
                 results: vec![Below::HOST, Below::HOST, Below::of(&next, 0)],
@@ -504,7 +571,7 @@ fn a_fragment_probes_two_joins_below_a_limit() {
                 mode,
                 ..inner(&keys, &[0, 2, 4, 1])
             };
-            let second = make(&native, &left, &Page::new(2, &bs), 16);
+            let second = make_spilling(&native, [&left, &Page::new(2, &bs)], 16, files());
             let next = PlannedPipe::new(&next, &[1], &[0, 2]);
             let mut members = vec![
                 Member::Join(&first),
@@ -525,7 +592,10 @@ fn a_fragment_probes_two_joins_below_a_limit() {
             drop(run);
             let rows: Vec<_> = lanes.into_iter().flat_map(|lane| lane.rows).collect();
             let taken = limit.map_or(expected.len(), |limit| expected.len().min(limit as usize));
-            assert_eq!(rows.len(), taken, "{mode} {limit:?}");
+            assert_eq!(rows.len(), taken, "{mode} {limit:?} {spills}");
+            drop((first, second));
+            assert_eq!(disk.appends.load(Ordering::SeqCst) > 0, spills);
+            assert_eq!(disk.extents(), 0, "{mode} {limit:?}");
             let mut left = expected.clone();
             for row in rows {
                 let at = left.iter().position(|left| *left == row);
@@ -689,6 +759,62 @@ fn a_lane_that_the_host_leaves_ends_the_others() {
     assert_eq!(run.offer(1, None).unwrap(), PushStatus::Complete);
     drop(run);
     assert!(lanes.iter().all(|lane| lane.rows.is_empty()));
+}
+
+/// A lane that cannot write or read its files fails, and gives them back.
+#[test]
+fn a_disk_that_fails_ends_the_lane() {
+    let keys = [equal(0, 0)];
+    let native = NativeJoin {
+        mode: 3,
+        ..inner(&keys, &[1, 3])
+    };
+    let [left, right] =
+        [(60, 13, 0), (45, 11, 0)].map(|(rows, keys, id)| Table::new(rows, keys, id));
+    let run = |disk: &Arc<Disk>, damage: bool| -> [Option<Failure>; 2] {
+        let host = testing::Host::default();
+        let none = Sources::default();
+        let pages = [(); 2].map(|()| Page::new(2, &none));
+        let join = make_spilling(
+            &native,
+            pages.each_ref(),
+            16,
+            Some(spill(disk, usize::MAX, 0)),
+        );
+        let builds = Fragment {
+            build: Some((&join, &[0, 1])),
+            ..Fragment::of(&[], 2, &[])
+        };
+        let (threads, mut lanes) = (Threads::default(), Received::lanes(1, 0));
+        let built = drive(&start(builds, &threads, &mut lanes), 1, &host, &right, 8);
+        if built.is_some() {
+            return [built, None];
+        }
+        if damage {
+            disk.damage();
+        }
+        let (threads, mut lanes) = (Threads::default(), Received::lanes(1, 0));
+        let members = [Member::Join(&join)];
+        let probes = start(Fragment::of(&members, 2, &[0, 1]), &threads, &mut lanes);
+        [built, drive(&probes, 1, &host, &left, 9)]
+    };
+    let disk = Arc::new(Disk::default());
+    assert!(run(&disk, false).iter().all(Option::is_none));
+    let all = disk.appends.load(Ordering::SeqCst);
+    let mut failed = [0; 2];
+    for appends in 0..all {
+        let disk = Arc::new(Disk::failing_after(appends));
+        let ends = run(&disk, false);
+        let at = ends.iter().position(Option::is_some);
+        let at = at.unwrap_or_else(|| panic!("{appends} of {all} appends"));
+        failed[at] += 1;
+        assert_eq!(disk.extents(), 0, "{appends}");
+    }
+    assert!(failed.iter().all(|&count| count > 0), "{failed:?}");
+    let disk = Arc::new(Disk::default());
+    let [built, probed] = run(&disk, true);
+    assert!(built.is_none() && probed.is_some());
+    assert_eq!(disk.extents(), 0);
 }
 
 #[test]

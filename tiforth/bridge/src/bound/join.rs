@@ -10,6 +10,7 @@ use super::{
 };
 use crate::host_rows::{self, Sources};
 use crate::native_type::{FieldType, collation};
+use crate::spill::{Spill, files::FlashSpillFiles, service::Service};
 use arrow_array::RecordBatchOptions;
 use arrow_schema::{ArrowError, Schema, SchemaRef};
 use broken_pipeline::{
@@ -17,15 +18,16 @@ use broken_pipeline::{
     TaskContext, TaskGroup, TaskStatus,
 };
 use std::collections::HashMap;
+use std::ffi::c_void;
 use std::num::NonZeroUsize;
 use std::sync::{Arc, Mutex, OnceLock};
 use tiforth_functions::scalar::ResultType;
 use tiforth_functions::statement::StatementContext;
 use tiforth_memory::HostMemory;
 use tiforth_operator::hash_join::{
-    BuildSide, HashJoin, HashJoinExecution, HashJoinPlan, HashJoinProbe, HashJoinTemplate,
-    InputColumn, JoinConditions, JoinKey, JoinMode, JoinPredicate, KeyEquality, OutputColumn,
-    PairCondition,
+    BuildSide, HashJoin, HashJoinExecution, HashJoinPlan, HashJoinProbe, HashJoinSpill,
+    HashJoinTemplate, InputColumn, JoinConditions, JoinKey, JoinMode, JoinPredicate, KeyEquality,
+    OutputColumn, PairCondition,
 };
 use tiforth_operator::{Batch, TiForthTypes};
 use tiforth_types::{
@@ -260,6 +262,59 @@ impl JoinPage {
     }
 }
 
+/// `build` and `allowed_build_bytes` of `BoundFlashJoinSpill`: how much of the
+/// build input the host leaves in memory.
+#[repr(C)]
+struct Pressure {
+    build: *mut c_void,
+    allowed: unsafe extern "C" fn(*mut c_void, usize) -> usize,
+}
+
+// SAFETY: `build` is a token that only `allowed` reads, which every lane may
+// call.
+unsafe impl Send for Pressure {}
+unsafe impl Sync for Pressure {}
+
+impl Pressure {
+    fn allowed(&self, held: usize) -> usize {
+        unsafe { (self.allowed)(self.build, held) }
+    }
+}
+
+/// `BoundFlashJoinSpill`: where a join puts the partitions that it does not keep
+/// in memory. The host hands the files over.
+#[repr(C)]
+pub struct NativeSpill {
+    files: FlashSpillFiles,
+    /// How much of the build input stays in memory.
+    target_build_bytes: usize,
+    pressure: Pressure,
+    /// Of a page in the files.
+    max_page_rows: usize,
+    /// How often a partition is divided again that is still too large.
+    max_restore_rounds: u8,
+}
+
+impl NativeSpill {
+    /// The files' buffers are the lanes' `memory`.
+    fn policy(self, memory: HostMemory) -> Result<HashJoinSpill, Failure> {
+        let positive = |value| {
+            NonZeroUsize::new(value)
+                .ok_or_else(|| Failure::protocol("a TiFlash join spills with a limit of zero"))
+        };
+        let pressure = self.pressure;
+        Ok(HashJoinSpill {
+            target_build_bytes: positive(self.target_build_bytes)?,
+            max_page_rows: positive(self.max_page_rows)?,
+            max_restore_rounds: self.max_restore_rounds,
+            service: Arc::new(Service(Spill::new(self.files, memory))),
+            allowed_build_bytes: Arc::new(move |held| pressure.allowed(held)),
+            // The host does not step a cancelled lane again.
+            check_cancel: Arc::new(|| Ok(())),
+        })
+    }
+}
+
 /// `BoundFlashJoinRun`: a join of a query. The run of one fragment builds it,
 /// and the run of another one probes it.
 pub struct Join {
@@ -273,7 +328,8 @@ pub struct Join {
     page_rows: NonZeroUsize,
     /// Of the conditions on a pair.
     statement: Option<Arc<StatementContext>>,
-    plan: Mutex<Option<HashJoinPlan>>,
+    /// Until the run that builds the join starts.
+    plan: Mutex<Option<(HashJoinPlan, Option<NativeSpill>)>>,
     /// Between the starts of the two runs.
     built: Mutex<Option<Arc<HashJoin>>>,
     /// Whether the build input alone decided that the join has no row.
@@ -284,11 +340,13 @@ type Ctx = TaskContext<TiForthTypes>;
 type Step = Result<OpOutput<Batch>, ArrowError>;
 
 impl Join {
-    /// The join hands on pages of up to `page_rows` rows.
+    /// The join hands on pages of up to `page_rows` rows. Without `spill` it
+    /// keeps its whole build input in memory.
     pub(super) unsafe fn new(
         native: &NativeJoin,
         [left, right]: [&NativePage<'_>; 2],
         page_rows: usize,
+        spill: Option<NativeSpill>,
     ) -> Result<Self, Failure> {
         let inputs = unsafe { [JoinInput::new(left)?, JoinInput::new(right)?] };
         let sources =
@@ -306,7 +364,7 @@ impl Join {
             page_rows: NonZeroUsize::new(page_rows)
                 .ok_or_else(|| Failure::protocol("a TiFlash join with pages of no row"))?,
             statement: conditions.map(|plan| plan.prepared.statement().clone()),
-            plan: Mutex::new(Some(plan)),
+            plan: Mutex::new(Some((plan, spill))),
             built: Mutex::default(),
             settled: OnceLock::new(),
         })
@@ -375,7 +433,8 @@ impl Join {
         slots: Box<[usize]>,
     ) -> Result<SharedSinkOp<TiForthTypes>, Failure> {
         let plan = self.plan.lock().unwrap().take();
-        let plan = plan.ok_or_else(|| Failure::protocol("a TiFlash join is built twice"))?;
+        let (plan, spill) =
+            plan.ok_or_else(|| Failure::protocol("a TiFlash join is built twice"))?;
         let execution = HashJoinExecution {
             build_tasks: tasks(lanes)?,
             // The probe says how many there are.
@@ -388,8 +447,11 @@ impl Join {
         let memory = HostMemory::new(lane_memory.clone());
         let config = self.statement.as_ref().map(stream::lane_config);
         let config = config.unwrap_or_default();
-        let table = HashJoinTemplate::bind(plan, execution, false)
-            .and_then(|join| join.keeping(sources)?.instance(memory, config, None));
+        let spill = spill
+            .map(|spill| spill.policy(memory.clone()))
+            .transpose()?;
+        let table = HashJoinTemplate::bind(plan, execution, spill.is_some())
+            .and_then(|join| join.keeping(sources)?.instance(memory, config, spill));
         lane_memory.check_protocol()?;
         let table = Arc::new(table.map_err(|error| Failure::run(error.into()))?);
         *self.built.lock().unwrap() = Some(table.clone());

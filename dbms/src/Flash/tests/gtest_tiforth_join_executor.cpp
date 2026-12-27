@@ -15,9 +15,20 @@
 // TiForthExecutorTest.h must precede the `eq` macro of TestUtils/mockExecutor.h.
 #include "TiForthExecutorTest.h"
 
+#include <Common/FailPoint.h>
+
 #include <random>
 
-namespace DB::tests
+namespace DB
+{
+namespace FailPoints
+{
+extern const char exception_during_spill[];
+extern const char random_marked_for_auto_spill[];
+extern const char random_restore_from_disk_failpoint[];
+} // namespace FailPoints
+
+namespace tests
 {
 namespace
 {
@@ -171,6 +182,34 @@ public:
         ASSERT_COLUMNS_EQ_UR(off.result(), on.result());
         expectTiForth(on);
     }
+
+    // With TiForth's joins, each of which keeps `kept` bytes of its build side.
+    Arm runSpilling(const std::shared_ptr<tipb::DAGRequest> & plan, size_t kept, size_t lanes, size_t block_size)
+    {
+        context.context->setSetting("max_bytes_before_external_join", Field(UInt64(kept)));
+        SCOPE_EXIT({ context.context->setSetting("max_bytes_before_external_join", Field(UInt64(0))); });
+        return runArm(plan, true, lanes, block_size);
+    }
+    // The rows are those of the native join, which keeps all rows in memory.
+    void expectSameSpilled(const DAGRequestBuilder & request)
+    {
+        const auto plan = likeTiDB(DAGRequestBuilder(request).build(context));
+        for (const size_t lanes : {1, 10})
+        {
+            const auto off = runArm(plan, false, lanes);
+            // No row of a build side stays in memory, or some of them do.
+            for (const auto & [kept, block_size] :
+                 {std::pair{size_t(1), size_t(7)},
+                  std::pair{size_t(1), WHOLE_BLOCK},
+                  std::pair{size_t(6000), size_t(7)}})
+            {
+                SCOPED_TRACE(fmt::format("lanes={} kept={} block_size={}", lanes, kept, block_size));
+                const auto on = runSpilling(plan, kept, lanes, block_size);
+                ASSERT_COLUMNS_EQ_UR(off.result(), on.result());
+                expectTiForth(on);
+            }
+        }
+    }
 };
 
 TEST_F(TiForthJoinExecutorTest, EveryKindReturnsTheRowsOfTheNativeJoin)
@@ -281,6 +320,146 @@ try
                 expectSameResult(join(two(), table("m"), upper, on_a_pair), lanes, WHOLE_BLOCK);
                 expectSameResult(join(table("m"), two(), upper, on_a_pair), lanes, WHOLE_BLOCK);
             }
+        }
+}
+CATCH
+
+TEST_F(TiForthJoinExecutorTest, AJoinPutsItsRowsIntoTemporaryFiles)
+try
+{
+    for (const auto & kind : kinds())
+        for (const auto & conditions : conditionsOf(kind.type))
+        {
+            SCOPED_TRACE(nameOf(kind) + ", " + conditions.name);
+            expectSameSpilled(join(table("l"), table("r"), kind, conditions));
+        }
+    for (const auto type :
+         {JoinType::TypeAntiSemiJoin, JoinType::TypeLeftOuterSemiJoin, JoinType::TypeAntiLeftOuterSemiJoin})
+    {
+        SCOPED_TRACE(fmt::format("{} of an IN", tipb::JoinType_Name(type)));
+        expectSameSpilled(table("l").join(table("r"), type, {col("a")}, {}, {}, {lt(col("b"), col("c"))}, {}, 0, true));
+    }
+}
+CATCH
+
+TEST_F(TiForthJoinExecutorTest, SeveralJoinsOfAFragmentSpill)
+try
+{
+    for (const auto & lower : kinds())
+    {
+        SCOPED_TRACE(nameOf(lower));
+        const auto two = [&] {
+            return join(table("l"), table("r"), lower).project({col("l.a"), col("b"), col("s")});
+        };
+        for (const auto type : {JoinType::TypeInnerJoin, JoinType::TypeFullOuterJoin})
+        {
+            expectSameSpilled(join(two(), table("m"), {type, 1, false}));
+            expectSameSpilled(join(table("m"), two(), {type, 1, false}));
+        }
+        const auto plan
+            = likeTiDB(join(two(), table("m"), {JoinType::TypeInnerJoin, 1, false}).limit(3).build(context));
+        const auto rows = runArm(plan, false).count();
+        for (const size_t lanes : {1, 10})
+            EXPECT_EQ(runSpilling(plan, 1, lanes, 7).count(), rows);
+    }
+}
+CATCH
+
+// Whenever a lane asks, TiFlash may take back half of what the build has.
+TEST_F(TiForthJoinExecutorTest, TiFlashTakesRowsOfABuildBack)
+try
+{
+    constexpr size_t kept = 1 << 30;
+    const auto failure = [&](const auto & plan) {
+        FailPointHelper::enableFailPoint(FailPoints::exception_during_spill);
+        SCOPE_EXIT({ FailPointHelper::disableFailPoint(FailPoints::exception_during_spill); });
+        try
+        {
+            runSpilling(plan, kept, 1, 7);
+        }
+        catch (const Exception & e)
+        {
+            return e.message();
+        }
+        return String();
+    };
+    for (const auto & kind : kinds())
+    {
+        SCOPED_TRACE(nameOf(kind));
+        const auto plan = likeTiDB(join(table("l"), table("r"), kind).build(context));
+        const auto off = runArm(plan, false);
+        EXPECT_EQ(failure(plan), "");
+        FailPointHelper::enableRandomFailPoint(FailPoints::random_marked_for_auto_spill, 0.5);
+        SCOPE_EXIT({ FailPointHelper::disableFailPoint(FailPoints::random_marked_for_auto_spill); });
+        for (const size_t lanes : {1, 10})
+            ASSERT_COLUMNS_EQ_UR(off.result(), runSpilling(plan, kept, lanes, 7).result());
+        // They did go to a file.
+        if (!kind.keyless)
+            EXPECT_NE(failure(plan).find(FailPoints::exception_during_spill), String::npos);
+    }
+}
+CATCH
+
+TEST_F(TiForthJoinExecutorTest, AQueryNearItsMemoryLimitSpills)
+try
+{
+    constexpr size_t count = 1'000'000;
+    std::vector<std::optional<Int64>> keys(count), values(count);
+    std::vector<String> texts(count);
+    for (size_t row = 0; row < count; ++row)
+    {
+        keys[row] = row;
+        values[row] = row % 10;
+        texts[row] = fmt::format("text of row {}", row);
+    }
+    context.addMockTable(
+        {"test_db", "large"},
+        columns("c", "t"),
+        {toNullableVec<Int64>("a", keys), toNullableVec<Int64>("c", values), toVec<String>("t", texts)});
+    const auto plan = likeTiDB(join(table("l"), table("large"), {JoinType::TypeInnerJoin, 1, false}).build(context));
+    const auto run = [&](bool enabled, size_t limit, size_t lanes) {
+        context.context->setSetting("tiforth_enabled", Field(UInt64(enabled)));
+        context.context->setSetting("max_block_size", Field(UInt64(8192)));
+        context.context->setSetting("max_memory_usage", Field(UInt64(limit)));
+        SCOPE_EXIT({ context.context->setSetting("max_memory_usage", Field(UInt64(0))); });
+        return executeStreamsWithMemoryTracker(plan, lanes);
+    };
+    const auto expected = run(false, 0, 1);
+    for (const size_t lanes : {1, 4})
+    {
+        SCOPED_TRACE(lanes);
+        ASSERT_COLUMNS_EQ_UR(expected, run(true, 0, lanes));
+        ASSERT_COLUMNS_EQ_UR(expected, run(true, 64 << 20, lanes));
+        FailPointHelper::enableFailPoint(FailPoints::exception_during_spill);
+        SCOPE_EXIT({ FailPointHelper::disableFailPoint(FailPoints::exception_during_spill); });
+        EXPECT_NO_THROW(run(true, 1 << 30, lanes));
+        EXPECT_ANY_THROW(run(true, 64 << 20, lanes));
+    }
+}
+CATCH
+
+// The client gets the reason, not that a lane of TiForth failed.
+TEST_F(TiForthJoinExecutorTest, AFailedTemporaryFileReachesTheClient)
+try
+{
+    const auto plan = likeTiDB(join(table("l"), table("r"), {JoinType::TypeInnerJoin, 1, false}).build(context));
+    for (const auto * point : {FailPoints::exception_during_spill, FailPoints::random_restore_from_disk_failpoint})
+        for (const size_t lanes : {1, 10})
+        {
+            SCOPED_TRACE(fmt::format("{} lanes={}", point, lanes));
+            FailPointHelper::enableFailPoint(point);
+            SCOPE_EXIT({ FailPointHelper::disableFailPoint(point); });
+            try
+            {
+                runSpilling(plan, 1, lanes, 7);
+                ADD_FAILURE() << "expected a failure";
+            }
+            catch (const Exception & e)
+            {
+                EXPECT_NE(e.message().find(point), String::npos) << e.message();
+            }
+            // Without a limit there is no file.
+            EXPECT_NO_THROW(runArm(plan, true, lanes, 7));
         }
 }
 CATCH
@@ -452,4 +631,5 @@ try
     expectScanned("build", nullptr, 3);
 }
 CATCH
-} // namespace DB::tests
+} // namespace tests
+} // namespace DB

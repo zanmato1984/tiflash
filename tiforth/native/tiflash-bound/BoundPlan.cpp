@@ -19,6 +19,7 @@
 #include <Flash/Coprocessor/DAGUtils.h>
 #include <Flash/Coprocessor/DAGExpressionAnalyzer.h>
 #include <Flash/Coprocessor/JoinInterpreterHelper.h>
+#include <Flash/Executor/PipelineExecutorContext.h>
 #include <Flash/Pipeline/Exec/PipelineExecBuilder.h>
 #include <Flash/Pipeline/PipelineBuilder.h>
 #include <Flash/Planner/FinalizeHelper.h>
@@ -469,6 +470,45 @@ Block passedOn(const Block & child)
     return child.cloneWithColumns(child.cloneEmptyColumns());
 }
 
+// The temporary files of `join`, if its memory has a limit.
+std::optional<JoinSpill> joinSpill(
+    const Context & ctx,
+    PipelineExecutorContext & exec,
+    const String & id,
+    const Join & join)
+{
+    const auto & settings = ctx.getSettingsRef();
+    size_t target = settings.max_bytes_before_external_join;
+    // As in a native join, the memory limit of the query replaces the setting. The
+    // rest of what TiFlash leaves to the query is for the hash table.
+    if (auto & dag = *ctx.getDAGContext(); dag.isInAutoSpillMode())
+        target = std::max<Int64>(1, dag.getAutoSpillTrigger()->targetMemory());
+    // Without a key all rows are in one partition, which has to fit in memory.
+    if (!target || join.keys.empty())
+        return {};
+    const auto log = Logger::get(id);
+    const auto context = std::make_shared<TiForthSpill::JoinSpillContext>(log);
+    exec.registerOperatorSpillContext(context);
+    const SpillConfig config(
+        ctx.getTemporaryPath(),
+        id + "_join",
+        settings.max_cached_data_bytes_in_spiller,
+        settings.max_spilled_rows_per_file,
+        settings.max_spilled_bytes_per_file,
+        ctx.getFileProvider());
+    const TiForthSpill::FileLimits limits{
+        .rows = settings.max_spilled_rows_per_file,
+        .bytes = settings.max_spilled_bytes_per_file,
+    };
+    static constexpr size_t page_rows = 8192;
+    return JoinSpill{
+        .files = std::make_shared<TiForthSpill::Files>(config, limits, log),
+        .context = context,
+        .target_build_bytes = target,
+        .max_page_rows = std::min<size_t>(page_rows, settings.max_block_size),
+    };
+}
+
 // The build side of a join, which ends the pipeline of its source. TiFlash counts
 // the rows and the time of the join in the pipeline that probes it.
 class PhysicalBuild final : public PhysicalUnary
@@ -750,7 +790,13 @@ private:
             if (!join)
                 continue;
             const auto & stated = placed.pipes[pipe].join;
-            auto made = makeJoin(*join, *stated, *host, ctx.getSettingsRef().max_block_size, observation);
+            auto made = makeJoin(
+                *join,
+                *stated,
+                *host,
+                ctx.getSettingsRef().max_block_size,
+                joinSpill(ctx, exec, fmt::format("{}_{}", req_id, of.pipes[pipe].id), *join),
+                observation);
             const auto * why = std::get_if<ProgramDecline>(&made);
             RUNTIME_CHECK_MSG(!why, "TiForth no longer takes a planned join: {}", why->reason);
             runs[pipe] = std::get<JoinRunPtr>(std::move(made));
@@ -1889,6 +1935,7 @@ PhysicalPlanNodePtr planJoin(
         *columns->pipes.back().join,
         /*host=*/{},
         ctx.getSettingsRef().max_block_size,
+        /*spill=*/{},
         *audit);
     if (const auto * why = std::get_if<ProgramDecline>(&made))
         return decline(*why);

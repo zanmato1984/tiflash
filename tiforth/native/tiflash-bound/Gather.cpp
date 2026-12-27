@@ -1,7 +1,9 @@
 #include "Gather.h"
 
+#include <Columns/ColumnArray.h>
 #include <Columns/ColumnConst.h>
 #include <Columns/ColumnDecimal.h>
+#include <Columns/ColumnNothing.h>
 #include <Columns/ColumnNullable.h>
 #include <Columns/ColumnString.h>
 #include <Columns/ColumnsNumber.h>
@@ -448,10 +450,9 @@ BoundFlashChunks shareChunks(std::unique_ptr<const HostChunks> chunks, size_t by
 
 namespace
 {
-/// The answer to a call of TiForth: the chunks that `make` returns, or why there
-/// are none.
-template <typename Make>
-int answer(BoundFlashChunks * out, BoundFlashMessage message, Make && make) noexcept
+/// The answer to a call of TiForth: whether `call` succeeded, or why it did not.
+template <typename Call>
+int answer(BoundFlashMessage message, Call && call) noexcept
 {
     const auto failed = [&] {
         const auto text = getCurrentExceptionMessage(false);
@@ -460,7 +461,7 @@ int answer(BoundFlashChunks * out, BoundFlashMessage message, Make && make) noex
     };
     try
     {
-        *out = make();
+        call();
         return 0;
     }
     catch (const TiFlashException & error)
@@ -480,26 +481,143 @@ int list(
     BoundFlashChunks * out,
     BoundFlashMessage message)
 {
-    return answer(out, message, [&] {
+    return answer(message, [&] {
         const auto & types = *static_cast<const HostTypes *>(raw);
         std::vector<const HostChunks *> parts;
         for (size_t i = 0; i < count; ++i)
             parts.push_back(static_cast<const HostChunks *>(raw_parts[i]));
         auto chunks = std::make_unique<const HostChunks>(types, parts);
         const size_t bytes = chunks->chunks() * types->size() * sizeof(HostColumnChunk);
-        return shareChunks(std::move(chunks), bytes);
+        *out = shareChunks(std::move(chunks), bytes);
     });
+}
+
+/// `columns` of `types`, new and with `rows` rows, as one chunk.
+BoundFlashChunks shareColumns(const HostTypes & types, Columns columns, size_t rows)
+{
+    size_t bytes = 0;
+    for (const auto & column : columns)
+        bytes += column->allocatedBytes();
+    return shareChunks(std::make_unique<const HostChunks>(types, std::move(columns), rows), bytes);
 }
 
 int gatherSource(const void * raw, BoundFlashHostRows rows, BoundFlashChunks * out, BoundFlashMessage message)
 {
-    return answer(out, message, [&] {
+    return answer(message, [&] {
         const auto & types = *static_cast<const HostTypes *>(raw);
-        auto columns = gather(types, rows);
-        size_t bytes = 0;
-        for (const auto & column : columns)
-            bytes += column->allocatedBytes();
-        return shareChunks(std::make_unique<const HostChunks>(types, std::move(columns), rows.rows), bytes);
+        *out = shareColumns(types, gather(types, rows), rows.rows);
+    });
+}
+
+/// In a temporary file, a column is its arrays one after the other. The type of the
+/// column and the number of its rows say what they are and how long.
+
+/// Call `write` with the address and the bytes of each array of `column`.
+template <typename Write>
+void writeArrays(const IColumn & column, Write && write)
+{
+    const auto array = [&](const auto & values) {
+        write(values.data(), values.size() * sizeof(values[0]));
+    };
+    if (const auto * nullable = typeid_cast<const ColumnNullable *>(&column))
+    {
+        array(nullable->getNullMapData());
+        writeArrays(nullable->getNestedColumn(), write);
+    }
+    else if (const auto * strings = typeid_cast<const ColumnString *>(&column))
+    {
+        array(strings->getOffsets());
+        array(strings->getChars());
+    }
+    else if (const auto * vectors = typeid_cast<const ColumnArray *>(&column))
+    {
+        array(vectors->getOffsets());
+        writeArrays(vectors->getData(), write);
+    }
+    else
+    {
+        const bool known = FixedColumns::visit(column, array) || typeid_cast<const ColumnNothing *>(&column);
+        RUNTIME_CHECK_MSG(known, "TiForth cannot put a column {} into a temporary file", column.getName());
+    }
+}
+
+/// Give the empty `column` its `rows` rows. `read` fills the bytes at an address.
+template <typename Read>
+void readArrays(IColumn & column, size_t rows, Read && read)
+{
+    const auto array = [&](auto & values, size_t size) {
+        values.resize(size);
+        read(values.data(), size * sizeof(values[0]));
+    };
+    if (auto * nullable = typeid_cast<ColumnNullable *>(&column))
+    {
+        array(nullable->getNullMapData(), rows);
+        readArrays(nullable->getNestedColumn(), rows, read);
+    }
+    else if (auto * strings = typeid_cast<ColumnString *>(&column))
+    {
+        array(strings->getOffsets(), rows);
+        array(strings->getChars(), rows ? strings->getOffsets().back() : 0);
+    }
+    else if (auto * vectors = typeid_cast<ColumnArray *>(&column))
+    {
+        array(vectors->getOffsets(), rows);
+        readArrays(vectors->getData(), rows ? vectors->getOffsets().back() : 0, read);
+    }
+    else if (!FixedColumns::visit(column, [&](auto & values) { array(values, rows); }))
+        column.insertManyDefaults(rows);
+}
+
+template <typename Write>
+void writeRows(const void * raw, const BoundFlashHostRows & rows, Write && write)
+{
+    // Mostly the rows are one whole chunk, whose columns are not copied.
+    for (const auto & column : gather(*static_cast<const HostTypes *>(raw), rows))
+    {
+        const auto full = column->convertToFullColumnIfConst();
+        writeArrays(full ? *full : *column, write);
+    }
+}
+
+int encodedSize(const void * raw, BoundFlashHostRows rows, size_t * out, BoundFlashMessage message)
+{
+    return answer(message, [&] {
+        size_t all = 0;
+        writeRows(raw, rows, [&](const void *, size_t bytes) { all += bytes; });
+        *out = all;
+    });
+}
+
+int encode(const void * raw, BoundFlashHostRows rows, BoundFlashOutputBytes out, BoundFlashMessage message)
+{
+    return answer(message, [&] {
+        writeRows(raw, rows, [&](const void * from, size_t bytes) {
+            RUNTIME_CHECK_MSG(
+                out.write(out.state, static_cast<const uint8_t *>(from), bytes),
+                "TiForth does not take {} bytes of a page for a temporary file",
+                bytes);
+        });
+    });
+}
+
+int decode(const void * raw, size_t rows, BoundFlashInputBytes in, BoundFlashChunks * out, BoundFlashMessage message)
+{
+    return answer(message, [&] {
+        const auto & types = *static_cast<const HostTypes *>(raw);
+        Columns columns;
+        columns.reserve(types->size());
+        for (const auto & type : *types)
+        {
+            auto column = type->createColumn();
+            readArrays(*column, rows, [&](void * to, size_t bytes) {
+                RUNTIME_CHECK_MSG(
+                    in.read(in.state, static_cast<uint8_t *>(to), bytes),
+                    "A page of a temporary file ends before {} bytes of a column",
+                    bytes);
+            });
+            columns.push_back(std::move(column));
+        }
+        *out = shareColumns(types, std::move(columns), rows);
     });
 }
 } // namespace
@@ -511,6 +629,9 @@ BoundFlashSource makeSource(HostTypes types, bool nullable)
         nullable,
         [](void * raw) { delete static_cast<HostTypes *>(raw); },
         list,
-        gatherSource};
+        gatherSource,
+        encodedSize,
+        encode,
+        decode};
 }
 } // namespace DB::TiForthBound
