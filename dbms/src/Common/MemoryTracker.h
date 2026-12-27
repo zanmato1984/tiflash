@@ -32,12 +32,19 @@ extern const Metric MemoryTracking;
 class MemoryTracker;
 using MemoryTrackerPtr = std::shared_ptr<MemoryTracker>;
 
+namespace DB::TiForthGroupedCount
+{
+class RetainedTrackerChain;
+}
+
 /** Tracks memory consumption.
   * It throws an exception if amount of consumed memory become greater than certain limit.
   * The same memory tracker could be simultaneously used in different threads.
   */
 class MemoryTracker : public std::enable_shared_from_this<MemoryTracker>
 {
+    friend class DB::TiForthGroupedCount::RetainedTrackerChain;
+
     std::atomic<Int64> amount{0};
     std::atomic<Int64> peak{0};
     std::atomic<Int64> limit{0};
