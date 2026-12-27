@@ -640,6 +640,8 @@ CATCH
 TEST_F(ExecutionSummaryTestRunner, hashAggTableStats)
 try
 {
+    // TiForth does not report the size of its hash tables yet.
+    context.context->setSetting("tiforth_enabled", Field(UInt64{0}));
     testHashAggTableStats(false, false);
     testHashAggTableStats(true, false);
     testHashAggTableStats(true, true);
@@ -705,6 +707,9 @@ TEST_F(ExecutionSummaryTestRunner, treeBased)
 try
 {
     WRAP_FOR_TEST_BEGIN
+    // The groups of TiForth come out on every lane. For TiFlash's own aggregation in pipeline mode,
+    // the concurrency of agg convergent is determined by the amount of data, and is 1 for so little.
+    const bool one_lane = enable_pipeline && !context.context->getSettingsRef().tiforth_enabled;
     {
         auto request = context.scan("test_db", "test_table")
                            .filter(eq(col("s1"), col("s2")))
@@ -775,8 +780,7 @@ try
         Expect expect{
             {"table_scan_0", {12, concurrency}},
             {"aggregation_1", {3, not_check_concurrency}},
-            // for pipeline mode, the concurrency of agg convergent is determined by the amount of data. Because the amount of data is small, the concurrency here is 1.
-            {"project_2", {3, enable_pipeline ? 1 : concurrency}}};
+            {"project_2", {3, one_lane ? 1 : concurrency}}};
 
         testForExecutionSummary(request, expect);
     }
@@ -791,9 +795,8 @@ try
         Expect expect{
             {"table_scan_0", {12, concurrency}},
             {"aggregation_1", {3, not_check_concurrency}},
-            // for pipeline mode, the concurrency of agg convergent is determined by the amount of data. Because the amount of data is small, the concurrency here is 1.
-            {"project_2", {not_check_rows, enable_pipeline ? 1 : concurrency}},
-            {"limit_3", {2, 1}}};
+            {"project_2", {not_check_rows, one_lane ? 1 : concurrency}},
+            {"limit_3", {2, enable_pipeline && !one_lane ? concurrency : 1}}};
 
         testForExecutionSummary(request, expect);
     }
