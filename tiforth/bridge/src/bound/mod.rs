@@ -290,8 +290,8 @@ pub struct FragmentPipe {
 }
 
 /// `BoundFlashFragmentColumns`: the width of the host's pages, the columns of
-/// the last page that go to the host or into a join, and the sources of those
-/// that the host keeps of its own pages.
+/// the last page that go to the host, the sources of those that the host keeps
+/// of its own pages, and the columns of the last page that go into a join.
 #[repr(C)]
 pub struct FragmentColumns {
     input_width: usize,
@@ -301,6 +301,8 @@ pub struct FragmentColumns {
     source_count: usize,
     /// The join that the fragment builds, or null.
     build: *const Arc<join::Join>,
+    built: *const usize,
+    built_count: usize,
 }
 
 impl FragmentPipe {
@@ -446,12 +448,13 @@ pub unsafe extern "C" fn tiflash_start_expression_fragment(
             .iter()
             .map(|pipe| unsafe { pipe.member() })
             .collect::<Result<Vec<_>, Failure>>()?;
+        let built = unsafe { slice(columns.built, columns.built_count) }?;
         let fragment = stream::Fragment {
             members: &members,
             width: columns.input_width,
             exports: unsafe { slice(columns.exports, columns.export_count) }?,
             sources: unsafe { host_rows::Sources::new(columns.sources, columns.source_count) }?,
-            build: unsafe { columns.build.as_ref() },
+            build: unsafe { columns.build.as_ref() }.map(|join| (join, built)),
         };
         let run = stream::Run::start_fragment(fragment, Some(barriers), lanes)?;
         *stages = run.most_stages();

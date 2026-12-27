@@ -52,6 +52,8 @@ struct Received {
     pages: Vec<usize>,
     /// The code of each condition, and whether it is a warning.
     conditions: Vec<(u16, bool)>,
+    /// The host wants no page after the first one.
+    one_page: bool,
 }
 
 unsafe extern "C" fn write(
@@ -73,7 +75,7 @@ unsafe extern "C" fn write(
     received.pages.push(rows);
     let row = |row| columns.iter().map(|column| column[row]).collect();
     received.rows.extend((0..rows).map(row));
-    0
+    if received.one_page { 2 } else { 0 }
 }
 
 unsafe extern "C" fn called(_: *mut c_void, _: PipeCall) {}
@@ -318,8 +320,8 @@ fn build(join: &Arc<Join>, sources: &Sources, host: &testing::Host, table: &Tabl
     let (threads, mut lanes) = (Threads::default(), Received::lanes(2, 0));
     let fragment = Fragment {
         sources: sources.clone(),
-        build: Some(join),
-        ..Fragment::of(&[], 2, &[0, 1])
+        build: Some((join, &[0, 1])),
+        ..Fragment::of(&[], 2, &[])
     };
     let run = start(fragment, &threads, &mut lanes);
     assert_eq!(
@@ -412,13 +414,13 @@ fn every_mode_returns_the_rows_of_a_nested_loop() {
                 .then(|| flagging(&less))
                 .into_iter()
                 .collect();
-            let exports: Vec<_> = (0..width(build)).collect();
+            let slots: Vec<_> = (0..width(build)).collect();
             let mut built = Received::lanes(lanes.1, 0);
             let build_threads = Threads::default();
             let fragment = Fragment {
                 sources: sources[build].clone(),
-                build: Some(&join),
-                ..Fragment::of(&members, 2, &exports)
+                build: Some((&join, &slots)),
+                ..Fragment::of(&members, 2, &[])
             };
             let build_run = start(fragment, &build_threads, &mut built);
             drop(sources);
@@ -611,6 +613,51 @@ fn a_filter_reads_the_mark_of_a_join() {
     assert_eq!(sorted(rows), sorted(expected));
 }
 
+/// TiFlash makes the runtime filters of a scan from the keys that a join is
+/// built of, until they are too many.
+#[test]
+fn the_host_reads_the_keys_that_enter_a_build() {
+    let less = conditions(&[ScalarSig::LT_INT]);
+    let table = Table::new(60, 13, 1000);
+    let passes = |row: &Row| row[0].zip(row[1]).is_some_and(|(key, value)| key < value);
+    let keys: Vec<Row> = (table.rows().filter(passes))
+        .map(|row| vec![row[0]])
+        .collect();
+    for one_page in [false, true] {
+        let host = testing::Host::default();
+        let none = Sources::default();
+        let sources = host.sources(&[true]);
+        let page = Page::new(2, &sources);
+        let join = make(
+            &inner(&[equal(0, 0)], &[0]),
+            &Page::new(2, &none),
+            &page,
+            16,
+        );
+        let count = if one_page { 1 } else { 2 };
+        let (threads, mut lanes) = (Threads::default(), Received::lanes(count, 0));
+        lanes[0].one_page = one_page;
+        let members = [Member::Expression(PlannedPipe::new(&less, &[0, 1], &[]))];
+        let fragment = Fragment {
+            sources: sources.clone(),
+            build: Some((&join, &[0, 1])),
+            ..Fragment::of(&members, 2, &[0])
+        };
+        let run = start(fragment, &threads, &mut lanes);
+        assert!(drive(&run, count, &host, &table, 16).is_none());
+        drop(run);
+        let pages: usize = lanes.iter().map(|lane| lane.pages.len()).sum();
+        let rows: Vec<_> = lanes.into_iter().flat_map(|lane| lane.rows).collect();
+        if one_page {
+            assert_eq!(pages, 1);
+            assert_eq!(rows, keys[..rows.len()]);
+        } else {
+            assert!(pages > 1);
+            assert_eq!(sorted(rows), sorted(keys.clone()));
+        }
+    }
+}
+
 /// The host leaves a lane before its end, and then no other lane waits for it.
 #[test]
 fn a_lane_that_the_host_leaves_ends_the_others() {
@@ -690,8 +737,8 @@ fn a_join_is_built_once_and_then_probed() {
     assert_eq!(failure.origin, b"tiforth_protocol\0");
     assert_eq!(run.push(1, None).unwrap(), PushStatus::Cancelled);
     let builds = || Fragment {
-        build: Some(&join),
-        ..Fragment::of(&[], 2, &[0, 1])
+        build: Some((&join, &[0, 1])),
+        ..Fragment::of(&[], 2, &[])
     };
     let mut lanes = [(); 2].map(|()| Received::lanes(1, 0));
     let [first, second] = &mut lanes;

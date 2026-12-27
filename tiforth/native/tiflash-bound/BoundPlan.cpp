@@ -427,7 +427,7 @@ public:
         const String & id,
         const String & req,
         std::shared_ptr<const Join> join_,
-        FragmentColumnsPtr columns_,
+        std::shared_ptr<const JoinColumns> placed_,
         std::shared_ptr<const HostSources> host_,
         JoinRunPtr target_,
         Observation & observation_)
@@ -439,7 +439,7 @@ public:
               req,
               join_->build.source())
         , join(std::move(join_))
-        , columns(std::move(columns_))
+        , placed(std::move(placed_))
         , host(std::move(host_))
         , target(std::move(target_))
         , observation(observation_)
@@ -463,7 +463,9 @@ private:
             ctx,
             log->identifier(),
             execId(),
-            {join->build, columns, host, std::move(joins), /*split_oversized_input=*/true},
+            {join->build, placed->build, host, std::move(joins), /*split_oversized_input=*/true},
+            *join,
+            *placed,
             target,
             observation);
         ctx.getDAGContext()->getJoinExecuteInfoMap()[execId()].join_build_profile_infos = group.getCurProfileInfos();
@@ -473,7 +475,7 @@ private:
     }
 
     const std::shared_ptr<const Join> join;
-    const FragmentColumnsPtr columns;
+    const std::shared_ptr<const JoinColumns> placed;
     std::shared_ptr<const HostSources> host;
     JoinRunPtr target;
     Observation & observation;
@@ -696,8 +698,8 @@ private:
             const auto & join = of.pipes[pipe].join;
             if (!join)
                 continue;
-            const auto & stated = *placed.pipes[pipe].join;
-            auto made = makeJoin(*join, stated, *host, ctx.getSettingsRef().max_block_size, observation);
+            const auto & stated = placed.pipes[pipe].join;
+            auto made = makeJoin(*join, *stated, *host, ctx.getSettingsRef().max_block_size, observation);
             const auto * why = std::get_if<ProgramDecline>(&made);
             RUNTIME_CHECK_MSG(!why, "TiForth no longer takes a planned join: {}", why->reason);
             runs[pipe] = std::get<JoinRunPtr>(std::move(made));
@@ -705,12 +707,12 @@ private:
                 of.pipes[pipe].id,
                 req_id,
                 join,
-                stated.build,
+                stated,
                 host,
                 runs[pipe],
                 observation);
             auto before = builder.breakPipeline(build);
-            build->joins = breakAtJoins(before, ctx, exec, join->build, *stated.build);
+            build->joins = breakAtJoins(before, ctx, exec, join->build, *stated->build);
             before.build();
             builder.setHasPipelineBreakerWaitTime(true);
         }
@@ -1809,6 +1811,11 @@ PhysicalPlanNodePtr planJoin(
         *audit);
     if (const auto * why = std::get_if<ProgramDecline>(&made))
         return decline(*why);
+
+    RuntimeFilterList filters;
+    for (const auto & one : fragment.pipes.back().join->key_filters)
+        filters.push_back(one.filter);
+    ctx.getDAGContext()->runtime_filter_mgr.registerRuntimeFilterList(filters);
 
     auto & info = ctx.getDAGContext()->getJoinExecuteInfoMap()[id];
     info.build_side_root_executor_id = built->execId();

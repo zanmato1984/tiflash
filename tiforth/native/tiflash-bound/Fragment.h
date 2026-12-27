@@ -164,6 +164,7 @@ struct Join
     PlanPtr conditions;
     std::vector<std::pair<size_t, size_t>> condition_reads; // the input and the place
     size_t in_equalities;
+    std::vector<KeyFilter> key_filters;
 };
 
 // The pipes for the bridge, which point into the fragment and into `placed`. The

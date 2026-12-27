@@ -1,11 +1,21 @@
 #pragma once
-#include "BoundPlan.h"
+#include <DataStreams/RuntimeFilter.h>
 
 #include <array>
 #include <functional>
 
+#include "BoundPlan.h"
+
 namespace DB::TiForthBound
 {
+// A runtime filter that a scan on the probe side takes from a key of the build
+// side.
+struct KeyFilter
+{
+    RuntimeFilterPtr filter;
+    size_t key; // among the keys of the join
+    DataTypePtr type;
+};
 // A tipb::Join as TiForth's HashJoin takes it. Left and right are the children
 // of the plan; which of them is built first does not change that.
 struct JoinPlan
@@ -30,6 +40,8 @@ struct JoinPlan
     // first `in_equalities` are the `=` of an IN: their NULL is not FALSE.
     std::optional<Conditions> pairs;
     size_t in_equalities = 0;
+    // Not registered yet, so no scan waits for them.
+    std::vector<KeyFilter> key_filters;
 };
 // The result that a fragment below the join computes as the column `slot` of a
 // child, 0 for the left one.

@@ -376,4 +376,72 @@ try
     }
 }
 CATCH
+
+// A scan on the probe side of a join, which skips the packs that no key of the
+// build side is in.
+class TiForthRuntimeFilterTest : public TiForthExecutorTest
+{
+public:
+    void initializeContext() override
+    {
+        ExecutorTest::initializeContext();
+        context.mockStorage()->setUseDeltaMerge(true);
+        // One row in a pack.
+        auto & settings = context.context->getSettingsRef();
+        settings.dt_segment_stable_pack_rows = 1;
+        settings.dt_segment_limit_rows = 1;
+        settings.dt_segment_delta_cache_limit_rows = 1;
+        settings.dt_segment_force_split_size = 70;
+        settings.enable_hash_join_v2 = false;
+        context.addMockDeltaMerge(
+            {"test_db", "probe"},
+            {{"id", TiDB::TP::TypeLongLong, false}, {"k", TiDB::TP::TypeLong}, {"v", TiDB::TP::TypeLong}},
+            {toVec<Int64>("id", {0, 1, 2}), toNullableVec<Int32>("k", {1, 2, 3}), toNullableVec<Int32>("v", {1, 2, 3})},
+            /*concurrency_hint=*/10);
+        const MockColumnInfoVec columns{{"k", TiDB::TP::TypeLong}, {"w", TiDB::TP::TypeLong}};
+        context.addExchangeReceiver(
+            "build",
+            columns,
+            {toNullableVec<Int32>("k", {2, 2, 3, 4, {}}), toNullableVec<Int32>("w", {2, 2, 3, 4, 5})});
+        context.addExchangeReceiver("nothing", columns);
+    }
+
+    // A join with the rows of `build` that pass `condition` reads `scanned` rows
+    // of the scan, with TiForth and without it.
+    void expectScanned(const String & build, const ASTPtr & condition, size_t scanned)
+    {
+        // The executors are numbered in the order in which they are made.
+        auto scan = context.scan("test_db", "probe", std::vector<int>{1});
+        auto built = context.receive(build);
+        if (condition)
+            built.filter(condition);
+        const String source = condition ? "selection_2" : "exchange_receiver_1";
+        mock::MockRuntimeFilter filter(1, col("k"), col("k"), source, "table_scan_0");
+        const auto request = likeTiDB(
+            scan.join(built, tipb::JoinType::TypeInnerJoin, {col("k")}, filter).build(context));
+        for (const size_t lanes : {1, 10})
+        {
+            SCOPED_TRACE(fmt::format("{} {} lanes={}", build, source, lanes));
+            const auto off = runArm(request, false, lanes);
+            auto on = runArm(request, true, lanes);
+            ASSERT_COLUMNS_EQ_UR(off.result(), on.result());
+            expectTiForth(on);
+            EXPECT_EQ(on.rows, off.rows);
+            EXPECT_EQ(on.rows["table_scan_0"], scanned);
+        }
+    }
+};
+
+TEST_F(TiForthRuntimeFilterTest, AScanReadsTheKeysOfTheBuildSide)
+try
+{
+    expectScanned("build", nullptr, 2);
+    // Only of the rows that enter the join.
+    expectScanned("build", gt(col("w"), number(2)), 1);
+    expectScanned("nothing", nullptr, 0);
+    // Too many values for a filter.
+    context.context->setSetting("rf_max_in_value_set", Field(static_cast<UInt64>(2)));
+    expectScanned("build", nullptr, 3);
+}
+CATCH
 } // namespace DB::tests
