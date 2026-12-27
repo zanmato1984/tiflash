@@ -56,12 +56,6 @@ bool AggSpillContext::updatePerThreadRevocableMemory(Int64 new_value, size_t thr
     if (new_value == 0)
         // new_value == 0 means no agg data to spill
         return false;
-    fiu_do_on(FailPoints::force_thread_0_no_agg_spill, {
-        if (thread_num == 0)
-        {
-            return false;
-        }
-    });
     if (auto_spill_mode)
     {
         AutoSpillStatus old_value = AutoSpillStatus::NEED_AUTO_SPILL;
@@ -72,14 +66,6 @@ bool AggSpillContext::updatePerThreadRevocableMemory(Int64 new_value, size_t thr
             /// the revocable_memory into account if current spill is on the way
             return true;
         bool ret = false;
-        fiu_do_on(FailPoints::random_marked_for_auto_spill, {
-            old_value = AutoSpillStatus::NO_NEED_AUTO_SPILL;
-            if (new_value > 0
-                && per_thread_auto_spill_status[thread_num].compare_exchange_strong(
-                    old_value,
-                    AutoSpillStatus::WAIT_SPILL_FINISH))
-                ret = true;
-        });
         return ret;
     }
     else
