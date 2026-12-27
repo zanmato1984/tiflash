@@ -486,7 +486,8 @@ try
             }
         }
     }
-    /// case 2, right join with right condition
+    /// case 2, right join with right condition. The mock does not declare the result of
+    /// the condition as TiDB does, so TiFlash runs this join itself.
     request = context.scan("outer_join_test", right_table_names[0])
                   .join(
                       context.scan("outer_join_test", left_table_names[0]),
@@ -528,7 +529,7 @@ try
                               0)
                           .project({fmt::format("{}.a", left_table_name), fmt::format("{}.b", right_table_name)})
                           .build(context);
-            if (right_table_name == "right_table_1_concurrency" && !runsTiForth())
+            if (right_table_name == "right_table_1_concurrency")
             {
                 ASSERT_THROW(executeStreams(request, original_max_streams), Exception)
                     << "left_table_name = " << left_table_name << ", right_table_name = " << right_table_name;
@@ -561,7 +562,7 @@ try
                               exchange_concurrency)
                           .project({fmt::format("{}.b", left_table_name), fmt::format("{}.a", exchange_name)})
                           .build(context);
-            if (exchange_concurrency == 1 && !runsTiForth())
+            if (exchange_concurrency == 1)
             {
                 ASSERT_THROW(executeStreams(request, original_max_streams), Exception);
             }
