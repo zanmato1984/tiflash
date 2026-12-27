@@ -669,6 +669,10 @@ mod tests {
         assert_eq!(offset_of!(NativeJoin, output), 72);
         assert_eq!(offset_of!(Stats, spilled), 32);
         assert_eq!(size_of::<Stats>(), 40);
+        assert_eq!(size_of::<FlashSpillFiles>(), 80);
+        assert_eq!(size_of::<NativeSpill>(), 120);
+        assert_eq!(offset_of!(NativeSpill, pressure), 88);
+        assert_eq!(offset_of!(NativeSpill, max_restore_rounds), 112);
     }
 
     #[test]
