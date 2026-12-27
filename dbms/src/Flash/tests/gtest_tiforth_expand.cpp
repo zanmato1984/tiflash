@@ -20,6 +20,7 @@
 #include <Common/TiFlashException.h>
 #include <DataTypes/DataTypeFactory.h>
 #include <DataTypes/DataTypeNullable.h>
+#include <DataTypes/DataTypeString.h>
 #include <Flash/Coprocessor/DAGCodec.h>
 #include <Flash/Planner/PhysicalPlan.h>
 #include <Flash/Planner/PhysicalPlanVisitor.h>
@@ -324,7 +325,8 @@ try
         expectSameRows(likeTiDB(request));
     }
 
-    // An argument of an aggregation keeps the values of a key.
+    // An argument of an aggregation keeps the values of a key. The request
+    // declares it nullable.
     const auto argument
         = rollup(sales().project({col("a"), col("b"), col("a")}), col("a"), col("b"), col("a")).build(context);
     for (auto & level : *argument->mutable_root_executor()->mutable_expand2()->mutable_proj_exprs())
@@ -334,7 +336,7 @@ try
         createColumns(
             {toNullableVec<Int64>({1, 2, 3, 4, 1, 2, 3, 4, {}, {}, {}, {}}),
              toNullableVec<String>({"x", {}, "zzz", "", {}, {}, {}, {}, {}, {}, {}, {}}),
-             toVec<Int64>({1, 2, 3, 4, 1, 2, 3, 4, 1, 2, 3, 4}),
+             toNullableVec<Int64>({1, 2, 3, 4, 1, 2, 3, 4, 1, 2, 3, 4}),
              toVec<UInt64>({3, 3, 3, 3, 1, 1, 1, 1, 0, 0, 0, 0})}),
         on);
 }
@@ -544,7 +546,9 @@ try
                                 MockVecColumnNameVec{MockColumnNameVec{"a"}},
                                 MockVecColumnNameVec{MockColumnNameVec{"a", "b"}}})
                             .build(context);
-    EXPECT_EQ(plannedTypes(always), (Strings{"Int64", "Nullable(String)", "Nullable(Int64)", "UInt64"}));
+    EXPECT_EQ(
+        plannedTypes(always),
+        (Strings{"Int64", DataTypeString::getNullableDefaultName(), "Nullable(Int64)", "UInt64"}));
     ASSERT_COLUMNS_EQ_UR(
         createColumns(
             {toNullableVec<Int64>({1, 2, 3, 4, 1, 2, 3, 4}),
