@@ -105,6 +105,81 @@ BoundFlashPlan * tiflash_bind_plan(
     BoundFlashMessage);
 bool tiflash_plan_may_report(const BoundFlashPlan *);
 void tiflash_drop_plan(BoundFlashPlan *);
+// A TopN or a Sort. Its keys are columns as tiflash_bind_plan takes them, NULL
+// first or, for one that is `descending`, last. A TopN hands on `limit` rows, and a
+// Sort, with a null `limit`, all of them, on pages of up to `page_rows` rows. With
+// `per_lane` each lane orders its own rows, otherwise all rows come in one order,
+// on the first lane. Null with origin "tiforth_catalog_decline" for a key that
+// TiForth has no order for.
+struct BoundFlashOrder;
+BoundFlashOrder * tiflash_bind_order(
+    const BoundFlashType *,
+    const BoundFlashResult *,
+    const bool * descending,
+    size_t keys,
+    const uint64_t * limit,
+    bool per_lane,
+    size_t page_rows,
+    BoundFlashMessage);
+void tiflash_drop_order(BoundFlashOrder *);
+// A function of a window: its tipb ExprType, the declared type of its result, and
+// the expressions of its arguments.
+struct BoundFlashWindowFunction
+{
+    int32_t tp;
+    BoundFlashField result;
+    const size_t * arguments;
+    size_t argument_count;
+};
+static_assert(sizeof(BoundFlashWindowFunction) == 56);
+// One end of a frame, with its tipb WindowBoundType. A ROWS frame counts `offset`
+// rows. A RANGE frame compares its key with the expression `range`, the key plus or
+// minus an offset, which is null for the current row and an unbounded end.
+struct BoundFlashWindowBound
+{
+    int32_t kind;
+    bool unbounded;
+    uint64_t offset;
+    const size_t * range;
+};
+struct BoundFlashWindowFrame
+{
+    int32_t kind; // tipb WindowFrameType
+    BoundFlashWindowBound start, end;
+};
+static_assert(sizeof(BoundFlashWindowFrame) == 56);
+// A Window over rows that come in the order of its keys, the partitions of a lane
+// one after the other. A key is a column that the window reads, by its slot.
+struct BoundFlashWindowPlan
+{
+    const size_t * partition_keys;
+    size_t partition_count;
+    const size_t * order_keys;
+    size_t order_count;
+    bool descending; // the first order key
+    const BoundFlashWindowFrame * frame; // null without one
+    const BoundFlashWindowFunction * functions;
+    size_t function_count;
+};
+static_assert(sizeof(BoundFlashWindowPlan) == 64);
+// The columns and expressions are those of tiflash_bind_plan. A page that the window
+// hands on has up to `page_rows` rows. Null with origin "tiforth_catalog_decline" for
+// a window that TiForth does not run.
+struct BoundFlashWindow;
+BoundFlashWindow * tiflash_bind_window(
+    const BoundFlashWindowPlan *,
+    const BoundFlashType *,
+    const BoundFlashResult *,
+    size_t width,
+    const BoundFlashExpr *,
+    size_t nodes,
+    size_t page_rows,
+    BoundFlashDagSettings,
+    BoundFlashMessage);
+// Its results as those of a plan, which the members above it read. The window owns
+// them.
+const BoundFlashPlan * tiflash_window_results(const BoundFlashWindow *);
+void tiflash_drop_window(BoundFlashWindow *);
 // The native carrier of an integer column. TiFlash stores every TiDB integer
 // at its declared width (TiDBTypes.h), and the bridge borrows that
 // ColumnVector<T> buffer. A carrier that differs from TiForth's declared width
@@ -300,15 +375,27 @@ struct BoundFlashLevels
     const uint8_t * absent;
     size_t sources;
 };
+// Where the lanes of an order put the rows that they do not keep in memory. After
+// each page a lane asks whether to write the rows that it has, which take `held`
+// bytes, and one last time when its input has `ended`. What it keeps then stays in
+// memory. Several lanes ask at the same time. `state` outlives the run.
+struct BoundFlashOrderSpill
+{
+    FlashSpillFiles files;
+    void * state;
+    bool (*requested)(void * state, size_t lane, size_t held, bool ended);
+};
+static_assert(sizeof(BoundFlashOrderSpill) == 96);
 struct BoundFlashJoinRun;
 struct BoundFlashFragmentPipe
 {
     const BoundFlashPlan * plan;
-    // The page columns the plan reads, in its slot order.
+    // The page columns the plan or the window reads, in its slot order, or those of
+    // the keys of the order.
     const size_t * input_slots;
     size_t input_count;
-    // The page columns a Projection hands on ahead of its results. A Filter
-    // hands on its page.
+    // The page columns that a Projection or a window hands on ahead of its results,
+    // or an order. A Filter hands on its page.
     const size_t * carried_slots;
     size_t carried_count;
     // A LIMIT in place of a plan: the rows it passes over all lanes.
@@ -317,6 +404,12 @@ struct BoundFlashFragmentPipe
     BoundFlashLevels levels;
     // The probe of a join in place of a plan.
     const BoundFlashJoinRun * join;
+    // A TopN or a Sort in place of a plan.
+    const BoundFlashOrder * order;
+    // Null for one that keeps all rows in memory.
+    const BoundFlashOrderSpill * order_spill;
+    // A Window, with its results as the plan.
+    const BoundFlashWindow * window;
     // A Filter that keeps every row and adds a column to its page: whether the
     // row passed.
     bool flags;
@@ -452,9 +545,9 @@ void tiflash_join_stats(const BoundFlashJoinRun *, BoundFlashJoinStats *);
 void tiflash_drop_join(BoundFlashJoinRun *);
 struct BoundFlashRun;
 // The pipe descriptors are borrowed for compilation, the sources and the joins
-// for the call. Lane memory leases transfer regardless of outcome; the host keeps
-// each sink live while it drives its lane. The barriers outlive the run. The host
-// prepares them for `stages` stages before a lane runs.
+// for the call. Lane memory leases and the files of the orders transfer regardless
+// of outcome; the host keeps each sink live while it drives its lane. The barriers
+// outlive the run. The host prepares them for `stages` stages before a lane runs.
 BoundFlashRun * tiflash_start_expression_fragment(
     const BoundFlashFragmentPipe *,
     size_t pipe_count,

@@ -2,8 +2,11 @@
 #include <Columns/ColumnNullable.h>
 #include <Columns/ColumnString.h>
 #include <Common/Exception.h>
+#include <Common/ThresholdUtils.h>
+#include <Core/FineGrainedOperatorSpillContext.h>
 #include <DataTypes/DataTypeNullable.h>
 #include <Flash/Coprocessor/DAGContext.h>
+#include <Flash/Coprocessor/InterpreterUtils.h>
 #include <Flash/Executor/PipelineExecutorContext.h>
 #include <Flash/Pipeline/Exec/PipelineExecBuilder.h>
 #include <Interpreters/Context.h>
@@ -13,6 +16,7 @@
 #include <atomic>
 #include <limits>
 
+#include "../tiflash-spill/OrderSpill.h"
 #include "../tiflash/Barriers.h"
 #include "BoundDiagnostic.h"
 #include "FoldedProfile.h"
@@ -94,6 +98,8 @@ struct SharedRun
     // The joins that the lanes probe, and then the one that they build.
     std::vector<JoinRunPtr> joins;
     size_t probed = 0;
+    // Of the orders that can write rows to files.
+    std::vector<TiForthSpill::OrderSpillPtr> orders;
     // The lanes that the host is not done with.
     std::atomic_size_t running = 0;
     size_t stages = 0;
@@ -130,6 +136,7 @@ public:
         : shared(shared_)
         , ctx(ctx_)
         , audit(audit_)
+        , query(exec)
         , number(number_)
         , folded(std::move(folded_))
         , memory(std::make_shared<LaneMemory>(LaneMemory{exec.getMemoryTracker(), {}}))
@@ -171,10 +178,11 @@ protected:
             pending = std::move(block);
     }
 
-    // Go on until there is a page or something to wait for.
+    // Go on until there is a page or something to wait for. The steps of a join or an
+    // order between two pages can take long.
     Turn advance()
     {
-        while (true)
+        while (!query.isCancelled())
         {
             auto * run = shared->run.get();
             written = false;
@@ -206,6 +214,7 @@ protected:
             if (rc == bound_flash_writes)
                 return Turn::Writes;
         }
+        return Turn::Cancelled;
     }
     // The work that the lane waits for after Reads or Writes. The next `advance` has
     // its outcome.
@@ -316,6 +325,8 @@ private:
             for (const auto & join : shared->joins)
                 if (join->files)
                     join->files->rethrowFailure();
+            for (const auto & order : shared->orders)
+                order->files->rethrowFailure();
             if (refused)
                 std::rethrow_exception(refused);
             audit.recordFailure(failure);
@@ -384,6 +395,7 @@ private:
         }
     }
 
+    const PipelineExecutorContext & query;
     const size_t number;
     FoldedProfile folded;
     std::shared_ptr<LaneMemory> memory;
@@ -684,6 +696,48 @@ struct BuildTarget
     std::vector<size_t> keys;
 };
 
+// The temporary files of an order in `lanes` lanes, if its memory has a limit. TiFlash
+// counts `per_lane` lanes as one operator, as it does for a native Sort.
+TiForthSpill::OrderSpillPtr orderSpill(
+    PipelineExecutorContext & exec,
+    const Context & ctx,
+    const String & id,
+    size_t lanes,
+    bool per_lane)
+{
+    const size_t threshold = ctx.getSettingsRef().max_bytes_before_external_sort;
+    const bool automatic = ctx.getDAGContext()->isInAutoSpillMode();
+    if (!threshold && !automatic)
+        return {};
+    const auto log = Logger::get(id);
+    auto spill = std::make_shared<TiForthSpill::OrderSpill>(
+        TiForthSpill::openFiles(ctx, id + "_sort", log),
+        lanes,
+        getAverageThreshold(threshold, lanes),
+        log);
+    if (automatic && per_lane && lanes > 1)
+    {
+        const auto together = std::make_shared<FineGrainedOperatorSpillContext>("sort", log);
+        spill->registerContexts([&](const auto & lane) { together->addOperatorSpillContext(lane); });
+        exec.registerOperatorSpillContext(together);
+    }
+    else
+        spill->registerContexts([&](const auto & lane) { exec.registerOperatorSpillContext(lane); });
+    return spill;
+}
+
+// The lanes that `fragment` reads: one, if it starts with a window over all rows.
+void gather(
+    PipelineExecutorContext & exec,
+    PipelineExecGroupBuilder & group,
+    Context & ctx,
+    const String & req,
+    const Fragment & fragment)
+{
+    if (fragment.readsOneLane())
+        executeUnion(exec, group, ctx.getSettingsRef().max_buffered_bytes_in_executor, Logger::get(req));
+}
+
 // Start the run of `plan` on operators that `make` gives for each lane. Its pages
 // go to `build` or, without a join, to the operators. `folded` are the executors
 // other than the one that the operators stand for.
@@ -732,15 +786,32 @@ auto start(
     const auto sources = handles(*plan.host, columns.sources);
     std::vector<BoundFlashLane> lanes;
     lanes.reserve(concurrency);
+    std::vector<BoundFlashOrderSpill> files;
+    files.reserve(pipes.size());
     try
     {
         for (const auto & op : operators)
             lanes.push_back(op->exported());
+        for (size_t pipe = 0; pipe < pipes.size(); ++pipe)
+        {
+            const auto & stated = plan.fragment.pipes[pipe];
+            if (!stated.order)
+                continue;
+            const auto id = fmt::format("{}_{}", req, stated.id);
+            const auto spill = orderSpill(exec, ctx, id, concurrency, stated.order->per_lane);
+            if (!spill)
+                continue;
+            shared->orders.push_back(spill);
+            files.push_back({TiForthSpill::bridge(spill->files), spill.get(), TiForthSpill::OrderSpill::requested});
+            pipes[pipe].order_spill = &files.back();
+        }
     }
     catch (...)
     {
         for (auto & lane : lanes)
             lane.memory.drop(lane.memory.account);
+        for (auto & file : files)
+            file.files.release(file.files.files);
         throw;
     }
     const auto & exports = build ? build->keys : columns.exports;
@@ -889,6 +960,7 @@ void install(
     require(origins.size() == result.columns(), "a fragment result column has no source");
     if (!group.concurrency())
         return;
+    gather(exec, group, ctx, req, run.fragment);
     auto folded = ids(run.fragment.executors());
     folded.pop_back(); // the last one owns the transforms
     auto transforms = start(
@@ -927,6 +999,7 @@ void installBuild(
 {
     if (!group.concurrency())
         return;
+    gather(exec, group, ctx, req, run.fragment);
     BuildTarget build{.join = target, .keys = {}};
     for (const auto & filter : join.key_filters)
     {

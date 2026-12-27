@@ -8,12 +8,15 @@ use super::{
 mod columns;
 mod expand;
 mod join;
+mod order;
 mod plan;
 mod stream;
+mod window;
 use crate::stages::HostBarriers;
 use arrow_schema::ArrowError;
 pub(crate) use columns::{ColumnSource, Composition, HostField};
 use std::{
+    cell::Cell,
     ffi::{c_char, c_void},
     panic::{AssertUnwindSafe, catch_unwind},
     ptr,
@@ -251,13 +254,83 @@ pub unsafe extern "C" fn tiflash_drop_plan(p: *mut plan::Plan) {
         drop(unsafe { Box::from_raw(p) })
     }
 }
+/// `limit` is null for a Sort.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tiflash_bind_order(
+    types: *const native_type::FieldType,
+    below: *const plan::Below<'_>,
+    descending: *const bool,
+    keys: usize,
+    limit: *const u64,
+    per_lane: bool,
+    page_rows: usize,
+    msg: Message,
+) -> *mut order::Order {
+    msg.run(|| unsafe {
+        order::bind(
+            slice(types, keys)?,
+            slice(below, keys)?,
+            slice(descending, keys)?,
+            limit.as_ref().copied(),
+            per_lane,
+            page_rows,
+        )
+    })
+    .map_or(ptr::null_mut(), |order| Box::into_raw(Box::new(order)))
+}
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tiflash_drop_order(order: *mut order::Order) {
+    if !order.is_null() {
+        drop(unsafe { Box::from_raw(order) })
+    }
+}
+/// The columns are those of `tiflash_bind_plan`. `window` names them and the
+/// expressions by their places.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tiflash_bind_window(
+    window: &window::NativeWindow,
+    fields: *const native_type::FieldType,
+    below: *const plan::Below<'_>,
+    width: usize,
+    exprs: *const plan::Expr,
+    nodes: usize,
+    page_rows: usize,
+    dag: crate::dag::DagSettings,
+    msg: Message,
+) -> *mut window::Window {
+    msg.run(|| unsafe {
+        window::bind(
+            window,
+            slice(fields, width)?,
+            slice(below, width)?,
+            slice(exprs, nodes)?,
+            page_rows,
+            &dag,
+        )
+    })
+    .map_or(ptr::null_mut(), |window| Box::into_raw(Box::new(window)))
+}
+/// The results as those of a plan, for the members above. They live as long as
+/// `window`.
+#[unsafe(no_mangle)]
+pub extern "C" fn tiflash_window_results(window: &window::Window) -> *const plan::Plan {
+    window.results()
+}
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tiflash_drop_window(window: *mut window::Window) {
+    if !window.is_null() {
+        drop(unsafe { Box::from_raw(window) })
+    }
+}
 #[repr(C)]
 pub struct FragmentPipe {
     plan: *const plan::Plan,
-    /// The page columns the plan reads, in its slot order.
+    /// The page columns the plan or the window reads, in its slot order, or those
+    /// of the keys of the order.
     input_slots: *const usize,
     input_count: usize,
-    /// The page columns a Projection keeps, ahead of its results.
+    /// The page columns that a Projection or a window keeps, ahead of its results,
+    /// or an order.
     carried_slots: *const usize,
     carried_count: usize,
     /// A LIMIT without a plan: the rows it passes over all lanes.
@@ -266,6 +339,12 @@ pub struct FragmentPipe {
     levels: expand::NativeLevels,
     /// The probe of a join without a plan.
     join: *const Arc<join::Join>,
+    /// A TopN or a Sort without a plan.
+    order: *const order::Order,
+    /// Null for one that keeps all its rows in memory.
+    order_spill: *const order::NativeSpill,
+    /// A Window, whose results `plan` has.
+    window: *const window::Window,
     /// A Filter that keeps every row and appends whether it passed.
     flags: bool,
 }
@@ -287,12 +366,36 @@ pub struct FragmentColumns {
 }
 
 impl FragmentPipe {
-    unsafe fn member(&self) -> Result<stream::Member<'_>, Failure> {
+    /// Call it once.
+    unsafe fn take_spill(&self) -> Option<order::NativeSpill> {
+        (!self.order_spill.is_null()).then(|| unsafe { ptr::read(self.order_spill) })
+    }
+
+    /// `spill` has the files of an order.
+    unsafe fn member<'a>(
+        &'a self,
+        spill: Option<&'a Cell<Option<order::NativeSpill>>>,
+    ) -> Result<stream::Member<'a>, Failure> {
         if let Some(levels) = unsafe { self.levels.get() }? {
             return Ok(stream::Member::Expand(levels));
         }
         if let Some(join) = unsafe { self.join.as_ref() } {
             return Ok(stream::Member::Join(join));
+        }
+        if let Some(order) = unsafe { self.order.as_ref() } {
+            return Ok(stream::Member::Order(order::PlannedOrder {
+                order,
+                keys: unsafe { slice(self.input_slots, self.input_count) }?,
+                carried: unsafe { slice(self.carried_slots, self.carried_count) }?,
+                spill,
+            }));
+        }
+        if let Some(window) = unsafe { self.window.as_ref() } {
+            return Ok(stream::Member::Window(window::PlannedWindow {
+                window,
+                inputs: unsafe { slice(self.input_slots, self.input_count) }?,
+                carried: unsafe { slice(self.carried_slots, self.carried_count) }?,
+            }));
         }
         match unsafe { self.limit.as_ref() } {
             Some(&rows) => Ok(stream::Member::Limit(rows)),
@@ -324,7 +427,7 @@ pub(crate) struct Prefix<'a> {
 pub(crate) unsafe fn prefix(pipes: &[FragmentPipe], width: usize) -> Result<Prefix<'_>, Failure> {
     let members = pipes
         .iter()
-        .map(|pipe| unsafe { pipe.member() })
+        .map(|pipe| unsafe { pipe.member(None) })
         .collect::<Result<Vec<_>, _>>()?;
     let composition = Composition::new(width, &members)?;
     Ok(Prefix {
@@ -425,9 +528,13 @@ pub unsafe extern "C" fn tiflash_start_expression_fragment(
         let lanes = (0..lane_count)
             .map(|index| unsafe { ptr::read(lanes.add(index)) })
             .collect();
-        let members = unsafe { slice(pipes, pipe_count) }?
-            .iter()
-            .map(|pipe| unsafe { pipe.member() })
+        let pipes = unsafe { slice(pipes, pipe_count) }?;
+        // As it transfers the files of every order.
+        let spills: Vec<_> = (pipes.iter())
+            .map(|pipe| Cell::new(unsafe { pipe.take_spill() }))
+            .collect();
+        let members = (pipes.iter().zip(&spills))
+            .map(|(pipe, spill)| unsafe { pipe.member(Some(spill)) })
             .collect::<Result<Vec<_>, Failure>>()?;
         let built = unsafe { slice(columns.built, columns.built_count) }?;
         let fragment = stream::Fragment {

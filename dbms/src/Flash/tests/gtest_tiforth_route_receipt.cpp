@@ -21,6 +21,7 @@
 #include "../../../../tiforth/native/tiflash/QueryAllocator.h"
 // clang-format on
 
+#include <Common/FailPoint.h>
 #include <Common/MemoryTrackerSetter.h>
 #include <Common/TiFlashException.h>
 #include <DataTypes/DataTypeEnum.h>
@@ -32,6 +33,7 @@
 #include <Flash/Planner/PhysicalPlanVisitor.h>
 #include <IO/Buffer/WriteBufferFromString.h>
 #include <Interpreters/Context.h>
+#include <Parsers/ASTOrderByElement.h>
 #include <Poco/JSON/Array.h>
 #include <Poco/JSON/Object.h>
 #include <Poco/JSON/Parser.h>
@@ -48,7 +50,14 @@
 #include <string_view>
 #include <tuple>
 
-namespace DB::tests
+namespace DB
+{
+namespace FailPoints
+{
+extern const char exception_during_spill[];
+extern const char random_marked_for_auto_spill[];
+} // namespace FailPoints
+namespace tests
 {
 namespace
 {
@@ -227,10 +236,33 @@ public:
             signedCalls(child);
     }
 
+    // ORDER BY the expressions, each with whether it is descending.
+    static ASTPtr orderBy(const std::vector<std::pair<ASTPtr, bool>> & keys)
+    {
+        auto items = std::make_shared<ASTExpressionList>();
+        for (const auto & [key, desc] : keys)
+        {
+            const int direction = desc ? -1 : 1;
+            ASTPtr no_locale;
+            items->children.push_back(std::make_shared<ASTOrderByElement>(direction, direction, false, no_locale));
+            items->children.back()->children.push_back(key);
+        }
+        return items;
+    }
+
+    // A key is such a call, or names a column that may be the result of one.
+    static void signedKey(tipb::Expr & expr)
+    {
+        if (expr.tp() == tipb::ExprType::ColumnRef)
+            expr.mutable_field_type()->set_flag(
+                expr.field_type().flag() & ~static_cast<UInt32>(TiDB::ColumnFlagUnsigned));
+        signedCalls(expr);
+    }
+
     static std::shared_ptr<tipb::DAGRequest> likeTiDB(std::shared_ptr<tipb::DAGRequest> request)
     {
         auto * executor = request->mutable_root_executor();
-        while (!executor->has_tbl_scan())
+        while (!executor->has_tbl_scan() && !executor->has_exchange_receiver())
         {
             if (executor->has_selection())
             {
@@ -246,14 +278,39 @@ public:
             }
             else if (executor->has_limit())
                 executor = executor->mutable_limit()->mutable_child();
+            else if (executor->has_topn())
+            {
+                for (auto & item : *executor->mutable_topn()->mutable_order_by())
+                    signedKey(*item.mutable_expr());
+                executor = executor->mutable_topn()->mutable_child();
+            }
+            else if (executor->has_sort())
+            {
+                for (auto & item : *executor->mutable_sort()->mutable_byitems())
+                    signedKey(*item.mutable_expr());
+                executor = executor->mutable_sort()->mutable_child();
+            }
+            else if (executor->has_window())
+            {
+                auto & window = *executor->mutable_window();
+                for (auto * keys : {window.mutable_partition_by(), window.mutable_order_by()})
+                    for (auto & item : *keys)
+                        signedKey(*item.mutable_expr());
+                if (window.frame().start().has_frame_range())
+                    signedCalls(*window.mutable_frame()->mutable_start()->mutable_frame_range());
+                if (window.frame().end().has_frame_range())
+                    signedCalls(*window.mutable_frame()->mutable_end()->mutable_frame_range());
+                executor = window.mutable_child();
+            }
             else if (executor->has_aggregation())
                 executor = executor->mutable_aggregation()->mutable_child();
             else
                 throw Exception("likeTiDB expects unary executors over a table scan");
         }
-        for (auto & column : *executor->mutable_tbl_scan()->mutable_columns())
-            if (column.tp() == TiDB::TypeString)
-                column.set_collation(-TiDB::ITiDBCollator::UTF8MB4_BIN);
+        if (executor->has_tbl_scan())
+            for (auto & column : *executor->mutable_tbl_scan()->mutable_columns())
+                if (column.tp() == TiDB::TypeString)
+                    column.set_collation(-TiDB::ITiDBCollator::UTF8MB4_BIN);
         return request;
     }
 
@@ -980,9 +1037,9 @@ try
 }
 CATCH
 
-// A native Window describes its columns by type alone. The native Projection
-// above a Filter or LIMIT of TiForth still finds a column to run its function on.
-TEST_F(TiForthRouteReceiptTest, ANativeFunctionReadsAWindowThroughAFragment)
+// The native Projection above a fragment with a Window finds a column to run its
+// function on.
+TEST_F(TiForthRouteReceiptTest, ANativeFunctionReadsAWindowOfAFragment)
 try
 {
     enablePipeline(true);
@@ -1119,7 +1176,8 @@ try
 CATCH
 
 // The build tasks of an aggregation reach a LIMIT in no order, so it runs in
-// a fragment of its own, and the aggregation's record says so.
+// a fragment of its own, and the aggregation's record says so. The rows of a
+// TopN come after their input has ended, with the same effect.
 TEST_F(TiForthRouteReceiptTest, AggregationEndsTheFragmentAtALimit)
 try
 {
@@ -1130,36 +1188,647 @@ try
         context.context->setSetting("tiforth_enabled", Field(was_enabled));
         context.context->setSetting("tiforth_route_receipt", Field(was_receipt));
     });
-    for (const auto & [filtered, limited] : {std::pair{true, false}, {true, true}, {false, true}})
+    enum Cut
+    {
+        NoCut,
+        AtLimit,
+        AtTopN,
+    };
+    for (const auto & [filtered, cut] :
+         {std::pair{true, NoCut}, {true, AtLimit}, {false, AtLimit}, {true, AtTopN}, {false, AtTopN}})
     {
         for (const size_t lanes : {1, 4})
         {
-            SCOPED_TRACE(fmt::format("filtered={} limited={} lanes={}", filtered, limited, lanes));
+            SCOPED_TRACE(fmt::format("filtered={} cut={} lanes={}", filtered, static_cast<int>(cut), lanes));
             auto input = context.scan("test_db", "receipt");
             if (filtered)
                 input.filter(gt(col("b"), lit(Field(Int64{4}))));
-            if (limited)
+            if (cut == AtLimit)
                 input.limit(2);
+            else if (cut == AtTopN)
+                input.topN("b", true, 2);
             const auto request = likeTiDB(input.aggregation({Count(col("b"))}, {}).build(context));
             const auto off = runArm(request, false, true, lanes);
             const auto on = runArm(request, true, true, lanes);
-            ASSERT_COLUMNS_EQ_R(off.result, on.result);
+            // Each lane of a small native TopN hands on its own first rows, for the
+            // TopN of TiDB above it. TiForth hands on the first ones of all lanes.
+            if (cut == AtTopN && lanes > 1)
+                ASSERT_COLUMNS_EQ_R(ColumnsWithTypeAndName{toVec<UInt64>({2})}, on.result);
+            else
+                ASSERT_COLUMNS_EQ_R(off.result, on.result);
             const auto & aggregate = request->root_executor();
             const auto & child = aggregate.aggregation().child();
             const auto routes = byPlan(on.records);
             const auto & root = routes.at(aggregate.executor_id());
             EXPECT_EQ(root->getValue<String>("engine"), "tiforth");
-            EXPECT_EQ(root->optValue<String>("segment_cut", ""), limited ? "segment.chain_tasks" : "");
+            EXPECT_EQ(root->optValue<String>("segment_cut", ""), cut ? "segment.chain_tasks" : "");
             EXPECT_EQ(routes.at(child.executor_id())->getValue<String>("engine"), "tiforth");
             EXPECT_EQ(
                 routes.at(child.executor_id())->optValue<String>("folded_into", ""),
-                limited ? "" : aggregate.executor_id());
-            if (filtered && limited)
-                EXPECT_EQ(
-                    routes.at(child.limit().child().executor_id())->getValue<String>("folded_into"),
-                    child.executor_id());
+                cut ? "" : aggregate.executor_id());
+            const auto & below = cut == AtTopN ? child.topn().child() : child.limit().child();
+            if (filtered && cut)
+                EXPECT_EQ(routes.at(below.executor_id())->getValue<String>("folded_into"), child.executor_id());
         }
     }
+}
+CATCH
+
+// The rows of a TopN come in one order from all lanes, so they are those of a
+// native TopN on one lane. It is a member of the fragment, above or below any
+// other.
+TEST_F(TiForthRouteReceiptTest, TopNOrdersTheRowsOfAllLanes)
+try
+{
+    enablePipeline(true);
+    const auto settings = context.context->getSettingsRef();
+    SCOPE_EXIT({ context.context->setSettings(settings); });
+    // Less than the rows of a lane and of some results.
+    context.context->setSetting("max_block_size", Field(UInt64{5}));
+    constexpr Int64 rows = 40;
+    std::vector<std::optional<Int64>> a, b;
+    std::vector<std::optional<String>> s;
+    for (Int64 row = 0; row < rows; ++row)
+    {
+        const Int64 mixed = row * 7 % rows;
+        a.push_back(mixed == 11 ? std::optional<Int64>{} : mixed);
+        b.push_back(row % 9 == 4 ? std::optional<Int64>{} : row % 4);
+        s.push_back(std::string(row % 3, 'x') + std::to_string(mixed));
+    }
+    context.addMockTable(
+        {"test_db", "ordered"},
+        {{"a", TiDB::TP::TypeLongLong}, {"b", TiDB::TP::TypeLongLong}, {"s", TiDB::TP::TypeString}},
+        {toNullableVec<Int64>("a", a), toNullableVec<Int64>("b", b), toNullableVec<String>("s", s)});
+    const auto scan = [&] {
+        return context.scan("test_db", "ordered");
+    };
+    const auto positive = gt(col("b"), lit(Field(Int64{0})));
+    const auto next = plusInt(col("b"), lit(Field(Int64{1})));
+    const auto seven = lit(Field(UInt64{7}));
+    const MockOrderByItemVec b_a{{"b", true}, {"a", false}};
+    const std::vector<std::pair<String, std::shared_ptr<tipb::DAGRequest>>> cases{
+        {"over a scan", scan().topN(b_a, 7).build(context)},
+        {"all rows", scan().topN(b_a, 100).build(context)},
+        {"NULL first", scan().topN("a", false, 3).build(context)},
+        {"NULL last", scan().topN("a", true, 100).build(context)},
+        {"by a string", scan().topN("s", false, 11).build(context)},
+        {"over a Filter", scan().filter(positive).topN(b_a, 7).build(context)},
+        {"by a computed column",
+         scan()
+             .project({next, col("a"), col("s")})
+             .topN(MockOrderByItemVec{{next->getColumnName(), true}, {"a", false}}, 7)
+             .build(context)},
+        {"below a Projection", scan().topN(b_a, 7).project({next, col("s")}).build(context)},
+        {"below a Filter", scan().topN(b_a, 20).filter(positive).build(context)},
+        {"below a LIMIT", scan().topN(b_a, 20).limit(9).build(context)},
+        {"below a TopN", scan().topN(b_a, 20).topN("a", false, 6).build(context)},
+        {"by a call", scan().topN(orderBy({{next, true}, {col("a"), false}}), seven).build(context)},
+        {"by calls over a Projection",
+         scan()
+             .project({next, col("a")})
+             .topN(orderBy({{plusInt(col("a"), lit(Field(Int64{5}))), true}}), seven)
+             .project({col("a")})
+             .build(context)},
+        {"by a constant too",
+         scan().topN(orderBy({{lit(Field(UInt64{1})), true}, {col("a"), true}}), seven).build(context)},
+    };
+    for (const auto & [name, request] : cases)
+    {
+        likeTiDB(request);
+        const auto off = runArm(request, false, true);
+        for (const size_t lanes : {1, 4})
+        {
+            SCOPED_TRACE(fmt::format("{} lanes={}", name, lanes));
+            const auto on = runArm(request, true, true, lanes);
+            ASSERT_COLUMNS_EQ_R(off.result, on.result);
+            const auto & root = request->root_executor();
+            for (const auto & [id, record] : byPlan(on.records))
+            {
+                if (record->getValue<String>("engine") == "host" || id.ends_with(":final_projection"))
+                    continue;
+                EXPECT_EQ(record->getValue<String>("engine"), "tiforth") << id;
+                EXPECT_EQ(record->optValue<String>("folded_into", root.executor_id()), root.executor_id()) << id;
+            }
+        }
+    }
+    // TiDB plans no TopN of no rows. The native one takes 0 for all rows.
+    const auto none = likeTiDB(scan().topN(b_a, 0).build(context));
+    EXPECT_EQ(Block(runArm(none, true, false, 4).result).rows(), 0U);
+}
+CATCH
+
+// Keys compare as in TiDB: strings under their collation, -0.0 as 0.0, NULL as
+// the smallest value.
+TEST_F(TiForthRouteReceiptTest, TopNComparesEachKindOfKey)
+try
+{
+    enablePipeline(true);
+    const auto settings = context.context->getSettingsRef();
+    const auto collation = context.getCollation();
+    SCOPE_EXIT({
+        context.context->setSettings(settings);
+        context.setCollation(collation);
+    });
+    const auto day = [](UInt8 number) {
+        return MyDate(2024, 2, number).toPackedUInt();
+    };
+    const auto second = [](UInt8 number) {
+        return MyDateTime(2024, 2, 29, 23, 59, number, 0).toPackedUInt();
+    };
+    context.addMockTable(
+        {"test_db", "keys"},
+        {{"id", TiDB::TP::TypeLongLong, false},
+         {"tiny", TiDB::TP::TypeTiny},
+         {"f", TiDB::TP::TypeFloat},
+         {"d", TiDB::TP::TypeDouble},
+         {"day", TiDB::TP::TypeDate},
+         {"at", TiDB::TP::TypeDatetime},
+         {"s", TiDB::TP::TypeString}},
+        {toVec<Int64>("id", {1, 2, 3, 4, 5, 6, 7, 8}),
+         toNullableVec<Int8>("tiny", {3, -128, {}, 127, 3, 0, {}, -1}),
+         toNullableVec<Float32>("f", {0.0f, -0.0f, 1.5f, {}, -1.5f, 0.0f, 1.5f, {}}),
+         toNullableVec<Float64>("d", {-0.0, 0.0, {}, 2.5, 1e300, -1e300, 2.5, -0.0}),
+         toNullableVec<MyDate>("day", {day(3), {}, day(1), day(29), day(3), {}, day(2), day(1)}),
+         toNullableVec<MyDateTime>("at", {second(3), {}, second(1), second(59), second(3), {}, second(2), second(1)}),
+         toNullableVec<String>("s", {"b", "A", "a", {}, "B ", "", "a ", "ab"})});
+    context.setCollation(TiDB::ITiDBCollator::UTF8MB4_GENERAL_CI);
+    for (const auto * const key : {"tiny", "f", "d", "day", "at", "s"})
+    {
+        for (const bool desc : {false, true})
+        {
+            const auto request
+                = context.scan("test_db", "keys").topN(MockOrderByItemVec{{key, desc}, {"id", true}}, 6).build(context);
+            for (auto & column : *request->mutable_root_executor()
+                                      ->mutable_topn()
+                                      ->mutable_child()
+                                      ->mutable_tbl_scan()
+                                      ->mutable_columns())
+                if (column.tp() == TiDB::TypeString)
+                    column.set_collation(-TiDB::ITiDBCollator::UTF8MB4_GENERAL_CI);
+            const auto off = runArm(request, false, true);
+            for (const size_t lanes : {1, 4})
+            {
+                SCOPED_TRACE(fmt::format("{} desc={} lanes={}", key, desc, lanes));
+                const auto on = runArm(request, true, true, lanes);
+                ASSERT_COLUMNS_EQ_R(off.result, on.result);
+                expectNoNativeExecutor(on.records);
+            }
+        }
+    }
+}
+CATCH
+
+// A TopN of many rows gives what is above the fragment all lanes back, as the
+// native one does. Each lane opens for the fragment's executors.
+TEST_F(TiForthRouteReceiptTest, TopNOfManyRowsGivesTheLanesBack)
+try
+{
+    enablePipeline(true);
+    const auto settings = context.context->getSettingsRef();
+    SCOPE_EXIT({ context.context->setSettings(settings); });
+    constexpr size_t lanes = 4;
+    for (const int limit : {2500, 2501})
+    {
+        SCOPED_TRACE(limit);
+        const auto request = likeTiDB(context.scan("test_db", "receipt")
+                                          .topN("b", true, limit)
+                                          .project({plusInt(col("b"), lit(Field(Int64{1})))})
+                                          .build(context));
+        const auto off = runArm(request, false, true, lanes);
+        const auto on = runArm(request, true, true, lanes);
+        ASSERT_COLUMNS_EQ_UR(off.result, on.result);
+        EXPECT_EQ(on.rows, off.rows);
+        const auto & root = request->root_executor();
+        std::map<String, size_t> opens;
+        for (const auto & line : on.records)
+        {
+            const auto record = Poco::JSON::Parser().parse(line).extract<Poco::JSON::Object::Ptr>();
+            if (record->getValue<String>("engine") == "tiforth")
+                ++opens[record->getValue<String>("plan_id")];
+        }
+        EXPECT_EQ(
+            opens,
+            (std::map<String, size_t>{{root.executor_id(), lanes}, {root.projection().child().executor_id(), lanes}}));
+    }
+}
+CATCH
+
+// The error of a key fails the statement, whether or not its row would be one of
+// the first.
+TEST_F(TiForthRouteReceiptTest, TopNReportsTheErrorOfAKey)
+try
+{
+    enablePipeline(true);
+    const auto settings = context.context->getSettingsRef();
+    SCOPE_EXIT({ context.context->setSettings(settings); });
+    context.addMockTable(
+        {"test_db", "key_errors"},
+        {{"a", TiDB::TP::TypeLongLong, false}},
+        {toVec<Int64>("a", {1, 2, 3, std::numeric_limits<Int64>::max(), 5, 6, 7, 8})});
+    const auto next = plusInt(col("a"), lit(Field(Int64{1})));
+    const auto request = likeTiDB(
+        context.scan("test_db", "key_errors").topN(orderBy({{next, false}}), lit(Field(UInt64{2}))).build(context));
+    for (const size_t lanes : {1, 4})
+    {
+        SCOPED_TRACE(lanes);
+        try
+        {
+            runArm(request, true, false, lanes);
+            ADD_FAILURE() << "expected a BIGINT overflow";
+        }
+        catch (const DB::Exception & e)
+        {
+            EXPECT_EQ(e.code(), 1690) << e.message();
+        }
+    }
+}
+CATCH
+
+// A window and the Sort below it are members of one fragment. Without fine-grained
+// shuffle one lane has all rows in one order, and with it each lane sorts the
+// partitions it receives.
+TEST_F(TiForthRouteReceiptTest, SortFeedsAWindow)
+try
+{
+    enablePipeline(true);
+    const auto settings = context.context->getSettingsRef();
+    SCOPE_EXIT({ context.context->setSettings(settings); });
+    context.context->setSetting("max_block_size", Field(UInt64{5}));
+    constexpr Int64 rows = 40;
+    std::vector<std::optional<Int64>> p, o;
+    for (Int64 row = 0; row < rows; ++row)
+    {
+        p.push_back(row % 9 == 4 ? std::optional<Int64>{} : row % 4);
+        o.push_back(row * 7 % rows);
+    }
+    const MockColumnInfoVec schema{{"p", TiDB::TP::TypeLongLong}, {"o", TiDB::TP::TypeLongLong}};
+    const ColumnsWithTypeAndName columns{toNullableVec<Int64>("p", p), toNullableVec<Int64>("o", o)};
+    context.addMockTable({"test_db", "partitions"}, schema, columns);
+    constexpr size_t lanes = 4;
+    context.addExchangeReceiver("partitions", schema, columns, lanes, {{"p", TiDB::TP::TypeLongLong}});
+    const auto numbered = [&](DAGRequestBuilder input, size_t streams) {
+        return input.sort({{"p", false}, {"o", true}}, true, streams)
+            .window(RowNumber(), {"o", true}, {"p", false}, buildDefaultRowsFrame(), streams)
+            .build(context);
+    };
+    const auto odd = gt(col("o"), lit(Field(Int64{2})));
+    const auto next = plusInt(col("o"), lit(Field(Int64{1})));
+    const auto scan = [&] {
+        return context.scan("test_db", "partitions");
+    };
+    const std::vector<std::tuple<String, std::shared_ptr<tipb::DAGRequest>, size_t>> cases{
+        {"over a scan", likeTiDB(numbered(scan(), 0)), 1},
+        {"over a scan", likeTiDB(numbered(scan(), 0)), lanes},
+        {"over a Filter", likeTiDB(numbered(scan().filter(odd), 0)), lanes},
+        {"over a Projection", likeTiDB(numbered(scan().project({col("o"), next, col("p")}), 0)), lanes},
+        {"fine-grained", numbered(context.receive("partitions", lanes), lanes), lanes},
+    };
+    for (const auto & [name, request, streams] : cases)
+    {
+        SCOPED_TRACE(fmt::format("{} lanes={}", name, streams));
+        const auto off = runArm(request, false, true, streams);
+        const auto on = runArm(request, true, true, streams);
+        ASSERT_COLUMNS_EQ_UR(off.result, on.result);
+        EXPECT_EQ(on.rows, off.rows);
+        const auto routes = byPlan(on.records);
+        const auto & window = request->root_executor();
+        EXPECT_EQ(routes.at(window.executor_id())->getValue<String>("engine"), "tiforth");
+        const auto & sort = window.window().child();
+        EXPECT_EQ(routes.at(sort.executor_id())->getValue<String>("folded_into"), window.executor_id());
+        const auto & input = sort.sort().child();
+        if (input.has_selection() || input.has_projection())
+            EXPECT_EQ(routes.at(input.executor_id())->getValue<String>("folded_into"), window.executor_id());
+    }
+}
+CATCH
+
+class TiForthWindowTest : public TiForthRouteReceiptTest
+{
+public:
+    void initializeContext() override
+    {
+        TiForthRouteReceiptTest::initializeContext();
+        enablePipeline(true);
+        // Less than the rows of a partition.
+        context.context->setSetting("max_block_size", Field(UInt64{5}));
+        // `o` is NOT NULL.
+        std::vector<Int64> o;
+        std::vector<std::optional<Int64>> p, r, v;
+        for (Int64 row = 0; row < rows; ++row)
+        {
+            const Int64 mixed = row * 8 % rows;
+            p.push_back(row % 9 == 4 ? std::optional<Int64>{} : row % 4);
+            o.push_back(mixed);
+            r.push_back(mixed / 5);
+            v.push_back(row % 5 == 2 ? std::optional<Int64>{} : row * 11 % 17);
+        }
+        const ColumnsWithTypeAndName columns{
+            toNullableVec<Int64>("p", p),
+            toVec<Int64>("o", o),
+            toNullableVec<Int64>("r", r),
+            toNullableVec<Int64>("v", v)};
+        MockColumnInfoVec schema;
+        for (const auto & column : columns)
+            schema.push_back({column.name, TiDB::TP::TypeLongLong});
+        context.addMockTable({"test_db", "windowed"}, schema, columns);
+        context.addMockTable(
+            {"test_db", "side"},
+            {{"p", TiDB::TP::TypeLongLong}, {"w", TiDB::TP::TypeLongLong}},
+            {toNullableVec<Int64>("p", {0, 1, 3, 3, {}}), toNullableVec<Int64>("w", {5, 6, 7, 8, 9})});
+        context.addExchangeReceiver("windowed", schema, columns, lanes, {{"p", TiDB::TP::TypeLongLong}});
+    }
+
+    static constexpr Int64 rows = 63;
+    static constexpr size_t lanes = 4;
+
+    DAGRequestBuilder scan() { return context.scan("test_db", "windowed"); }
+    // The rows of `p` in the order of `key`: `o` has each value once, `r` has peers.
+    static DAGRequestBuilder sorted(DAGRequestBuilder input, const String & key, size_t streams = 0)
+    { return input.sort({{"p", false}, {key, false}}, true, streams); }
+
+    using Bound = mock::MockWindowFrameBound;
+    static MockWindowFrame between(tipb::WindowFrameType type, const Bound & start, const Bound & end)
+    {
+        MockWindowFrame frame;
+        frame.type = type;
+        frame.start = start;
+        frame.end = end;
+        return frame;
+    }
+
+    // The result of the arm on, which is that of the native one.
+    Arm expectNative(const std::shared_ptr<tipb::DAGRequest> & request, size_t streams)
+    {
+        const auto off = runArm(request, false, true, streams);
+        auto on = runArm(request, true, true, streams);
+        [&] { ASSERT_COLUMNS_EQ_UR(off.result, on.result); }();
+        EXPECT_EQ(on.rows, off.rows);
+        expectNoNativeExecutor(on.records);
+        return on;
+    }
+};
+
+// With all partitions on one lane, and with a share of them on each.
+TEST_F(TiForthWindowTest, FunctionsGiveWhatTheNativeOnesDo)
+try
+{
+    using enum tipb::WindowBoundType;
+    using enum tipb::WindowFrameType;
+    const auto number = [](Int64 value) {
+        return lit(Field(value));
+    };
+    // What a RANGE frame compares its key with.
+    const auto range = [&](tipb::WindowBoundType type, const ASTPtr & value) {
+        return Bound(type, tipb::RangeCmpDataType::Int, {value, context.context});
+    };
+    const auto v = col("v");
+    const auto r = col("r");
+    const MockAstVec neighbours{
+        Lead1(v),
+        Lead2(v, number(2)),
+        Lead3(v, number(3), number(-1)),
+        Lag1(v),
+        Lag2(v, number(2)),
+        Lag3(v, number(3), number(-1))};
+    const MockAstVec ends{FirstValue(v), LastValue(v)};
+    const MockAstVec aggregates{Count(v), MinForWindow(v), MaxForWindow(v)};
+    struct Case
+    {
+        String name;
+        MockAstVec functions;
+        String key;
+        std::function<MockWindowFrame()> frame;
+    };
+    const std::vector<Case> cases{
+        {"numbers", {RowNumber()}, "o", buildDefaultRowsFrame},
+        {"ranks", {Rank(), DenseRank()}, "r", [] { return MockWindowFrame{}; }},
+        {"neighbours", neighbours, "o", [] { return MockWindowFrame{}; }},
+        {"ends of ROWS", ends, "o", [&] { return between(Rows, {Preceding, false, 2}, {Following, false, 1}); }},
+        {"ends of the rest", ends, "o", [&] { return between(Rows, {CurrentRow, false, 0}, {Following, true, 0}); }},
+        {"up to the row", aggregates, "o", [&] { return between(Rows, {Preceding, true, 0}, {CurrentRow, false, 0}); }},
+        {"before the row",
+         aggregates,
+         "o",
+         [&] { return between(Rows, {Preceding, false, 3}, {Preceding, false, 1}); }},
+        {"up to the peers",
+         aggregates,
+         "r",
+         [&] { return between(Ranges, {Preceding, true, 0}, {CurrentRow, false, 0}); }},
+        {"near values",
+         aggregates,
+         "r",
+         [&] {
+             return between(Ranges, range(Preceding, minusInt(r, number(2))), range(Following, plusInt(r, number(1))));
+         }},
+    };
+    for (const auto & [name, functions, key, frame] : cases)
+    {
+        const auto windowed = [&](const DAGRequestBuilder & input, size_t streams) {
+            return likeTiDB(sorted(input, key, streams)
+                                .window(functions, {{key, false}}, {{"p", false}}, frame(), streams)
+                                .build(context));
+        };
+        SCOPED_TRACE(name);
+        expectNative(windowed(scan(), 0), 1);
+        expectNative(windowed(scan(), 0), lanes);
+        expectNative(windowed(context.receive("windowed", lanes), lanes), lanes);
+    }
+}
+CATCH
+
+// A window without partitions takes the rows of all lanes on one, and gives what is
+// above the fragment all lanes back.
+TEST_F(TiForthWindowTest, WithoutPartitionsOneLaneHasAllRows)
+try
+{
+    const auto request = likeTiDB(
+        scan()
+            .filter(gt(col("o"), lit(Field(Int64{-1}))))
+            .window(RowNumber(), MockOrderByItemVec{}, MockPartitionByItemVec{}, buildDefaultRowsFrame())
+            .project({col("RowNumber()")})
+            .build(context));
+    std::vector<std::optional<Int64>> numbers(rows);
+    std::iota(numbers.begin(), numbers.end(), 1);
+    for (const size_t streams : {size_t(1), lanes})
+    {
+        SCOPED_TRACE(streams);
+        const auto on = expectNative(request, streams);
+        ASSERT_COLUMNS_EQ_UR(ColumnsWithTypeAndName{toNullableVec<Int64>(numbers)}, on.result);
+        const auto & root = request->root_executor();
+        size_t opens = 0;
+        for (const auto & line : on.records)
+            opens += Poco::JSON::Parser().parse(line).extract<Poco::JSON::Object::Ptr>()->getValue<String>("plan_id")
+                == root.executor_id();
+        EXPECT_EQ(opens, streams);
+    }
+}
+CATCH
+
+// Above and below a window stands any other executor.
+TEST_F(TiForthWindowTest, AWindowIsAMemberOfItsFragment)
+try
+{
+    const auto number = col("RowNumber()");
+    const auto one = lit(Field(Int64{1}));
+    const auto numbered = [&](const DAGRequestBuilder & input) {
+        return sorted(input, "o").window(RowNumber(), {"o", false}, {"p", false}, buildDefaultRowsFrame());
+    };
+    const auto counted = [&](DAGRequestBuilder input, const String & key) {
+        return input.window(
+            Count(number),
+            {key, false},
+            {"p", false},
+            between(
+                tipb::WindowFrameType::Rows,
+                {tipb::WindowBoundType::Preceding, false, 1},
+                {tipb::WindowBoundType::CurrentRow, false, 0}));
+    };
+    // How many fragments there are on one lane and on several. An aggregation ends
+    // the one below it. A join works on all lanes, and the window hands on its rows
+    // on one.
+    struct Case
+    {
+        String name;
+        std::shared_ptr<tipb::DAGRequest> request;
+        size_t alone, together;
+    };
+    const std::vector<Case> cases{
+        {"a Filter", likeTiDB(numbered(scan()).filter(gt(number, one)).build(context)), 1, 1},
+        {"a Projection", likeTiDB(numbered(scan()).project({plusInt(number, one), col("v")}).build(context)), 1, 1},
+        {"a LIMIT", likeTiDB(numbered(scan()).limit(rows + 1).build(context)), 1, 1},
+        {"a TopN", likeTiDB(numbered(scan()).topN("o", true, rows + 1).build(context)), 1, 1},
+        {"a window of the same order", likeTiDB(counted(numbered(scan()), "o").build(context)), 1, 1},
+        {"a window of another order", likeTiDB(counted(sorted(numbered(scan()), "o"), "o").build(context)), 1, 1},
+        {"an aggregation", likeTiDB(numbered(scan()).aggregation({Count(number)}, {col("p")}).build(context)), 2, 2},
+        {"a join",
+         numbered(scan())
+             .join(context.scan("test_db", "side"), tipb::JoinType::TypeInnerJoin, {col("p")})
+             .build(context),
+         1,
+         2},
+    };
+    for (const auto & [name, request, alone, together] : cases)
+        for (const size_t streams : {size_t(1), lanes})
+        {
+            SCOPED_TRACE(fmt::format("{} lanes={}", name, streams));
+            const auto on = expectNative(request, streams);
+            size_t ends = 0, cuts = 0;
+            for (const auto & [id, record] : byPlan(on.records))
+                if (record->getValue<String>("engine") == "tiforth" && !record->has("folded_into"))
+                {
+                    ++ends;
+                    cuts += record->has("segment_cut");
+                }
+            EXPECT_EQ(ends, streams == 1 ? alone : together);
+            EXPECT_EQ(cuts, ends - 1);
+        }
+}
+CATCH
+
+// An order writes rows to files when they take more memory than a setting allows,
+// or when TiFlash wants some of it back, as the native one does.
+TEST_F(TiForthRouteReceiptTest, OrdersWriteRowsToFiles)
+try
+{
+    enablePipeline(true);
+    const auto settings = context.context->getSettingsRef();
+    SCOPE_EXIT({
+        context.context->setSettings(settings);
+        FailPointHelper::disableFailPoint(FailPoints::random_marked_for_auto_spill);
+    });
+    const auto set = [&](const String & name, UInt64 value) {
+        context.context->setSetting(name, Field(value));
+    };
+    set("max_block_size", 100);
+    constexpr Int64 rows = 5000;
+    std::vector<std::optional<Int64>> p, o;
+    std::vector<std::optional<String>> s;
+    for (Int64 row = 0; row < rows; ++row)
+    {
+        p.push_back(row % 9 == 4 ? std::optional<Int64>{} : row % 7);
+        o.push_back(row * 7 % rows);
+        s.push_back(row % 11 == 5 ? std::optional<String>{} : String(row % 13, 'a'));
+    }
+    const MockColumnInfoVec schema{{"p", TiDB::TP::TypeLongLong}, {"o", TiDB::TP::TypeLongLong}};
+    const ColumnsWithTypeAndName columns{toNullableVec<Int64>("p", p), toNullableVec<Int64>("o", o)};
+    context.addMockTable(
+        {"test_db", "many"},
+        {schema[0], schema[1], {"s", TiDB::TP::TypeString}},
+        {columns[0], columns[1], toNullableVec<String>("s", s)});
+    constexpr size_t lanes = 4;
+    context.addExchangeReceiver("many", schema, columns, lanes, {{"p", TiDB::TP::TypeLongLong}});
+    const auto numbered = [&](DAGRequestBuilder input, size_t streams) {
+        return input.sort({{"p", false}, {"o", true}}, true, streams)
+            .window(RowNumber(), {"o", true}, {"p", false}, buildDefaultRowsFrame(), streams)
+            .build(context);
+    };
+    const auto first = [&](size_t limit) {
+        return likeTiDB(
+            context.scan("test_db", "many").topN(MockOrderByItemVec{{"s", true}, {"o", false}}, limit).build(context));
+    };
+    // What fails when no file can be written, if the order writes one.
+    const auto failure = [&](const std::shared_ptr<tipb::DAGRequest> & request, size_t streams) {
+        FailPointHelper::enableFailPoint(FailPoints::exception_during_spill);
+        SCOPE_EXIT({ FailPointHelper::disableFailPoint(FailPoints::exception_during_spill); });
+        try
+        {
+            runArm(request, true, false, streams, /*internal=*/false);
+        }
+        catch (const DB::Exception & e)
+        {
+            return e.message();
+        }
+        return String{};
+    };
+    const std::vector<std::tuple<String, std::shared_ptr<tipb::DAGRequest>, std::vector<size_t>>> cases{
+        {"all rows", first(rows), {1, lanes}},
+        {"most rows", first(rows / 2), {1, lanes}},
+        {"few rows", first(70), {1, lanes}},
+        {"window", likeTiDB(numbered(context.scan("test_db", "many"), 0)), {1, lanes}},
+        {"fine-grained window", numbered(context.receive("many", lanes), lanes), {lanes}},
+    };
+    for (const auto & [name, request, all_streams] : cases)
+        for (const auto streams : all_streams)
+        {
+            SCOPED_TRACE(fmt::format("{} lanes={}", name, streams));
+            const auto & root = request->root_executor();
+            const bool has_window = root.has_window();
+            // TiFlash spreads the rows of a large TopN over its lanes.
+            const bool ordered = !has_window && (streams == 1 || root.topn().limit() < rows);
+            const auto expected = runArm(request, false, false, has_window ? streams : 1).result;
+            const auto check = [&] {
+                const auto on = runArm(request, true, true, streams, /*internal=*/false);
+                if (ordered)
+                    ASSERT_COLUMNS_EQ_R(expected, on.result);
+                else
+                    ASSERT_COLUMNS_EQ_UR(expected, on.result);
+                const auto & order = has_window ? root.window().child() : root;
+                EXPECT_EQ(byPlan(on.records).at(order.executor_id())->getValue<String>("engine"), "tiforth");
+            };
+            EXPECT_EQ(failure(request, streams), "");
+            for (const UInt64 bytes : {1, 20'000})
+            {
+                SCOPED_TRACE(bytes);
+                set("max_bytes_before_external_sort", bytes);
+                check();
+                EXPECT_NE(failure(request, streams).find(FailPoints::exception_during_spill), String::npos);
+            }
+            set("max_bytes_before_external_sort", 0);
+
+            set("max_memory_usage", UInt64{1} << 30);
+            context.context->setSetting("auto_memory_revoke_trigger_threshold", Field(0.7));
+            EXPECT_EQ(failure(request, streams), "");
+            for (const double rate : {0.5, 1.0})
+            {
+                SCOPED_TRACE(rate);
+                FailPointHelper::enableRandomFailPoint(FailPoints::random_marked_for_auto_spill, rate);
+                check();
+            }
+            EXPECT_NE(failure(request, streams).find(FailPoints::exception_during_spill), String::npos);
+            FailPointHelper::disableFailPoint(FailPoints::random_marked_for_auto_spill);
+            set("max_memory_usage", 0);
+            context.context->setSetting("auto_memory_revoke_trigger_threshold", Field(0.0));
+        }
 }
 CATCH
 
@@ -1180,6 +1849,12 @@ try
     };
     const auto next = plusInt(col("b"), lit(Field(Int64{1})));
     const std::vector<std::tuple<String, std::shared_ptr<tipb::DAGRequest>, size_t>> cases{
+        {"topn", filtered().project({next}).topN(next->getColumnName(), true, 2).build(context), 1},
+        {"below topn", filtered().topN("b", true, 2).project({next}).build(context), 1},
+        // The key's Projection is no executor, and its time is the TopN's.
+        {"topn by a call",
+         filtered().topN(orderBy({{next, true}}), lit(Field(UInt64{2}))).project({next}).build(context),
+         1},
         {"projection", filtered().project({next}).build(context), 1},
         {"projection", filtered().project({next}).build(context), 4},
         {"limit", filtered().project({next}).limit(2).build(context), 1},
@@ -2743,4 +3418,5 @@ try
 }
 CATCH
 
-} // namespace DB::tests
+} // namespace tests
+} // namespace DB

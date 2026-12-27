@@ -217,6 +217,40 @@ bool Fragment::hasJoin() const
     return std::any_of(pipes.begin(), pipes.end(), [](const auto & pipe) { return pipe.join != nullptr; });
 }
 
+bool Fragment::hasOrder() const
+{
+    return std::any_of(pipes.begin(), pipes.end(), [](const auto & pipe) { return pipe.order.has_value(); });
+}
+
+bool Fragment::hasWindow() const
+{
+    return std::any_of(pipes.begin(), pipes.end(), [](const auto & pipe) { return pipe.window.has_value(); });
+}
+
+bool Fragment::endsOnOneLane() const
+{
+    for (auto pipe = pipes.rbegin(); pipe != pipes.rend(); ++pipe)
+    {
+        if (pipe->order)
+            return !pipe->order->per_lane;
+        if (pipe->window)
+            return !pipe->window->per_lane;
+        // Any lane can hand on rows of the build side.
+        if (pipe->join)
+            return false;
+    }
+    return false;
+}
+
+bool Fragment::readsOneLane() const
+{ return !pipes.empty() && pipes.front().window && !pipes.front().window->per_lane; }
+
+FineGrainedShuffle Fragment::shuffle() const
+{
+    // The lanes that probe a join wait for each other.
+    return hasJoin() || endsOnOneLane() ? FineGrainedShuffle{} : source_node->getFineGrainedShuffle();
+}
+
 FoldedRoutes Fragment::executors() const
 {
     FoldedRoutes all;
@@ -621,6 +655,9 @@ std::vector<BoundFlashFragmentPipe> fragmentPipes(const Fragment & fragment, con
             .limit = pipe.limit ? &*pipe.limit : nullptr,
             .levels = expand,
             .join = nullptr,
+            .order = pipe.order ? pipe.order->bound.get() : nullptr,
+            .order_spill = nullptr,
+            .window = pipe.window ? pipe.window->bound.get() : nullptr,
             .flags = pipe.flags,
         });
     }

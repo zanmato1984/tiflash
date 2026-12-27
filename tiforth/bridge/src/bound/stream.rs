@@ -6,7 +6,9 @@ use super::{
     expand::Levels,
     join::Join,
     memory::FlashMemory,
+    order::{self, PlannedOrder},
     plan::Plan,
+    window::{self, PlannedWindow},
 };
 use crate::boundary::Boundary;
 #[cfg(test)]
@@ -53,9 +55,9 @@ use tiforth_types::{
 #[derive(Clone, Copy)]
 pub struct PipeCall {
     /// The member's position in the fragment, counted from the source.
-    member: usize,
+    pub(super) member: usize,
     /// The rows the call handed on.
-    rows: usize,
+    pub(super) rows: usize,
     nanoseconds: u64,
 }
 impl PipeCall {
@@ -468,6 +470,9 @@ impl SinkOperator<TiForthTypes> for Shown {
 struct Place {
     lanes: Arc<Lanes>,
     index: usize,
+    /// It hands on the member's rows. Another pipe of the same member goes on
+    /// with them otherwise.
+    ends_member: bool,
     /// The next pipe receives an output's deferred error with its rows.
     /// Otherwise that error fails the block here.
     forwards_errors: bool,
@@ -477,7 +482,11 @@ impl Place {
     /// Report a call that began at `since`, and raise the error its output
     /// carries unless the next pipe takes it.
     fn finish(&self, lane: &Lane, since: Instant, out: Step) -> Step {
-        unsafe { (lane.sink.pipe)(lane.sink.state, PipeCall::new(self.index, since, &out)) };
+        let mut call = PipeCall::new(self.index, since, &out);
+        if !self.ends_member {
+            call.rows = 0;
+        }
+        unsafe { (lane.sink.pipe)(lane.sink.state, call) };
         let out = out?;
         match deferred_error(&out) {
             Some(error) if !self.forwards_errors => Err(error.take()),
@@ -493,7 +502,7 @@ struct Pipe {
 }
 
 /// The rows that a pipe hands on when all lanes have ended its input: those of
-/// a join's build input that no lane found a partner for.
+/// a join's build input that no lane found a partner for, or all of an order.
 struct Remainder {
     place: Place,
     inner: SharedSourceOp<TiForthTypes>,
@@ -548,6 +557,10 @@ impl PipeOperator<TiForthTypes> for Pipe {
     }
 
     fn drain(&self, ctx: &Ctx, tid: usize) -> Step {
+        // A LIMIT above takes no more of the rows it still has.
+        if self.limits.last_satisfied() > Some(self.place.index) {
+            return Ok(OpOutput::Finished(None));
+        }
         let lane = self.place.lanes.lane(tid)?;
         let since = Instant::now();
         self.place.finish(lane, since, self.inner.drain(ctx, tid))
@@ -804,12 +817,30 @@ struct Exchange {
     named: Sources,
 }
 
-/// A pipe of a run.
+/// A member of a run, which is one pipe or, for a window, one for each function
+/// and those around them.
 enum Link {
     Pipe(SharedPipeOp<TiForthTypes>),
     /// The probe of a join. Its table is ready when a lane first runs, but
     /// TiFlash can start this run ahead of the one that builds it.
     Probe(Arc<Join>),
+    Order(order::Operator),
+    Window(Box<window::Selected>),
+}
+
+impl Link {
+    /// The most stages that it adds to a run.
+    fn stages(&self) -> usize {
+        match self {
+            Self::Pipe(_) | Self::Window(_) => 0,
+            // It can have rows left when the lanes have ended its input: those
+            // without a partner, and those in its temporary files, which it
+            // seals first.
+            Self::Probe(_) => 2,
+            // Each lane finishes its own rows before the first one is handed on.
+            Self::Order(_) => 2,
+        }
+    }
 }
 
 /// What BP compiles when all of it is there.
@@ -923,6 +954,9 @@ pub(super) enum Member<'a> {
     Expand(Levels<'a>),
     /// The probe of a join.
     Join(&'a Arc<Join>),
+    /// A TopN or a Sort.
+    Order(PlannedOrder<'a>),
+    Window(PlannedWindow<'a>),
 }
 
 /// A streaming fragment.
@@ -1025,6 +1059,12 @@ where
                 Member::Join(_) => {
                     return Err(Failure::protocol("a join ahead of a TiFlash aggregation"));
                 }
+                Member::Order(_) => {
+                    return Err(Failure::protocol("an order ahead of a TiFlash aggregation"));
+                }
+                Member::Window(_) => {
+                    return Err(Failure::protocol("a window ahead of a TiFlash aggregation"));
+                }
             };
             let config = ExpressionConfig::default()
                 .context(planned.plan.prepared.statement.clone())
@@ -1095,6 +1135,16 @@ impl Run {
                     page = join.output_schema().fields().to_vec();
                     named = join.named();
                     Link::Probe(join.clone())
+                }
+                Member::Order(planned) => {
+                    let order = planned.operator(page, host_lanes.len())?;
+                    page = order.output_schema().fields().to_vec();
+                    Link::Order(order)
+                }
+                Member::Window(planned) => {
+                    let window;
+                    (window, page) = planned.operator(&page)?;
+                    Link::Window(window.into())
                 }
             });
         }
@@ -1182,16 +1232,13 @@ impl Run {
         };
         let probed: Vec<_> = (links.iter())
             .filter_map(|link| match link {
-                Link::Pipe(_) => None,
+                Link::Pipe(_) | Link::Order(_) | Link::Window(_) => None,
                 Link::Probe(join) => Some(join.clone()),
             })
             .collect();
         let run = Self {
             lanes,
-            // Each join can have rows left when the lanes have ended its input:
-            // those without a partner, and those in its temporary files, which
-            // it seals first.
-            most_stages: 1 + 2 * probed.len() + sink.frontend().len(),
+            most_stages: 1 + links.iter().map(Link::stages).sum::<usize>() + sink.frontend().len(),
             chain: Mutex::new(Some(Chain { links, sink })),
             stages: OnceLock::new(),
             barriers,
@@ -1230,25 +1277,35 @@ impl Run {
         // next one. A LIMIT is the exception: the rows ahead of the error
         // must reach it first, since they can satisfy it.
         let whole_blocks = self.limits.0.is_empty();
-        let pipe = |(index, link)| {
+        // An operator charges a lane from the start.
+        let first = self.lanes.lane(0).map_err(Failure::transport)?;
+        let mut pipes = Vec::with_capacity(count);
+        for (index, link) in chain.links.into_iter().enumerate() {
             let inner = match link {
-                Link::Pipe(pipe) => pipe,
-                Link::Probe(join) => join.probe(lanes)?,
+                Link::Pipe(pipe) => vec![pipe],
+                Link::Probe(join) => vec![join.probe(lanes)?],
+                Link::Order(order) => {
+                    let order = first.enter(|| order.pipe(self.memory.clone()));
+                    vec![order.map_err(|error| Failure::run(error.into()))?]
+                }
+                Link::Window(window) => first.enter(|| window.pipes(&self.memory, lanes))?,
             };
-            let place = Place {
-                lanes: self.lanes.clone(),
-                index,
-                forwards_errors: !whole_blocks || index + 1 == count,
-            };
-            let limits = self.limits.clone();
-            Ok(Arc::new(Pipe {
-                place,
-                inner,
-                limits,
-            }) as SharedPipeOp<TiForthTypes>)
-        };
-        let pipes = chain.links.into_iter().enumerate().map(pipe);
-        let pipes = pipes.collect::<Result<Vec<_>, Failure>>()?;
+            let last = inner.len() - 1;
+            pipes.extend(inner.into_iter().enumerate().map(|(at, inner)| {
+                let place = Place {
+                    lanes: self.lanes.clone(),
+                    index,
+                    ends_member: at == last,
+                    forwards_errors: !whole_blocks || index + 1 == count,
+                };
+                let limits = self.limits.clone();
+                Arc::new(Pipe {
+                    place,
+                    inner,
+                    limits,
+                }) as SharedPipeOp<TiForthTypes>
+            }));
+        }
         let input = PipelineChannel::new(self.lanes.clone(), pipes);
         let pipeline = Pipeline::new("TiFlash host fragment", vec![input], chain.sink);
         let compiled = compile(&pipeline, lanes).map_err(Failure::transport)?;

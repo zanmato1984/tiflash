@@ -32,6 +32,7 @@
 #include "../../../../tiforth/native/tiflash-spill/AggregateSpill.h"
 #include "../../../../tiforth/native/tiflash-spill/Files.h"
 #include "../../../../tiforth/native/tiflash-spill/JoinSpillContext.h"
+#include "../../../../tiforth/native/tiflash-spill/OrderSpill.h"
 
 namespace DB::tests
 {
@@ -367,6 +368,47 @@ TEST_F(TiForthSpillFilesTest, AnAggregateGivesBackWhatTiFlashAsksFor)
     spill.endInput();
     EXPECT_EQ(task.triggerAutoSpill(10 * MB), 10 * MB);
     EXPECT_FALSE(spill.requested(&spill, 0, 30 * MB));
+}
+
+TEST_F(TiForthSpillFilesTest, ALaneOfASortWritesItsRowsAboveTheThreshold)
+{
+    constexpr size_t MB = 1 << 20;
+    TiForthSpill::OrderSpill spill(openFiles(), 2, 20 * MB, Logger::get());
+    EXPECT_FALSE(spill.requested(&spill, 0, 20 * MB, false));
+    EXPECT_TRUE(spill.requested(&spill, 1, 20 * MB + 1, false));
+    EXPECT_FALSE(spill.requested(&spill, 1, 1 * MB, false));
+    // What is below it at the end stays in memory.
+    EXPECT_FALSE(spill.requested(&spill, 0, 20 * MB, true));
+    EXPECT_FALSE(spill.requested(&spill, 1, 1 * MB, true));
+}
+
+TEST_F(TiForthSpillFilesTest, ASortGivesBackWhatTiFlashAsksFor)
+{
+    constexpr size_t MB = 1 << 20;
+    TiForthSpill::OrderSpill spill(openFiles(), 3, 0, Logger::get());
+    TaskOperatorSpillContexts task;
+    spill.registerContexts([&](const auto & lane) { task.registerOperatorSpillContext(lane); });
+    EXPECT_FALSE(spill.requested(&spill, 0, 30 * MB, false));
+    EXPECT_FALSE(spill.requested(&spill, 1, 12 * MB, false));
+    EXPECT_FALSE(spill.requested(&spill, 2, 11 * MB, false));
+    EXPECT_EQ(task.totalRevocableMemories(), 53 * MB);
+
+    // One lane has enough.
+    EXPECT_EQ(task.triggerAutoSpill(30 * MB), 0);
+    EXPECT_FALSE(spill.requested(&spill, 1, 12 * MB, false));
+    EXPECT_TRUE(spill.requested(&spill, 0, 31 * MB, false));
+    // Its rows count until they are written.
+    EXPECT_EQ(task.totalRevocableMemories(), 54 * MB);
+    EXPECT_FALSE(spill.requested(&spill, 0, 2 * MB, false));
+    EXPECT_EQ(task.totalRevocableMemories(), 25 * MB);
+
+    // A lane writes what it has when its input ends before it asks again.
+    EXPECT_EQ(task.triggerAutoSpill(20 * MB), 0);
+    EXPECT_TRUE(spill.requested(&spill, 1, 12 * MB, true));
+    EXPECT_FALSE(spill.requested(&spill, 2, 0, true));
+    EXPECT_FALSE(spill.requested(&spill, 0, 2 * MB, true));
+    EXPECT_EQ(task.totalRevocableMemories(), 0);
+    EXPECT_EQ(task.triggerAutoSpill(20 * MB), 20 * MB);
 }
 
 TEST(TiForthJoinSpillContextTest, AJoinGivesBackWhatTiFlashAsksFor)

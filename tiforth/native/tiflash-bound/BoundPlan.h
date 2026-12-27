@@ -4,6 +4,7 @@
 #include <Flash/Planner/PhysicalPlanNode.h>
 #include <tipb/select.pb.h>
 
+#include <algorithm>
 #include <array>
 #include <limits>
 #include <optional>
@@ -156,6 +157,9 @@ struct ColumnReads
 {
     std::vector<size_t> slots;
     std::vector<BoundFlashType> fields;
+
+    // Of the first column that is not before `slot`.
+    size_t place(size_t slot) const { return std::lower_bound(slots.begin(), slots.end(), slot) - slots.begin(); }
 };
 // Those that `roots` read, or nothing when TiForth cannot read one as it is
 // declared. `declared` has what the caller knows of each column of the schema.
@@ -180,7 +184,7 @@ struct ProgramDecline
     String source, reason;
     const char * inventory;
 };
-using PlanPtr = std::shared_ptr<BoundFlashPlan>;
+using PlanPtr = std::shared_ptr<const BoundFlashPlan>;
 // Bind `roots` over the columns `reads`, of which `below` says what the fragment
 // computes. Declines a function that TiForth's catalog lacks, rejects a plan that
 // TiDB does not send, and throws when TiForth cannot prepare one it takes.
@@ -219,6 +223,31 @@ PhysicalPlanNodePtr planLimit(
     const String &,
     const String &,
     const tipb::Limit &,
+    const PhysicalPlanNodePtr &);
+// The first rows over all lanes.
+PhysicalPlanNodePtr planTopN(
+    const Context &,
+    const String &,
+    const String &,
+    const tipb::TopN &,
+    const PhysicalPlanNodePtr &);
+// The Sort below a window. With fine-grained shuffle each lane has partitions of
+// its own and sorts them, otherwise all rows come in one order.
+PhysicalPlanNodePtr planSort(
+    const Context &,
+    const String &,
+    const String &,
+    const tipb::Sort &,
+    const FineGrainedShuffle &,
+    const PhysicalPlanNodePtr &);
+// The functions of a Window over rows that come in the order of its keys. With
+// fine-grained shuffle each lane has partitions of its own.
+PhysicalPlanNodePtr planWindow(
+    const Context &,
+    const String &,
+    const String &,
+    const tipb::Window &,
+    const FineGrainedShuffle &,
     const PhysicalPlanNodePtr &);
 // An Expand hands on each page once for every level. In the first form a level is
 // a grouping set, in the second a list of projections. Throws for levels that
@@ -320,8 +349,10 @@ struct ExpressionInput
 bool feedsAggregation(const PhysicalPlanNodePtr & child);
 // That input, exporting the columns `slots` of the child's sample block.
 std::optional<ExpressionInput> expressionInput(const PhysicalPlanNodePtr & child, std::span<const size_t> slots);
-// An aggregation ends the fragment below it at a LIMIT: its build tasks would
-// reach the LIMIT in no order, and the LIMIT ends their input early.
+// An aggregation ends the fragment below it at a LIMIT, an order or a window: its
+// build tasks would reach the LIMIT in no order, and the LIMIT ends their input
+// early. An order hands on its rows only after their input has ended, and a window
+// takes them in that order.
 void recordSegmentCut(const Context &, const String & root_id, const PhysicalPlanNodePtr & child);
 String segmentCut(const Context &, const String & root_id);
 void recordExecutionFailure(const Context &, const Failure &);

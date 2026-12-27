@@ -124,9 +124,13 @@ void PhysicalPlan::build(const tipb::Executor * executor)
         break;
     }
     case tipb::ExecType::TypeTopN:
+    {
         GET_METRIC(tiflash_coprocessor_executor_count, type_topn).Increment();
-        pushBack(PhysicalTopN::build(context, executor_id, log, executor->topn(), popBack()));
+        auto child = popBack();
+        auto bound = TiForthBound::planTopN(context, executor_id, log->identifier(), executor->topn(), child);
+        pushBack(bound ? bound : PhysicalTopN::build(context, executor_id, log, executor->topn(), child));
         break;
+    }
     case tipb::ExecType::TypeSelection:
     {
         GET_METRIC(tiflash_coprocessor_executor_count, type_sel).Increment();
@@ -198,25 +202,25 @@ void PhysicalPlan::build(const tipb::Executor * executor)
         pushBack(PhysicalProjection::build(context, executor_id, log, executor->projection(), popBack()));
         break;
     case tipb::ExecType::TypeWindow:
+    {
         GET_METRIC(tiflash_coprocessor_executor_count, type_window).Increment();
-        pushBack(PhysicalWindow::build(
-            context,
-            executor_id,
-            log,
-            executor->window(),
-            FineGrainedShuffle(executor),
-            popBack()));
+        auto child = popBack();
+        const FineGrainedShuffle shuffle(executor);
+        auto bound
+            = TiForthBound::planWindow(context, executor_id, log->identifier(), executor->window(), shuffle, child);
+        pushBack(bound ? bound : PhysicalWindow::build(context, executor_id, log, executor->window(), shuffle, child));
         break;
+    }
     case tipb::ExecType::TypeSort:
+    {
         GET_METRIC(tiflash_coprocessor_executor_count, type_window_sort).Increment();
-        pushBack(PhysicalWindowSort::build(
-            context,
-            executor_id,
-            log,
-            executor->sort(),
-            FineGrainedShuffle(executor),
-            popBack()));
+        auto child = popBack();
+        const FineGrainedShuffle shuffle(executor);
+        auto bound = TiForthBound::planSort(context, executor_id, log->identifier(), executor->sort(), shuffle, child);
+        pushBack(
+            bound ? bound : PhysicalWindowSort::build(context, executor_id, log, executor->sort(), shuffle, child));
         break;
+    }
     case tipb::ExecType::TypeTableScan:
         GET_METRIC(tiflash_coprocessor_executor_count, type_ts).Increment();
         buildTableScan(executor_id, executor);
