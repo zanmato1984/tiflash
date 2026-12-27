@@ -504,6 +504,7 @@ fn shape_hash(
     route: HashAggRoute,
     input_lanes: NonZeroUsize,
     merge_lanes: NonZeroUsize,
+    host: &Arc<FlashCountHost>,
 ) -> Result<HashAgg, Error> {
     let shape = HashAggShape {
         route,
@@ -518,7 +519,7 @@ fn shape_hash(
         },
         ..HashAggShape::resident(input_lanes)
     };
-    Ok(plan.with_shape(shape)?)
+    Ok(plan.with_shape(shape)?.on_filled(host.on_filled()))
 }
 
 impl BoundCount {
@@ -551,7 +552,7 @@ impl BoundCount {
                 BoundCountPlan::Hash(plan, HashAggRoute::Resident | HashAggRoute::Local),
                 Some(spill),
             ) if self.preaggregate_limit.is_none() => {
-                let bound = shape_hash(plan, HashAggRoute::Spill, input_lanes, merge_lanes)?;
+                let bound = shape_hash(plan, HashAggRoute::Spill, input_lanes, merge_lanes, &host)?;
                 let sink = spill.open(&host, input_lanes, memory.clone(), |lanes, spill| {
                     bound.sink_with_spill_and_task_memory(memory.clone(), lanes, spill, check)
                 })?;
@@ -569,7 +570,13 @@ impl BoundCount {
                 (sink, outputs)
             }
             (BoundCountPlan::Hash(plan, HashAggRoute::Resident), None) => {
-                let bound = shape_hash(plan, HashAggRoute::Resident, input_lanes, merge_lanes)?;
+                let bound = shape_hash(
+                    plan,
+                    HashAggRoute::Resident,
+                    input_lanes,
+                    merge_lanes,
+                    &host,
+                )?;
                 let sink = bound.sink_with_cancel::<TiForthTypes>(memory.clone(), check)?;
                 (sink, bound.output_tasks())
             }
@@ -606,9 +613,9 @@ impl BoundCount {
                 "COUNT requires grouped native transform lanes",
             ));
         };
-        let bound = shape_hash(plan, *route, dop, NonZeroUsize::MIN)?;
         let lanes = dop.get();
         let hosts: Vec<_> = hosts.into_iter().map(Arc::new).collect();
+        let bound = shape_hash(plan, *route, dop, NonZeroUsize::MIN, &hosts[0])?;
         let check_host = hosts[0].clone();
         // Each host allocator is lane-owned. Cancellation belongs to the
         // common native PipelineExecutorContext, including during setup.
@@ -1376,6 +1383,15 @@ mod tests {
         use arrow_array::Int64Array;
         use std::collections::BTreeMap;
 
+        // The groups of every table that the host hears of.
+        static FILLED: Mutex<Vec<usize>> = Mutex::new(Vec::new());
+        unsafe extern "C" fn filled(_: *mut c_void, groups: usize, bytes: usize) {
+            assert!(bytes >= 4 * groups);
+            FILLED.lock().unwrap().push(groups);
+        }
+        let mut host = FlashCountHost::granting();
+        host.filled = filled;
+
         let groups = [0];
         let count = count_test_call(0, &[]);
         let bound = unsafe {
@@ -1393,7 +1409,7 @@ mod tests {
         }
         .unwrap();
         let fragment = bound
-            .open_transform_group(vec![FlashCountHost::granting()], running)
+            .open_transform_group(vec![host], running)
             .unwrap()
             .pop()
             .unwrap();
@@ -1435,6 +1451,7 @@ mod tests {
         Fragment::supply_input(&fragment.terminals.input[0], None).unwrap();
         assert_eq!(read(&fragment, EOF), 1);
         assert_eq!(merged, BTreeMap::from([(7, 5), (9, 1), (11, 1)]));
+        assert_eq!(*FILLED.lock().unwrap(), [3, 1]);
     }
 
     /// Like the lanes of a merged aggregate (parallel.rs): the operator that

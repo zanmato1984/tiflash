@@ -57,17 +57,24 @@ void require(bool ok, const char * message)
 // a call of the bridge runs into.
 struct Origin
 {
-    Origin(PipelineExecutorContext & exec_, const Context & ctx_, const PreparedCount & plan)
+    Origin(
+        PipelineExecutorContext & exec_,
+        const Context & ctx_,
+        const PreparedCount & plan,
+        const String & executor_id)
         : tracker(exec_.getMemoryTracker())
         , exec(exec_)
         , ctx(ctx_)
         , call_error(plan.described.error)
+        , tables(ctx_.getDAGContext()->getAggregationProfileInfo(executor_id))
     {}
 
     const MemoryTrackerPtr tracker;
     const PipelineExecutorContext & exec;
     const Context & ctx;
     const CallErrorPtr call_error;
+    // For the execution summary.
+    const AggregationProfileInfoPtr tables;
     TiForthSpill::FilesPtr files;
 
     void fail(std::exception_ptr value)
@@ -190,9 +197,19 @@ void release(void * host, void * data, size_t bytes, size_t charge, uint16_t, ui
     TiForthBridge::QueryAllocator::release(*originOf(host).tracker, data, bytes, charge);
 }
 
+void filled(void * host, size_t groups, size_t bytes) noexcept
+{
+    if (const auto & tables = originOf(host).tables)
+        tables->mergeHashTableStats(
+            {.size = groups, .size_kind = HashTableSizeKind::DistinctKeyCount, .memory_bytes = bytes});
+}
+
 void dropHost(void * host) noexcept { delete static_cast<OriginPtr *>(host); }
 
-FlashCountHost exportHost(const OriginPtr & origin) { return {new OriginPtr(origin), allocate, release, dropHost}; }
+FlashCountHost exportHost(const OriginPtr & origin)
+{
+    return {new OriginPtr(origin), allocate, release, filled, dropHost};
+}
 
 bool cancelled(void * host) noexcept { return originOf(host).exec.isCancelled(); }
 
@@ -749,7 +766,7 @@ std::unique_ptr<Run> openLanes(
 {
     auto run = std::make_unique<Run>(
         plan,
-        std::make_shared<Origin>(exec, ctx, *plan),
+        std::make_shared<Origin>(exec, ctx, *plan, executor_id),
         executor_id,
         receipt,
         std::move(spill));
@@ -897,7 +914,7 @@ void bindTransform(
         return;
     }
 
-    const auto origin = std::make_shared<Origin>(exec, ctx, *plan);
+    const auto origin = std::make_shared<Origin>(exec, ctx, *plan, executor_id);
     std::vector<FlashCountHost> hosts;
     hosts.reserve(lanes);
     std::vector<CountFragment *> opened(lanes);

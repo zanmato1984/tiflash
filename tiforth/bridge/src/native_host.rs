@@ -6,6 +6,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use tiforth_memory::{HostAllocator, HostBlock, HostRelease, MemoryError, RetainedLayout, SiteId};
+use tiforth_operator::hash_agg::OnFilled;
 
 const OK: i32 = 0;
 const DENIED: i32 = 1;
@@ -16,6 +17,7 @@ pub struct FlashCountHost {
     allocate:
         unsafe extern "C" fn(*mut c_void, usize, usize, usize, u16, u16, *mut *mut c_void) -> i32,
     release: unsafe extern "C" fn(*mut c_void, *mut c_void, usize, usize, u16, u16),
+    pub(crate) filled: unsafe extern "C" fn(*mut c_void, usize, usize),
     release_origin: unsafe extern "C" fn(*mut c_void),
 }
 
@@ -23,6 +25,9 @@ pub struct FlashCountHost {
 // A HostBlock holds its own Arc, including after the query has been destroyed.
 unsafe impl Send for FlashCountHost {}
 unsafe impl Sync for FlashCountHost {}
+
+#[cfg(test)]
+unsafe extern "C" fn ignore(_: *mut c_void, _: usize, _: usize) {}
 
 #[cfg(test)]
 impl FlashCountHost {
@@ -54,6 +59,7 @@ impl FlashCountHost {
             origin: ptr::null_mut(),
             allocate: refuse,
             release,
+            filled: ignore,
             release_origin,
         }
     }
@@ -117,6 +123,7 @@ impl FlashCountHost {
             origin: left.cast_mut().cast(),
             allocate: grant,
             release,
+            filled: ignore,
             release_origin,
         }
     }
@@ -130,6 +137,14 @@ impl Drop for FlashCountHost {
 }
 
 impl FlashCountHost {
+    /// Hand the size of every hash table of an aggregate to the host.
+    pub(crate) fn on_filled(self: &Arc<Self>) -> OnFilled {
+        let host = self.clone();
+        // SAFETY: the origin lives as long as the host, which takes calls from any
+        // thread.
+        Arc::new(move |table| unsafe { (host.filled)(host.origin, table.groups, table.bytes) })
+    }
+
     fn grant(&self, layout: RetainedLayout, site: SiteId) -> Result<NonNull<u8>, MemoryError> {
         let physical = layout.layout();
         let mut raw = ptr::null_mut();

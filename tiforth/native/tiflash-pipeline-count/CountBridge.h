@@ -11,13 +11,15 @@
 extern "C" {
 // Memory of a query for one fragment, whose lease passes to the bridge at entry.
 // `allocate` hands over exclusive writable storage (0), or it is a native quota
-// refusal (1) or another failure (2). The charge includes padding and overhead. The
-// callbacks are noexcept and take calls from any thread.
+// refusal (1) or another failure (2). The charge includes padding and overhead.
+// `filled` hears of each hash table that has all of its groups. The callbacks are
+// noexcept and take calls from any thread.
 struct FlashCountHost
 {
     void * origin;
     int32_t (*allocate)(void *, size_t bytes, size_t alignment, size_t charge, uint16_t version, uint16_t site, void ** out);
     void (*release)(void *, void * data, size_t bytes, size_t charge, uint16_t version, uint16_t site);
+    void (*filled)(void *, size_t groups, size_t bytes);
     void (*release_origin)(void *);
 };
 struct CountFragment;

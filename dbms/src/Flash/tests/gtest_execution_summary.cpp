@@ -640,8 +640,6 @@ CATCH
 TEST_F(ExecutionSummaryTestRunner, hashAggTableStats)
 try
 {
-    // TiForth does not report the size of its hash tables yet.
-    context.context->setSetting("tiforth_enabled", Field(UInt64{0}));
     testHashAggTableStats(false, false);
     testHashAggTableStats(true, false);
     testHashAggTableStats(true, true);
