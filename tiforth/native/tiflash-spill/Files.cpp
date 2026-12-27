@@ -37,6 +37,7 @@ extern const int CANNOT_READ_ALL_DATA;
 extern const int CANNOT_READ_FROM_FILE_DESCRIPTOR;
 extern const int CANNOT_WRITE_TO_FILE_DESCRIPTOR;
 extern const int CHECKSUM_DOESNT_MATCH;
+extern const int FAIL_POINT_ERROR;
 extern const int TOO_LARGE_SIZE_COMPRESSED;
 } // namespace ErrorCodes
 
@@ -55,6 +56,13 @@ using Checksum = CityHash_v1_0_2::uint128;
 // A frame is the block of CompressedWriteBuffer: a checksum of the rest, then
 // the codec's own header with both sizes, then the data.
 static_assert(sizeof(Checksum) + COMPRESSED_BLOCK_HEADER_SIZE == FLASH_SPILL_FRAME_HEADER);
+
+// FAIL_POINT_TRIGGER_EXCEPTION does nothing in a release build, where the tests
+// of a failed file run too.
+void failOn([[maybe_unused]] const char * point)
+{
+    fiu_do_on(point, throw Exception(fmt::format("Fail point {} is triggered.", point), ErrorCodes::FAIL_POINT_ERROR););
+}
 
 const ICompressionCodec & codec()
 {
@@ -242,8 +250,8 @@ Files::Extent Files::append(char * frames, size_t bytes, UInt64 rows, UInt64 pag
     bool is_full = false;
     try
     {
-        FAIL_POINT_TRIGGER_EXCEPTION(FailPoints::exception_during_spill);
-        FAIL_POINT_TRIGGER_EXCEPTION(FailPoints::random_spill_to_disk_failpoint);
+        failOn(FailPoints::exception_during_spill);
+        failOn(FailPoints::random_spill_to_disk_failpoint);
         file.write(frames, bytes);
         file.rows += rows;
         file.page_bytes += page_bytes;
@@ -287,7 +295,7 @@ Files::Extent Files::append(char * frames, size_t bytes, UInt64 rows, UInt64 pag
 void Files::read(File & file, UInt64 offset, char * out, size_t bytes)
 {
     deleteUnused();
-    FAIL_POINT_TRIGGER_EXCEPTION(FailPoints::random_restore_from_disk_failpoint);
+    failOn(FailPoints::random_restore_from_disk_failpoint);
     file.read(offset, out, bytes);
 }
 

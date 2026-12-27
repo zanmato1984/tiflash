@@ -469,23 +469,25 @@ try
 {
     constexpr size_t count = 1'000'000;
     std::vector<std::optional<Int64>> keys(count), values(count);
-    std::vector<String> texts(count);
     for (size_t row = 0; row < count; ++row)
     {
         keys[row] = row;
         values[row] = row % 10;
-        texts[row] = fmt::format("text of row {}", row);
     }
     context.addMockTable(
         {"test_db", "large"},
-        columns("c", "t"),
-        {toNullableVec<Int64>("a", keys), toNullableVec<Int64>("c", values), toVec<String>("t", texts)});
+        {{"a", TiDB::TP::TypeLongLong}, {"c", TiDB::TP::TypeLongLong}},
+        {toNullableVec<Int64>("a", keys), toNullableVec<Int64>("c", values)});
     const auto plan = likeTiDB(join(table("l"), table("large"), {JoinType::TypeInnerJoin, 1, false}).build(context));
+    context.context->setSetting("max_block_size", Field(UInt64(8192)));
+    context.context->setSetting("auto_memory_revoke_trigger_threshold", Field(0.7));
+    SCOPE_EXIT({
+        context.context->setSetting("max_memory_usage", Field(UInt64(0)));
+        context.context->setSetting("auto_memory_revoke_trigger_threshold", Field(0.0));
+    });
     const auto run = [&](bool enabled, size_t limit, size_t lanes) {
         context.context->setSetting("tiforth_enabled", Field(UInt64(enabled)));
-        context.context->setSetting("max_block_size", Field(UInt64(8192)));
         context.context->setSetting("max_memory_usage", Field(UInt64(limit)));
-        SCOPE_EXIT({ context.context->setSetting("max_memory_usage", Field(UInt64(0))); });
         return executeStreamsWithMemoryTracker(plan, lanes);
     };
     const auto expected = run(false, 0, 1);
@@ -493,7 +495,9 @@ try
     {
         SCOPED_TRACE(lanes);
         ASSERT_COLUMNS_EQ_UR(expected, run(true, 0, lanes));
+        ASSERT_COLUMNS_EQ_UR(expected, run(true, 1 << 30, lanes));
         ASSERT_COLUMNS_EQ_UR(expected, run(true, 64 << 20, lanes));
+        // Only the last one had to spill.
         FailPointHelper::enableFailPoint(FailPoints::exception_during_spill);
         SCOPE_EXIT({ FailPointHelper::disableFailPoint(FailPoints::exception_during_spill); });
         EXPECT_NO_THROW(run(true, 1 << 30, lanes));
@@ -511,7 +515,10 @@ try
         for (const size_t lanes : {1, 10})
         {
             SCOPED_TRACE(fmt::format("{} lanes={}", point, lanes));
-            FailPointHelper::enableFailPoint(point);
+            if (point == FailPoints::exception_during_spill)
+                FailPointHelper::enableFailPoint(point);
+            else
+                FailPointHelper::enableRandomFailPoint(point, 1);
             SCOPE_EXIT({ FailPointHelper::disableFailPoint(point); });
             try
             {

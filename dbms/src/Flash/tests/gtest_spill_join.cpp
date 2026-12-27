@@ -214,9 +214,17 @@ try
 
             {
                 context.context->setSetting("max_bytes_before_external_join", Field(static_cast<UInt64>(10000)));
-                ASSERT_THROW(executeStreams(request), Exception)
-                    << "join_type = " << magic_enum::enum_name(join_type) << ", simple_test_index = " << j;
-                auto concurrences = {2, 5, 10};
+                std::vector<size_t> concurrences{2, 5, 10};
+                // One stream is enough for TiForth.
+                if (runsTiForth())
+                {
+                    concurrences.push_back(1);
+                }
+                else
+                {
+                    ASSERT_THROW(executeStreams(request), Exception)
+                        << "join_type = " << magic_enum::enum_name(join_type) << ", simple_test_index = " << j;
+                }
                 for (auto concurrency : concurrences)
                 {
                     ASSERT_COLUMNS_EQ_UR(expected_cols[i * simple_test_num + j], executeStreams(request, concurrency))
@@ -272,7 +280,15 @@ try
     for (const auto & join_restore_concurrency : join_restore_concurrences)
     {
         context.context->setSetting("join_restore_concurrency", Field(static_cast<Int64>(join_restore_concurrency)));
-        ASSERT_THROW(executeStreams(request), Exception);
+        // One stream is enough for TiForth.
+        if (runsTiForth())
+        {
+            ASSERT_COLUMNS_EQ_UR(expect, executeStreams(request));
+        }
+        else
+        {
+            ASSERT_THROW(executeStreams(request), Exception);
+        }
         for (auto concurrency : concurrences)
         {
             ASSERT_COLUMNS_EQ_UR(expect, executeStreams(request, concurrency));
@@ -313,8 +329,11 @@ try
     ASSERT_TRUE(join_execute_info.join_profile_info->is_spilled);
     const auto hash_table_stats = join_execute_info.join_profile_info->getHashTableStats();
     ASSERT_TRUE(hash_table_stats.has_value());
-    ASSERT_EQ(hash_table_stats->size, 10);
-    ASSERT_EQ(hash_table_stats->size_kind, HashTableSizeKind::DistinctKeyCount);
+    // The table of a TiForth join has an entry per row, as that of join v2.
+    ASSERT_EQ(hash_table_stats->size, runsTiForth() ? 30 : 10);
+    ASSERT_EQ(
+        hash_table_stats->size_kind,
+        runsTiForth() ? HashTableSizeKind::BuildRowCount : HashTableSizeKind::DistinctKeyCount);
     ASSERT_GT(hash_table_stats->memory_bytes, 0);
     // Every probe key matches exactly 3 build rows, so the 10 probe rows produce 30 matched pairs
     // in total. The count stays complete across spilling because each restore join contributes
@@ -361,7 +380,8 @@ try
     ASSERT_TRUE(join_execute_info.join_profile_info->is_spilled);
 
     // A spilled hash join must not skip its probe side even when no build row enters the hash table.
-    Expect expect{{"table_scan_0", {3, 10}}, {"table_scan_1", {8192, 10}}, {"Join_2", {0, 10}}};
+    // TiForth knows that none of the spilled rows has a key either, and skips it.
+    Expect expect{{"table_scan_0", {runsTiForth() ? 0 : 3, 10}}, {"table_scan_1", {8192, 10}}, {"Join_2", {0, 10}}};
     testForExecutionSummary(request, expect);
     WRAP_FOR_SPILL_TEST_END
 }
@@ -418,7 +438,7 @@ try
                               {col("a")})
                           .project({fmt::format("{}.a", left_table_name), fmt::format("{}.b", right_table_name)})
                           .build(context);
-            if (right_table_name == "right_table_1_concurrency")
+            if (right_table_name == "right_table_1_concurrency" && !runsTiForth())
             {
                 ASSERT_THROW(executeStreams(request, original_max_streams), Exception)
                     << "left_table_name = " << left_table_name << ", right_table_name = " << right_table_name;
@@ -451,7 +471,7 @@ try
                               exchange_concurrency)
                           .project({fmt::format("{}.b", left_table_name), fmt::format("{}.a", right_name)})
                           .build(context);
-            if (exchange_concurrency == 1)
+            if (exchange_concurrency == 1 && !runsTiForth())
             {
                 ASSERT_THROW(executeStreams(request, original_max_streams), Exception);
             }
@@ -508,7 +528,7 @@ try
                               0)
                           .project({fmt::format("{}.a", left_table_name), fmt::format("{}.b", right_table_name)})
                           .build(context);
-            if (right_table_name == "right_table_1_concurrency")
+            if (right_table_name == "right_table_1_concurrency" && !runsTiForth())
             {
                 ASSERT_THROW(executeStreams(request, original_max_streams), Exception)
                     << "left_table_name = " << left_table_name << ", right_table_name = " << right_table_name;
@@ -541,7 +561,7 @@ try
                               exchange_concurrency)
                           .project({fmt::format("{}.b", left_table_name), fmt::format("{}.a", exchange_name)})
                           .build(context);
-            if (exchange_concurrency == 1)
+            if (exchange_concurrency == 1 && !runsTiForth())
             {
                 ASSERT_THROW(executeStreams(request, original_max_streams), Exception);
             }
