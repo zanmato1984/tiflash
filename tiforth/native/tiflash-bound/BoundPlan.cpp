@@ -149,15 +149,13 @@ UInt64 sessionTimestamp(UInt64 utc, const TimezoneInfo & zone)
 // signature, declarations and raw metadata and derives every option itself.
 struct Encoding
 {
-    explicit Encoding(const TimezoneInfo & zone_)
+    Encoding(const TimezoneInfo & zone_, const ColumnReads & reads_)
         : zone(zone_)
+        , reads(reads_)
     {}
 
     const TimezoneInfo & zone;
-    // The child slots the expressions read, ascending, and their declarations.
-    // The program sees these columns alone, in this order.
-    std::vector<size_t> slots;
-    std::vector<BoundFlashType> fields;
+    const ColumnReads & reads;
     std::vector<BoundFlashExpr> exprs;
     std::deque<std::vector<size_t>> children;
     std::optional<UnknownExprId> unknown;
@@ -185,13 +183,13 @@ struct Encoding
             item.tag = 0;
         {
             const auto referenced = static_cast<size_t>(decodeDAGInt64(e.val()));
-            const auto slot = std::lower_bound(slots.begin(), slots.end(), referenced);
-            if (slot == slots.end() || *slot != referenced)
+            const auto slot = std::lower_bound(reads.slots.begin(), reads.slots.end(), referenced);
+            if (slot == reads.slots.end() || *slot != referenced)
                 throw std::logic_error("bound column index is outside the TiFlash child schema");
-            item.number = slot - slots.begin();
+            item.number = slot - reads.slots.begin();
             // A reference without its own declaration reads the child slot's.
             if (!e.has_field_type())
-                item.field = {fields[item.number], "", 0};
+                item.field = {reads.fields[item.number], "", 0};
             break;
         }
         case tipb::Int64:
@@ -475,12 +473,6 @@ Block passedOn(const Block & child)
 class PhysicalBound final : public PhysicalUnary
 {
 public:
-    // The child slots a program reads, and how it declares them.
-    struct Reads
-    {
-        std::vector<size_t> slots;
-        std::vector<BoundFlashType> fields;
-    };
     // For each output of a Projection or an Expand, the child slot it passes on;
     // nothing for a result of the program or a number.
     using Outputs = std::vector<std::optional<size_t>>;
@@ -501,7 +493,7 @@ public:
         const NamesAndTypes & schema_,
         Block output,
         PlanPtr plan_,
-        Reads reads_,
+        ColumnReads reads_,
         std::optional<Outputs> outputs_,
         Observation & observation_)
         : PhysicalUnary(
@@ -966,7 +958,7 @@ private:
     std::vector<ResultColumn> columns; // of the schema
     std::vector<ResultColumn> inputs; // of `reads`
     PlanPtr plan;
-    Reads reads;
+    ColumnReads reads;
     std::optional<Outputs> outputs;
     std::optional<UInt64> limit;
     std::optional<Levels> levels;
@@ -996,16 +988,7 @@ PhysicalPlanNodePtr plan(
         audit = it->second.audit;
         full_read = it->second.full_read;
     }
-    // TiDB sends no such plan. It fails the request, and does not run natively.
-    const auto reject = [&](const String & problem) {
-        throw TiFlashException(
-            Errors::Coprocessor::BadRequest,
-            "TiForth cannot run {} {}: {}",
-            filter ? "Filter" : "Projection",
-            id,
-            problem);
-    };
-    Encoding encoded(ctx.getTimezoneInfo());
+    const auto operation = fmt::format("{} {}", filter ? "Filter" : "Projection", id);
     const auto & dag = ctx.getDAGContext()->dag_request;
     const auto & child_schema = child->getSchema();
     std::vector<std::optional<BoundFlashType>> source(child_schema.size());
@@ -1014,7 +997,9 @@ PhysicalPlanNodePtr plan(
         if (op.executor_id() == child->execId() && op.has_tbl_scan())
         {
             if (size_t(op.tbl_scan().columns_size()) != source.size())
-                reject(fmt::format("the scan declares {} columns of {}", op.tbl_scan().columns_size(), source.size()));
+                rejectPlan(
+                    operation,
+                    fmt::format("the scan declares {} columns of {}", op.tbl_scan().columns_size(), source.size()));
             for (size_t i = 0; i < source.size(); ++i)
             {
                 const auto & f = op.tbl_scan().columns(i);
@@ -1035,89 +1020,39 @@ PhysicalPlanNodePtr plan(
             if (!outputs->emplace_back(carriedSlot(e, child_schema)))
                 *projected.Add() = e;
     }
-    std::set<size_t> slots;
-    for (const auto & e : *computed)
-        readSlots(e, slots);
-    encoded.slots.assign(slots.begin(), slots.end());
-    auto fields = resolveInputFields(child_schema, std::move(source), *computed, encoded.slots);
-    if (!fields)
-    {
-        FmtBuffer references;
-        for (const auto & e : *computed)
-            describeReferences(e, child_schema, references);
-        reject("column types:" + references.toString());
-    }
-    encoded.fields = std::move(*fields);
+    auto reads = requireReads(operation, child_schema, std::move(source), *computed);
     audit->recordStage(id, {.submissions = 1});
     ++audit->submissions;
     audit->plans.push_back(wire);
-    std::vector<size_t> programs;
     // A Projection result's native type, taken from its tipb declaration.
     std::vector<DataTypePtr> result_types;
-    try
+    if (!filter)
     {
-        for (const auto & e : *computed)
+        try
         {
-            const auto index = encoded.add(e);
-            if (!index)
-                reject(fmt::format("{} {}", encoded.unknown->source, encoded.unknown->raw));
-            programs.push_back(*index);
-        }
-        if (!filter)
             for (const auto & e : roots)
                 result_types.push_back(getDataTypeByFieldTypeForComputingLayer(e.field_type()));
+        }
+        catch (const DB::Exception & e)
+        {
+            rejectPlan(operation, e.message());
+        }
     }
-    catch (const TiFlashException &)
-    {
-        throw;
-    }
-    catch (const std::logic_error & e)
-    {
-        reject(e.what());
-    }
-    catch (const DB::Exception & e)
-    {
-        reject(e.message());
-    }
-    std::vector<BoundFlashResult> below(encoded.slots.size());
+    std::vector<BoundFlashResult> below(reads.slots.size());
 #ifdef TIFORTH_SERVER_ADAPTER
     if (const auto * fragment = dynamic_cast<const PhysicalBound *>(child.get()))
-        std::transform(encoded.slots.begin(), encoded.slots.end(), below.begin(), [&](size_t slot) {
+        std::transform(reads.slots.begin(), reads.slots.end(), below.begin(), [&](size_t slot) {
             return fragment->result(slot);
         });
 #endif
-    Failure failure;
-    auto handle = tiflash_bind_plan(
-        encoded.fields.data(),
-        below.data(),
-        encoded.fields.size(),
-        encoded.exprs.data(),
-        encoded.exprs.size(),
-        programs.data(),
-        programs.size(),
-        filter,
-        dagSettings(*ctx.getDAGContext()),
-        failure.receiver());
-    if (!handle)
+    auto program = bindProgram(ctx, operation, reads, below, *computed, filter, *audit);
+    if (const auto * why = std::get_if<ProgramDecline>(&program))
     {
-        // TiForth's catalog lacks a function, so the operator runs natively.
-        // Any other failure fails the statement.
-        const bool unknown = failure.origin == "unknown_scalar";
-        if (unknown || failure.origin == "tiforth_catalog_decline")
-        {
-            audit->recordStage(
-                id,
-                {.catalog_decline = failure.message,
-                 .decline_source = failure.origin,
-                 .native_reason = unknown ? "S21" : "F11"});
-            return {};
-        }
-        audit->recordFailure(failure);
-        failure.check(false);
+        audit->recordStage(
+            id,
+            {.catalog_decline = why->reason, .decline_source = why->source, .native_reason = why->inventory});
+        return {};
     }
-    PlanPtr bound(handle, tiflash_drop_plan);
-    if (auto * probe = receipt_probe.load())
-        ++probe->expression_binds;
     Block result;
     NamesAndTypes schema;
     if (filter)
@@ -1172,8 +1107,8 @@ PhysicalPlanNodePtr plan(
         child,
         schema,
         std::move(result),
-        std::move(bound),
-        PhysicalBound::Reads{std::move(encoded.slots), std::move(encoded.fields)},
+        std::get<PlanPtr>(std::move(program)),
+        std::move(reads),
         std::move(outputs),
         *audit);
     if (full_read)
@@ -1263,6 +1198,101 @@ std::optional<std::vector<BoundFlashType>> resolveInputFields(
         fields.push_back(declared);
     }
     return fields;
+}
+std::optional<ColumnReads> resolveReads(
+    const NamesAndTypes & schema,
+    std::vector<std::optional<BoundFlashType>> declared,
+    const Expressions & roots)
+{
+    std::set<size_t> slots;
+    for (const auto & root : roots)
+        readSlots(root, slots);
+    ColumnReads reads{{slots.begin(), slots.end()}, {}};
+    auto fields = resolveInputFields(schema, std::move(declared), roots, reads.slots);
+    if (!fields)
+        return {};
+    reads.fields = std::move(*fields);
+    return reads;
+}
+void rejectPlan(const String & operation, const String & problem)
+{
+    throw TiFlashException(Errors::Coprocessor::BadRequest, "TiForth cannot run {}: {}", operation, problem);
+}
+ColumnReads requireReads(
+    const String & operation,
+    const NamesAndTypes & schema,
+    std::vector<std::optional<BoundFlashType>> declared,
+    const Expressions & roots)
+{
+    auto reads = resolveReads(schema, std::move(declared), roots);
+    if (!reads)
+    {
+        FmtBuffer references;
+        for (const auto & e : roots)
+            describeReferences(e, schema, references);
+        rejectPlan(operation, "column types:" + references.toString());
+    }
+    return std::move(*reads);
+}
+std::variant<PlanPtr, ProgramDecline> bindProgram(
+    const Context & ctx,
+    const String & operation,
+    const ColumnReads & reads,
+    std::span<const BoundFlashResult> below,
+    const Expressions & roots,
+    bool filter,
+    Observation & audit)
+{
+    Encoding encoded(ctx.getTimezoneInfo(), reads);
+    std::vector<size_t> programs;
+    try
+    {
+        for (const auto & e : roots)
+        {
+            const auto index = encoded.add(e);
+            if (!index)
+                rejectPlan(operation, fmt::format("{} {}", encoded.unknown->source, encoded.unknown->raw));
+            programs.push_back(*index);
+        }
+    }
+    catch (const TiFlashException &)
+    {
+        throw;
+    }
+    catch (const std::logic_error & e)
+    {
+        rejectPlan(operation, e.what());
+    }
+    catch (const DB::Exception & e)
+    {
+        rejectPlan(operation, e.message());
+    }
+    Failure failure;
+    auto handle = tiflash_bind_plan(
+        reads.fields.data(),
+        below.data(),
+        reads.fields.size(),
+        encoded.exprs.data(),
+        encoded.exprs.size(),
+        programs.data(),
+        programs.size(),
+        filter,
+        dagSettings(*ctx.getDAGContext()),
+        failure.receiver());
+    if (!handle)
+    {
+        // TiForth's catalog lacks a function, so the operator runs natively.
+        // Any other failure fails the statement.
+        if (failure.origin == "unknown_scalar")
+            return ProgramDecline{failure.origin, failure.message, "S21"};
+        if (failure.origin == "tiforth_catalog_decline")
+            return ProgramDecline{failure.origin, failure.message, "F11"};
+        audit.recordFailure(failure);
+        failure.check(false);
+    }
+    if (auto * probe = receipt_probe.load())
+        ++probe->expression_binds;
+    return PlanPtr(handle, tiflash_drop_plan);
 }
 
 Registration::Registration(

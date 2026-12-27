@@ -8,6 +8,18 @@ use tiforth_types::{
     mysql::{FieldMetadata, WireFieldType},
 };
 
+/// The collation of a tipb `FieldType.collate`, which is negative under the new
+/// collations.
+pub(crate) fn collation(id: i32) -> Result<ByteSemantics, NativeError> {
+    let mode = if id < 0 {
+        CollationMode::New
+    } else {
+        CollationMode::Legacy
+    };
+    Collation::semantics(id.unsigned_abs(), mode)
+        .ok_or_else(|| NativeError::transport(format!("unknown bound TiFlash collation {id}")))
+}
+
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub struct FieldType {
@@ -20,14 +32,7 @@ pub struct FieldType {
 }
 impl FieldType {
     pub(super) fn collation(self) -> Result<ByteSemantics, NativeError> {
-        let mode = if self.collate < 0 {
-            CollationMode::New
-        } else {
-            CollationMode::Legacy
-        };
-        Collation::semantics(self.collate.unsigned_abs(), mode).ok_or_else(|| {
-            NativeError::transport(format!("unknown bound TiFlash collation {}", self.collate))
-        })
+        collation(self.collate)
     }
     /// The wire declaration as Go TiDB serializes it. This FFI field has no
     /// ENUM/SET member count; the bound path's `bound::plan::Field` adds it.

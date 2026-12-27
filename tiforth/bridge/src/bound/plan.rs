@@ -491,7 +491,7 @@ const HOST: Below<'static> = Below {
 };
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::super::columns::Composition;
     use super::super::expand::{LevelColumn as Level, NativeLevels};
     use super::*;
@@ -504,7 +504,7 @@ mod tests {
 
     const UNSIGNED: i32 = 32;
 
-    fn bigint(flags: i32) -> FieldType {
+    pub(in super::super) fn bigint(flags: i32) -> FieldType {
         FieldType {
             tp: 8,
             flags,
@@ -923,6 +923,19 @@ mod tests {
         let field = bigint(flags);
         let nodes = [node(field, COLUMN, 0, S::UNSPECIFIED, &[])];
         unsafe { bind(&[field], &nodes, &[0], true, &dag()) }.unwrap()
+    }
+
+    /// A Filter with each of `comparisons` over the same two BIGINT columns.
+    pub(in super::super) fn conditions(comparisons: &[S]) -> Plan {
+        let field = bigint(0);
+        let column = |slot| node(field, COLUMN, slot, S::UNSPECIFIED, &[]);
+        let comparison = |&signature| node(field, CALL, 0, signature, &[0, 1]);
+        let nodes: Vec<_> = [column(0), column(1)]
+            .into_iter()
+            .chain(comparisons.iter().map(comparison))
+            .collect();
+        let roots: Vec<_> = (2..nodes.len()).collect();
+        unsafe { bind(&[field, field], &nodes, &roots, true, &dag()) }.unwrap()
     }
 
     fn expand(levels: &NativeLevels) -> stream::Member<'_> {
