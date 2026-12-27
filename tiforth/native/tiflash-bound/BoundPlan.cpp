@@ -28,6 +28,7 @@
 #include <Flash/Planner/Plans/PipelineBreakerHelper.h>
 #include <Interpreters/Context.h>
 #include <Interpreters/Expand.h>
+#include <Operators/SharedQueue.h>
 #include <Poco/JSON/Object.h>
 #include <TiDB/Decode/TypeMapping.h>
 #include <TiDB/Schema/TiDB.h>
@@ -42,6 +43,7 @@
 #include <cstdlib>
 #include <deque>
 #include <limits>
+#include <numeric>
 #include <set>
 #include <sstream>
 #include <string_view>
@@ -512,6 +514,17 @@ private:
     Observation & observation;
 };
 
+// A lane above the queue that spreads the rows of a fragment over the lanes. It
+// opens for the fragment's executors.
+class RestoredLane final
+    : public SharedQueueSourceOp
+    , public Metered
+{
+public:
+    using SharedQueueSourceOp::SharedQueueSourceOp;
+    void operatePrefixImpl() override { recordOpen(log); }
+};
+
 // The executors of a fragment as the plan node of the last one. Its children are
 // the sources of the fragment.
 class PhysicalBound final : public PhysicalPlanNode
@@ -527,21 +540,18 @@ public:
         std::vector<ResultColumn> results_,
         Fragment fragment_,
         Observation & observation_)
-        : PhysicalPlanNode(
-              id,
-              type_,
-              schema_,
-              // The lanes that probe a join wait for each other.
-              fragment_.hasJoin() ? FineGrainedShuffle{} : fragment_.source()->getFineGrainedShuffle(),
-              req)
+        : PhysicalPlanNode(id, type_, schema_, fragment_.shuffle(), req)
         , fragment(std::move(fragment_))
         , sample(std::move(sample_))
         , results(std::move(results_))
         // Boundaries between the stages retain the layout and row order of
         // the offered page. Splitting a whole block could reorder errors,
         // except under a LIMIT, where the first failing row's error counts, and
-        // in a join, which returns the rows in an order of its own.
-        , split_oversized_input(fragment.hasJoin() || (fragment.pipes.size() > 1 && fragment.hasLimit()))
+        // in a join or an order, which returns the rows in an order of its own.
+        // A window sees its input as rows, whatever their pages.
+        , split_oversized_input(
+              fragment.hasJoin() || fragment.hasOrder() || fragment.hasWindow()
+              || (fragment.pipes.size() > 1 && fragment.hasLimit()))
         , observation(observation_)
     {
         // A TiFlash Block with no columns signals EOF. Keep an internal
@@ -619,7 +629,10 @@ public:
     }
 
     bool feedsAggregation() const
-    { return !fragment.hasLimit() && !fragment.hasExpand() && !fragment.hasJoin() && !split_oversized_input; }
+    {
+        return !fragment.hasLimit() && !fragment.hasExpand() && !fragment.hasJoin() && !fragment.hasOrder()
+            && !fragment.hasWindow() && !split_oversized_input;
+    }
     std::optional<ExpressionInput> fragmentInput(std::span<const size_t> slots) const
     {
         std::vector<Wanted> wanted;
@@ -635,14 +648,39 @@ public:
         return ExpressionInput{fragment.source(), std::move(placed), std::move(pipes), fragment.executors()};
     }
 
+    // Whether a queue spreads the rows over `lanes` lanes, because all come on one.
+    // Those of a small TopN are not worth it, by the measure of PhysicalTopN. Those of
+    // a Sort keep their order for a window.
+    bool restores(size_t lanes) const
+    {
+        if (lanes <= 1)
+            return false;
+        bool sorted = false;
+        for (const auto & pipe : fragment.pipes)
+        {
+            const auto & limit = pipe.order ? pipe.order->limit : pipe.limit;
+            if (limit && *limit <= 10000 / lanes)
+                return false;
+            if (pipe.order || pipe.window)
+                sorted = pipe.order && !limit;
+        }
+        return fragment.endsOnOneLane() && !sorted;
+    }
+
     // Changes only before the node is finalized.
     Fragment fragment;
 
-    // Where the columns of a node come from that has them all from `child`.
+    // Where the columns of a node come from that has them all from `child`, and goes
+    // on in the fragment of that one.
     static std::vector<ResultColumn> resultsOf(const PhysicalPlanNodePtr & child)
     {
         if (const auto * bound = dynamic_cast<const PhysicalBound *>(child.get()))
             return bound->results;
+        return resultsFrom(child);
+    }
+    // The same for a node over the blocks of `child`.
+    static std::vector<ResultColumn> resultsFrom(const PhysicalPlanNodePtr & child)
+    {
         std::vector<ResultColumn> all;
         for (const auto & column : child->getSampleBlock())
             all.push_back({.kind = ResultColumn::Kind::Host, .host = column.name});
@@ -707,7 +745,7 @@ private:
         PipelineExecutorContext & exec,
         PipelineExecGroupBuilder & group,
         Context & ctx,
-        size_t) override
+        size_t concurrency) override
     {
         install(
             exec,
@@ -720,6 +758,24 @@ private:
             results,
             observation);
         host.reset();
+        if (is_restore_concurrency && restores(concurrency))
+            restoreLanes(exec, group, concurrency, ctx.getSettingsRef().max_buffered_bytes_in_executor);
+    }
+    // As restoreConcurrency, which wants a group of one lane.
+    void restoreLanes(
+        PipelineExecutorContext & exec,
+        PipelineExecGroupBuilder & group,
+        size_t concurrency,
+        Int64 max_buffered_bytes) const
+    {
+        const auto queue = SharedQueue::build(exec, group.concurrency(), concurrency, max_buffered_bytes);
+        group.transform([&](auto & builder) {
+            builder.setSinkOp(std::make_unique<SharedQueueSinkOp>(exec, log->identifier(), queue.first));
+        });
+        const auto header = group.getCurrentHeader();
+        group.addGroup();
+        for (size_t lane = 0; lane < concurrency; ++lane)
+            group.addConcurrency(std::make_unique<RestoredLane>(exec, log->identifier(), header, queue.second));
     }
     Block sample;
     std::vector<ResultColumn> results; // of `sample`
@@ -739,6 +795,14 @@ Fragment fragmentBelow(const PhysicalPlanNodePtr & child)
     return Fragment(child);
 }
 
+// The fragment of an input of a join. The join works on all lanes, so rows that end
+// on one of them are spread over a queue first.
+Fragment joinInput(const Context & ctx, const PhysicalPlanNodePtr & child)
+{
+    const auto * bound = dynamic_cast<const PhysicalBound *>(child.get());
+    return bound && bound->restores(ctx.getMaxStreams()) ? Fragment(child) : fragmentBelow(child);
+}
+
 // Where the columns of `sample` come from, for a node with `columns` in its
 // schema. That can repeat a name, `sample` has each once.
 std::vector<ResultColumn> namedResults(
@@ -751,6 +815,15 @@ std::vector<ResultColumn> namedResults(
         if (sample.getPositionByName(schema[i].name) == results.size())
             results.push_back(columns[i]);
     return results;
+}
+
+// The receipt says that the lanes are why the segment of `root_id` ends above another
+// one.
+void cutSegment(const Context & ctx, const String & root_id)
+{
+    std::lock_guard lock(registration_mutex);
+    if (const auto it = registrations.find(&ctx); it != registrations.end())
+        it->second.audit->segment_cuts[root_id] = "segment.chain_tasks";
 }
 
 // The receipt names the executors of `fragment` below the node `id` with that one.
@@ -781,6 +854,10 @@ std::shared_ptr<PhysicalBound> planned(
     const auto type = fragment.pipes.back().type;
     folded.pop_back();
     recordFolded(ctx, audit, id, std::move(folded));
+    // It goes from one lane to all, or from all to one.
+    for (size_t leaf = 0; leaf < fragment.leaves(); ++leaf)
+        if (dynamic_cast<const PhysicalBound *>(fragment.source(leaf).get()))
+            cutSegment(ctx, id);
     return std::make_shared<PhysicalBound>(
         id,
         type,
@@ -790,6 +867,50 @@ std::shared_ptr<PhysicalBound> planned(
         std::move(results),
         std::move(fragment),
         audit);
+}
+
+// What the scan that `child` is declares of its columns, which is the authority on
+// them. Of another node nothing is known.
+std::vector<std::optional<BoundFlashType>> declaredByScan(
+    const Context & ctx,
+    const String & operation,
+    const PhysicalPlanNodePtr & child)
+{
+    std::vector<std::optional<BoundFlashType>> source(child->getSchema().size());
+    ctx.getDAGContext()->dag_request.traverse([&](const tipb::Executor & op) {
+        if (op.executor_id() == child->execId() && op.has_tbl_scan())
+        {
+            if (size_t(op.tbl_scan().columns_size()) != source.size())
+                rejectPlan(
+                    operation,
+                    fmt::format("the scan declares {} columns of {}", op.tbl_scan().columns_size(), source.size()));
+            for (size_t i = 0; i < source.size(); ++i)
+            {
+                const auto & f = op.tbl_scan().columns(i);
+                source[i] = BoundFlashType{f.tp(), f.flag(), f.columnlen(), f.decimal(), f.collation(), f.array()};
+            }
+        }
+        return true;
+    });
+    return source;
+}
+
+// What `fragment` computes of the columns of its schema that a program reads.
+std::vector<BoundFlashResult> resultsBelow(const Fragment & fragment, const ColumnReads & reads)
+{
+    std::vector<BoundFlashResult> below;
+    below.reserve(reads.slots.size());
+    for (const auto slot : reads.slots)
+        below.push_back(fragment.result(fragment.columns[slot]));
+    return below;
+}
+
+PhysicalPlanNodePtr decline(Observation & audit, const String & id, const ProgramDecline & why)
+{
+    audit.recordStage(
+        id,
+        {.catalog_decline = why.reason, .decline_source = why.source, .native_reason = why.inventory});
+    return {};
 }
 
 PhysicalPlanNodePtr plan(
@@ -809,25 +930,8 @@ PhysicalPlanNodePtr plan(
         audit = it->second.audit;
     }
     const auto operation = fmt::format("{} {}", filter ? "Filter" : "Projection", id);
-    const auto & dag = ctx.getDAGContext()->dag_request;
     const auto & child_schema = child->getSchema();
-    std::vector<std::optional<BoundFlashType>> source(child_schema.size());
-    // The scan is the authoritative declaration for all its slots.
-    dag.traverse([&](const tipb::Executor & op) {
-        if (op.executor_id() == child->execId() && op.has_tbl_scan())
-        {
-            if (size_t(op.tbl_scan().columns_size()) != source.size())
-                rejectPlan(
-                    operation,
-                    fmt::format("the scan declares {} columns of {}", op.tbl_scan().columns_size(), source.size()));
-            for (size_t i = 0; i < source.size(); ++i)
-            {
-                const auto & f = op.tbl_scan().columns(i);
-                source[i] = BoundFlashType{f.tp(), f.flag(), f.columnlen(), f.decimal(), f.collation(), f.array()};
-            }
-        }
-        return true;
-    });
+    auto source = declaredByScan(ctx, operation, child);
     // The roots TiForth evaluates.
     const Expressions * computed = &roots;
     Expressions projected;
@@ -857,18 +961,9 @@ PhysicalPlanNodePtr plan(
         }
     }
     auto fragment = fragmentBelow(child);
-    std::vector<BoundFlashResult> below;
-    below.reserve(reads.slots.size());
-    for (const auto slot : reads.slots)
-        below.push_back(fragment.result(fragment.columns[slot]));
-    auto program = bindProgram(ctx, operation, reads, below, *computed, filter, *audit);
+    auto program = bindProgram(ctx, operation, reads, resultsBelow(fragment, reads), *computed, filter, *audit);
     if (const auto * why = std::get_if<ProgramDecline>(&program))
-    {
-        audit->recordStage(
-            id,
-            {.catalog_decline = why->reason, .decline_source = why->source, .native_reason = why->inventory});
-        return {};
-    }
+        return decline(*audit, id, *why);
     Block result;
     NamesAndTypes schema;
     if (filter)
@@ -1055,19 +1150,12 @@ ColumnReads requireReads(
     }
     return std::move(*reads);
 }
-std::variant<PlanPtr, ProgramDecline> bindProgram(
-    const Context & ctx,
-    const String & operation,
-    const ColumnReads & reads,
-    std::span<const BoundFlashResult> below,
-    const Expressions & roots,
-    bool filter,
-    Observation & audit)
+// The places of `roots` in `encoded`, which takes them.
+std::vector<size_t> encodeRoots(const String & operation, Encoding & encoded, const Expressions & roots)
 {
-    Encoding encoded(ctx.getTimezoneInfo(), reads);
-    std::vector<size_t> programs;
     try
     {
+        std::vector<size_t> programs;
         for (const auto & e : roots)
         {
             const auto index = encoded.add(e);
@@ -1075,6 +1163,7 @@ std::variant<PlanPtr, ProgramDecline> bindProgram(
                 rejectPlan(operation, fmt::format("{} {}", encoded.unknown->source, encoded.unknown->raw));
             programs.push_back(*index);
         }
+        return programs;
     }
     catch (const TiFlashException &)
     {
@@ -1088,6 +1177,18 @@ std::variant<PlanPtr, ProgramDecline> bindProgram(
     {
         rejectPlan(operation, e.message());
     }
+}
+std::variant<PlanPtr, ProgramDecline> bindProgram(
+    const Context & ctx,
+    const String & operation,
+    const ColumnReads & reads,
+    std::span<const BoundFlashResult> below,
+    const Expressions & roots,
+    bool filter,
+    Observation & audit)
+{
+    Encoding encoded(ctx.getTimezoneInfo(), reads);
+    const auto programs = encodeRoots(operation, encoded, roots);
     Failure failure;
     auto handle = tiflash_bind_plan(
         reads.fields.data(),
@@ -1375,11 +1476,8 @@ std::optional<ExpressionInput> expressionInput(const PhysicalPlanNodePtr & child
 void recordSegmentCut(const Context & ctx, const String & root_id, const PhysicalPlanNodePtr & child)
 {
     const auto * bound = dynamic_cast<const PhysicalBound *>(child.get());
-    if (!bound || !bound->fragment.hasLimit())
-        return;
-    std::lock_guard lock(registration_mutex);
-    if (const auto it = registrations.find(&ctx); it != registrations.end())
-        it->second.audit->segment_cuts[root_id] = "segment.chain_tasks";
+    if (bound && (bound->fragment.hasLimit() || bound->fragment.hasOrder() || bound->fragment.hasWindow()))
+        cutSegment(ctx, root_id);
 }
 
 String segmentCut(const Context & ctx, const String & root_id)
@@ -1537,6 +1635,316 @@ PhysicalPlanNodePtr planLimit(
         PhysicalBound::resultsOf(child),
         std::move(fragment),
         *audit);
+}
+namespace
+{
+// Whether `e` has a type that TiDB hands no expression of TiFlash, but a Sort. Its
+// values have the order of the numbers in which TiFlash stores them.
+bool isNumberOfBits(const tipb::Expr & e)
+{ return e.field_type().tp() == TiDB::TypeBit || e.field_type().tp() == TiDB::TypeSet; }
+
+// The columns of `child` that `roots` read and those that are keys.
+ColumnReads readsWithKeys(
+    const Context & ctx,
+    const String & operation,
+    const PhysicalPlanNodePtr & child,
+    const Expressions & keys,
+    Expressions roots = {})
+{
+    const auto & schema = child->getSchema();
+    std::vector<size_t> numbers;
+    for (const auto & key : keys)
+        if (isNumberOfBits(key))
+            numbers.push_back(decodeDAGInt64(key.val()));
+        else
+            *roots.Add() = key;
+    auto reads = requireReads(operation, schema, declaredByScan(ctx, operation, child), roots);
+    for (const auto slot : numbers)
+    {
+        const auto number = slot < schema.size() ? nativeDeclaration(schema[slot].type, 63) : std::nullopt;
+        if (!number || number->tp != TiDB::TypeLongLong)
+            rejectPlan(operation, fmt::format("the key column {} is no BIT or SET", slot));
+        const size_t place = reads.place(slot);
+        if (place < reads.slots.size() && reads.slots[place] == slot)
+            continue;
+        reads.slots.insert(reads.slots.begin() + place, slot);
+        reads.fields.insert(reads.fields.begin() + place, *number);
+    }
+    return reads;
+}
+
+// A TopN with a `limit`, or a Sort, by `items` over the rows of `child`.
+PhysicalPlanNodePtr planOrder(
+    const Context & ctx,
+    const String & id,
+    const PlanType & type,
+    const String & req,
+    const google::protobuf::RepeatedPtrField<tipb::ByItem> & items,
+    std::optional<UInt64> limit,
+    bool by_lane,
+    const PhysicalPlanNodePtr & child,
+    Observation & audit)
+{
+    audit.recordStage(id, {.submissions = 1});
+    const auto operation = fmt::format("{} {}", type.toString(), id);
+    const auto & schema = child->getSchema();
+    auto fragment = fragmentBelow(child);
+    Fragment::Outputs carried(schema.size());
+    std::iota(carried.begin(), carried.end(), size_t(0));
+
+    // A key that is no column of the child is a result of a Projection between them,
+    // which hands it on behind the child's columns.
+    Expressions columns, computed;
+    for (const auto & item : items)
+        *(item.expr().tp() == tipb::ColumnRef ? columns : computed).Add() = item.expr();
+    const auto stated = readsWithKeys(ctx, operation, child, columns);
+    ColumnReads keys;
+    std::unique_ptr<bool[]> descending(new bool[items.size()]);
+    size_t results = 0;
+    for (const auto & item : items)
+    {
+        const auto & key = item.expr();
+        descending[keys.slots.size()] = item.desc();
+        if (key.tp() != tipb::ColumnRef)
+        {
+            keys.slots.push_back(schema.size() + results++);
+            keys.fields.push_back(describe(key.field_type()));
+            continue;
+        }
+        const auto place = stated.place(decodeDAGInt64(key.val()));
+        keys.slots.push_back(stated.slots[place]);
+        keys.fields.push_back(stated.fields[place]);
+    }
+    if (results)
+    {
+        auto reads = requireReads(operation, schema, declaredByScan(ctx, operation, child), computed);
+        auto program = bindProgram(
+            ctx,
+            operation,
+            reads,
+            resultsBelow(fragment, reads),
+            computed,
+            /*filter=*/false,
+            audit);
+        if (const auto * why = std::get_if<ProgramDecline>(&program))
+            return decline(audit, id, *why);
+        auto outputs = carried;
+        outputs.resize(outputs.size() + results);
+        fragment.append(
+            {.id = id,
+             .type = type,
+             .plan = std::get<PlanPtr>(std::move(program)),
+             .reads = std::move(reads),
+             .outputs = std::move(outputs),
+             .computes_keys = true});
+    }
+
+    // Where the lanes below have no partitions of their own, one order has them all.
+    const bool per_lane = by_lane && fragment.shuffle().enabled();
+    const auto below = resultsBelow(fragment, keys);
+    Failure failure;
+    auto * bound = tiflash_bind_order(
+        keys.fields.data(),
+        below.data(),
+        descending.get(),
+        keys.slots.size(),
+        limit ? &*limit : nullptr,
+        per_lane,
+        ctx.getSettingsRef().max_block_size,
+        failure.receiver());
+    if (!bound)
+    {
+        if (failure.origin == "tiforth_catalog_decline")
+            return decline(audit, id, {failure.origin, failure.message, "F28"});
+        audit.recordFailure(failure);
+        failure.check(false);
+    }
+    fragment.append(
+        {.id = id,
+         .type = type,
+         .reads = std::move(keys),
+         .outputs = std::move(carried),
+         .order = Fragment::Order{{bound, tiflash_drop_order}, limit, per_lane}});
+    return planned(
+        ctx,
+        id,
+        req,
+        schema,
+        passedOn(child->getSampleBlock()),
+        PhysicalBound::resultsOf(child),
+        std::move(fragment),
+        audit);
+}
+} // namespace
+PhysicalPlanNodePtr planTopN(
+    const Context & ctx,
+    const String & id,
+    const String & req,
+    const tipb::TopN & p,
+    const PhysicalPlanNodePtr & child)
+{
+    auto * audit = activeAudit(ctx);
+    if (!audit)
+        return nullptr;
+    // TiDB derives a TopN for each partition from a window, for TiKV only.
+    if (p.order_by().empty() || !p.partition_by().empty())
+        rejectPlan("TopN " + id, p.order_by().empty() ? "no key" : "partition keys");
+    return planOrder(
+        ctx,
+        id,
+        PlanType::TopN,
+        req,
+        p.order_by(),
+        p.limit(),
+        /*by_lane=*/false,
+        child,
+        *audit);
+}
+PhysicalPlanNodePtr planSort(
+    const Context & ctx,
+    const String & id,
+    const String & req,
+    const tipb::Sort & p,
+    const FineGrainedShuffle & shuffle,
+    const PhysicalPlanNodePtr & child)
+{
+    auto * audit = activeAudit(ctx);
+    if (!audit)
+        return nullptr;
+    if (!p.ispartialsort() || p.byitems().empty())
+        rejectPlan("Sort " + id, p.byitems().empty() ? "no key" : "not below a window");
+    return planOrder(
+        ctx,
+        id,
+        PlanType::WindowSort,
+        req,
+        p.byitems(),
+        /*limit=*/{},
+        shuffle.enabled(),
+        child,
+        *audit);
+}
+PhysicalPlanNodePtr planWindow(
+    const Context & ctx,
+    const String & id,
+    const String & req,
+    const tipb::Window & p,
+    const FineGrainedShuffle & shuffle,
+    const PhysicalPlanNodePtr & child)
+{
+    auto * audit = activeAudit(ctx);
+    if (!audit)
+        return nullptr;
+    const auto operation = "Window " + id;
+    if (p.func_desc().empty())
+        rejectPlan(operation, "no function");
+    audit->recordStage(id, {.submissions = 1});
+
+    Expressions keys, roots;
+    for (const auto * items : {&p.partition_by(), &p.order_by()})
+        for (const auto & item : *items)
+        {
+            if (item.expr().tp() != tipb::ColumnRef)
+                rejectPlan(operation, "a key is no column");
+            *keys.Add() = item.expr();
+        }
+    for (const auto & function : p.func_desc())
+    {
+        if (const auto unknown = unknownExprId(function))
+            rejectPlan(operation, fmt::format("{} {}", unknown->source, unknown->raw));
+        roots.MergeFrom(function.children());
+    }
+    const std::array ends{&p.frame().start(), &p.frame().end()};
+    for (const auto * end : ends)
+        if (end->has_frame_range())
+            *roots.Add() = end->frame_range();
+    auto reads = readsWithKeys(ctx, operation, child, keys, roots);
+    std::vector<size_t> key_places;
+    for (const auto & key : keys)
+        key_places.push_back(reads.place(decodeDAGInt64(key.val())));
+
+    // The arguments of the functions one after the other, and then the ends.
+    Encoding encoded(ctx.getTimezoneInfo(), reads);
+    const auto programs = encodeRoots(operation, encoded, roots);
+    const auto * program = programs.data();
+    std::vector<BoundFlashWindowFunction> functions;
+    for (const auto & function : p.func_desc())
+    {
+        const auto arguments = static_cast<size_t>(function.children_size());
+        functions.push_back({function.tp(), describeField(function.field_type()), program, arguments});
+        program += arguments;
+    }
+    std::array<BoundFlashWindowBound, 2> bounds;
+    for (size_t i = 0; i < ends.size(); ++i)
+        bounds[i]
+            = {ends[i]->type(),
+               ends[i]->unbounded(),
+               ends[i]->offset(),
+               ends[i]->has_frame_range() ? program++ : nullptr};
+    const BoundFlashWindowFrame frame{p.frame().type(), bounds[0], bounds[1]};
+    const auto partition_keys = static_cast<size_t>(p.partition_by_size());
+    const BoundFlashWindowPlan stated{
+        .partition_keys = key_places.data(),
+        .partition_count = partition_keys,
+        .order_keys = key_places.data() + partition_keys,
+        .order_count = key_places.size() - partition_keys,
+        .descending = !p.order_by().empty() && p.order_by(0).desc(),
+        .frame = p.has_frame() ? &frame : nullptr,
+        .functions = functions.data(),
+        .function_count = functions.size(),
+    };
+
+    // Its input keeps the order that it has.
+    child->disableRestoreConcurrency();
+    auto fragment = fragmentBelow(child);
+    const bool per_lane = shuffle.enabled() && fragment.shuffle().enabled();
+    // Only a fragment of its own can take the rows of all lanes on one.
+    const bool apart = !per_lane && !fragment.endsOnOneLane();
+    if (apart)
+        fragment = Fragment(child);
+    const auto below = resultsBelow(fragment, reads);
+    Failure failure;
+    auto * made = tiflash_bind_window(
+        &stated,
+        reads.fields.data(),
+        below.data(),
+        reads.fields.size(),
+        encoded.exprs.data(),
+        encoded.exprs.size(),
+        ctx.getSettingsRef().max_block_size,
+        dagSettings(*ctx.getDAGContext()),
+        failure.receiver());
+    if (!made)
+    {
+        if (failure.origin == "tiforth_catalog_decline" || failure.origin == "unknown_scalar")
+            return decline(*audit, id, {failure.origin, failure.message, "F28"});
+        audit->recordFailure(failure);
+        failure.check(false);
+    }
+    const std::shared_ptr<const BoundFlashWindow> bound(made, tiflash_drop_window);
+
+    auto schema = child->getSchema();
+    Fragment::Outputs outputs(schema.size());
+    std::iota(outputs.begin(), outputs.end(), size_t(0));
+    outputs.resize(schema.size() + functions.size());
+    fragment.append(
+        {.id = id,
+         .type = PlanType::Window,
+         .plan = PlanPtr(bound, tiflash_window_results(bound.get())),
+         .reads = std::move(reads),
+         .outputs = std::move(outputs),
+         .window = Fragment::Window{bound, per_lane}});
+
+    auto sample = passedOn(child->getSampleBlock());
+    auto results = apart ? PhysicalBound::resultsFrom(child) : PhysicalBound::resultsOf(child);
+    for (const auto & function : p.func_desc())
+    {
+        const auto type = getDataTypeByFieldTypeForComputingLayer(function.field_type());
+        results.push_back(fragment.columns[schema.size()]);
+        const auto & column = schema.emplace_back(fmt::format("tiforth_{}_{}", id, schema.size()), type);
+        sample.insert({type->createColumn(), type, column.name});
+    }
+    return planned(ctx, id, req, schema, std::move(sample), std::move(results), std::move(fragment), *audit);
 }
 namespace
 {
@@ -1728,19 +2136,13 @@ PhysicalPlanNodePtr planJoin(
     if (!audit)
         return nullptr;
     audit->recordStage(id, {.submissions = 1});
-    const auto decline = [&](const ProgramDecline & why) {
-        audit->recordStage(
-            id,
-            {.catalog_decline = why.reason, .decline_source = why.source, .native_reason = why.inventory});
-        return PhysicalPlanNodePtr{};
-    };
-    std::array<Fragment, 2> inputs{fragmentBelow(left), fragmentBelow(right)};
+    std::array<Fragment, 2> inputs{joinInput(ctx, left), joinInput(ctx, right)};
     const auto below = [&](size_t side, size_t slot) {
         return inputs[side].result(inputs[side].columns[slot]);
     };
     auto bound = bindJoin(ctx, p, left->getSchema(), right->getSchema(), below, *audit);
     if (const auto * why = std::get_if<ProgramDecline>(&bound))
-        return decline(*why);
+        return decline(*audit, id, *why);
     auto & join = std::get<JoinPlan>(bound);
     const auto & built = join.build_left ? left : right;
     auto fragment = Fragment::joined(id, std::move(join), std::move(inputs), shuffle);
@@ -1772,7 +2174,7 @@ PhysicalPlanNodePtr planJoin(
         /*profile=*/nullptr,
         *audit);
     if (const auto * why = std::get_if<ProgramDecline>(&made))
-        return decline(*why);
+        return decline(*audit, id, *why);
 
     RuntimeFilterList filters;
     for (const auto & one : fragment.pipes.back().join->key_filters)

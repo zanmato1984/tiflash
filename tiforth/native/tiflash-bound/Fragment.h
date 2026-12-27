@@ -39,8 +39,24 @@ public:
         // For each output that no child slot has, its number on each level.
         std::vector<std::vector<UInt64>> numbers;
     };
+    // How a TopN, with a limit, or a Sort orders the rows of its input.
+    struct Order
+    {
+        std::shared_ptr<BoundFlashOrder> bound;
+        std::optional<UInt64> limit;
+        // Each lane orders its own rows. Otherwise the first lane hands on all.
+        bool per_lane;
+    };
+    // The functions of a Window, whose results are the plan of its pipe.
+    struct Window
+    {
+        std::shared_ptr<const BoundFlashWindow> bound;
+        // Each lane has partitions of its own. Otherwise one lane has all rows.
+        bool per_lane;
+    };
     // What one pipe of TiForth does: a Projection has a plan and outputs, a
-    // Filter only a plan, an Expand outputs and levels.
+    // Filter only a plan, an Expand outputs and levels, and an order outputs. Its
+    // keys are what it reads. A Window has the plan and the outputs of a Projection.
     struct Pipe
     {
         String id; // of the executor
@@ -51,13 +67,17 @@ public:
         std::optional<UInt64> limit;
         std::optional<Levels> levels;
         std::shared_ptr<const Join> join;
+        std::optional<Order> order;
+        std::optional<Window> window;
         // The conditions of a join on this side alone. The rows that fail them
         // stay, and the join reads which ones did.
         bool flags = false;
+        // A Projection for the keys of the order above it that are no columns.
+        bool computes_keys = false;
         std::vector<ResultColumn> inputs; // of `reads`
 
         // Whether it is all that its executor does.
-        bool isExecutor() const { return !flags; }
+        bool isExecutor() const { return !flags && !computes_keys; }
     };
 
     // No executor yet, over the blocks of `source`.
@@ -80,9 +100,17 @@ public:
     bool hasLimit() const;
     bool hasExpand() const;
     bool hasJoin() const;
+    bool hasOrder() const;
+    bool hasWindow() const;
+    // Whether all rows come on the first lane, in one order.
+    bool endsOnOneLane() const;
+    // Whether the first pipe wants the rows of all lanes on one.
+    bool readsOneLane() const;
+    // The partitions of its source, if its lanes still have them.
+    FineGrainedShuffle shuffle() const;
     // The executors with their types, without those of the build sides, and for
-    // each pipe the position of its executor. The position of a Filter for a join
-    // further up is that of the join.
+    // each pipe the position of its executor. The position of a pipe that works for
+    // a join or an order further up is that of the join or the order.
     FoldedRoutes executors() const;
     std::vector<size_t> executorsOfPipes() const;
 

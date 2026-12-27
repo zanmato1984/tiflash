@@ -17,18 +17,18 @@ use std::ffi::c_void;
 use std::sync::atomic::Ordering;
 use tiforth_host_binding::ScalarSig;
 
-type Row = Vec<Option<i64>>;
+pub(in crate::bound) type Row = Vec<Option<i64>>;
 
 /// Two BIGINT columns that TiForth reads. The host keeps the number of each row,
 /// counted from `first`.
-struct Table {
-    columns: [Vec<Option<i64>>; 2],
-    first: i64,
+pub(in crate::bound) struct Table {
+    pub columns: [Vec<Option<i64>>; 2],
+    pub first: i64,
 }
 
 impl Table {
     /// `rows` rows with keys that repeat and some that are NULL.
-    fn new(rows: usize, keys: i64, first: i64) -> Self {
+    pub fn new(rows: usize, keys: i64, first: i64) -> Self {
         let key = |row: usize| (row % 7 != 3).then_some((row as i64 * 5 + first) % keys);
         let value = |row: usize| (row % 11 != 4).then_some((row as i64 * 3) % 8);
         Self {
@@ -37,7 +37,7 @@ impl Table {
         }
     }
 
-    fn rows(&self) -> impl Iterator<Item = Row> + '_ {
+    pub fn rows(&self) -> impl Iterator<Item = Row> + '_ {
         (0..self.columns[0].len()).map(|row| {
             let id = Some(self.first + row as i64);
             vec![self.columns[0][row], self.columns[1][row], id]
@@ -47,13 +47,15 @@ impl Table {
 
 /// The host's side of one lane.
 #[derive(Default)]
-struct Received {
+pub(in crate::bound) struct Received {
     sources: usize,
     /// The computed columns of each row and then the host's numbers.
-    rows: Vec<Row>,
-    pages: Vec<usize>,
+    pub rows: Vec<Row>,
+    pub pages: Vec<usize>,
+    /// The rows that each member handed on.
+    pub handed_on: Vec<usize>,
     /// The code of each condition, and whether it is a warning.
-    conditions: Vec<(u16, bool)>,
+    pub conditions: Vec<(u16, bool)>,
     /// The host wants no page after the first one.
     one_page: bool,
 }
@@ -80,7 +82,12 @@ unsafe extern "C" fn write(
     if received.one_page { 2 } else { 0 }
 }
 
-unsafe extern "C" fn called(_: *mut c_void, _: PipeCall) {}
+unsafe extern "C" fn called(state: *mut c_void, call: PipeCall) {
+    let received = unsafe { &mut *state.cast::<Received>() };
+    let members = received.handed_on.len().max(call.member + 1);
+    received.handed_on.resize(members, 0);
+    received.handed_on[call.member] += call.rows;
+}
 
 unsafe extern "C" fn condition(
     state: *mut c_void,
@@ -95,7 +102,7 @@ unsafe extern "C" fn condition(
 }
 
 impl Received {
-    fn lanes(count: usize, sources: usize) -> Vec<Self> {
+    pub fn lanes(count: usize, sources: usize) -> Vec<Self> {
         let lane = || Self {
             sources,
             ..Self::default()
@@ -114,7 +121,7 @@ impl Received {
 
 /// Offer the rows of `table` to the lanes of `run`, each on a thread, in blocks
 /// of `block` rows. Returns the failure of any lane.
-fn drive(
+pub(in crate::bound) fn drive(
     run: &Run,
     lanes: usize,
     host: &testing::Host,
@@ -330,7 +337,7 @@ impl Case {
     }
 }
 
-fn sorted(mut rows: Vec<Row>) -> Vec<Row> {
+pub(in crate::bound) fn sorted(mut rows: Vec<Row>) -> Vec<Row> {
     rows.sort();
     rows
 }
@@ -343,7 +350,11 @@ fn flagging(filter: &Plan) -> Member<'_> {
     })
 }
 
-fn start(fragment: Fragment<'_>, threads: &Threads, lanes: &mut [Received]) -> Run {
+pub(in crate::bound) fn start(
+    fragment: Fragment<'_>,
+    threads: &Threads,
+    lanes: &mut [Received],
+) -> Run {
     let barriers = Some(threads.barriers());
     Run::start_fragment(fragment, barriers, Received::host_lanes(lanes)).unwrap()
 }

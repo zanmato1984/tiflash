@@ -4,7 +4,7 @@ use crate::native_error::NativeError;
 use tiforth_collation::{Collation, CollationMode};
 use tiforth_functions::scalar::ResultType;
 use tiforth_types::{
-    ByteSemantics,
+    ByteSemantics, SqlKind, SqlType,
     mysql::{FieldMetadata, WireFieldType},
 };
 
@@ -20,6 +20,17 @@ pub(crate) fn collation(id: i32) -> Result<ByteSemantics, NativeError> {
         .ok_or_else(|| NativeError::transport(format!("unknown bound TiFlash collation {id}")))
 }
 
+/// `ty` for values that compare as strings of the collation `id` do, if they are
+/// strings.
+pub(crate) fn compared(ty: SqlType, id: i32) -> Result<SqlType, NativeError> {
+    Ok(match ty.kind {
+        SqlKind::Binary(_) => SqlType {
+            kind: SqlKind::Binary(collation(id)?),
+        },
+        _ => ty,
+    })
+}
+
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub struct FieldType {
@@ -31,6 +42,16 @@ pub struct FieldType {
     pub(crate) array: i32,
 }
 impl FieldType {
+    /// BIGINT NOT NULL.
+    pub(super) const BIGINT: Self = Self {
+        tp: 8,
+        flags: 1,
+        width: 20,
+        decimal: 0,
+        collate: 63,
+        array: 0,
+    };
+
     pub(super) fn collation(self) -> Result<ByteSemantics, NativeError> {
         collation(self.collate)
     }
@@ -79,7 +100,6 @@ impl FieldType {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use tiforth_types::SqlKind;
 
     #[test]
     fn datetime_field_precision_preserves_unspecified_and_rejects_invalid() {

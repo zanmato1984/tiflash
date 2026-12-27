@@ -12,10 +12,14 @@ use super::{
 use crate::dag::DagSettings;
 use arrow_buffer::i256;
 use arrow_schema::Schema;
+use std::borrow::Cow;
 use std::ffi::{CStr, c_char};
 use std::sync::OnceLock;
 use tiforth_expression::BoundExpression;
-use tiforth_functions::scalar::{BOOLEAN, ResultType, SessionCapabilities};
+use tiforth_functions::{
+    scalar::{BOOLEAN, ResultType, SessionCapabilities},
+    statement::StatementSettings,
+};
 use tiforth_host_binding::{
     CallMetadata, CarrierSupport, Constant, ConstantError, ConstantKind, ConstantValue,
     DecimalCarrier, Decline, HostBinding, HostTree, NodeBinding, NodeKind, ScalarSig, TreeError,
@@ -35,6 +39,18 @@ pub struct Field {
     /// The declared charset, borrowed and NUL-terminated; null or `""` when
     /// the plan omits it.
     charset: *const c_char,
+}
+
+impl Field {
+    #[cfg(test)]
+    pub(super) const fn plain(ty: FieldType) -> Self {
+        let charset = std::ptr::null();
+        Self { ty, charset }
+    }
+
+    pub(super) unsafe fn declaration<'a>(&self) -> Result<WireField<'a>, Failure> {
+        Ok(wire_field(self.ty, unsafe { text(self.charset) }?))
+    }
 }
 
 /// `BoundFlashExpr`, one node of the postorder array.
@@ -121,14 +137,14 @@ pub(super) fn columns_over(
 }
 
 /// `BoundFlashExpr::tag`.
-const COLUMN: u32 = 0;
-const INT64: u32 = 1;
+pub(super) const COLUMN: u32 = 0;
+pub(super) const INT64: u32 = 1;
 const UINT64: u32 = 2;
 const FLOAT64: u32 = 3;
 const BYTES: u32 = 4;
 const TIME: u32 = 5;
-const NULL: u32 = 6;
-const CALL: u32 = 7;
+pub(super) const NULL: u32 = 6;
+pub(super) const CALL: u32 = 7;
 /// A BIT value's big-endian bytes.
 const BIT: u32 = 8;
 /// A TIME constant's nanoseconds.
@@ -159,7 +175,7 @@ const TIFLASH_CARRIERS: CarrierSupport =
 
 /// TiFlash's process-wide binding: the standard catalog and the declarations
 /// this bridge carries.
-fn host_binding() -> &'static HostBinding {
+pub(super) fn host_binding() -> &'static HostBinding {
     static BINDING: OnceLock<HostBinding> = OnceLock::new();
     BINDING.get_or_init(|| HostBinding::new(TIFLASH_CARRIERS))
 }
@@ -194,7 +210,7 @@ fn fields(source: &[(String, ResultType)]) -> Vec<LogicalField<'_>> {
         .collect()
 }
 
-fn text<'a>(p: *const c_char) -> Result<&'a str, Failure> {
+unsafe fn text<'a>(p: *const c_char) -> Result<&'a str, Failure> {
     if p.is_null() {
         return Ok("");
     }
@@ -203,7 +219,7 @@ fn text<'a>(p: *const c_char) -> Result<&'a str, Failure> {
         .map_err(Failure::transport)
 }
 
-fn wire_field(ty: FieldType, charset: &str) -> WireField<'_> {
+pub(super) fn wire_field(ty: FieldType, charset: &str) -> WireField<'_> {
     let mut wire = ty.wire();
     // Go pushes an ENUM only as the operand of a CAST from its number, and
     // its number is all that TiFlash stores.
@@ -219,7 +235,7 @@ fn wire_field(ty: FieldType, charset: &str) -> WireField<'_> {
     }
 }
 
-fn declined(decline: Decline) -> Failure {
+pub(super) fn declined(decline: Decline) -> Failure {
     Failure::declined(&decline)
 }
 
@@ -277,7 +293,7 @@ struct Node<'a> {
     number: u64,
     bytes: &'a [u8],
     signature: ScalarSig,
-    children: &'a [usize],
+    children: Cow<'a, [usize]>,
 }
 
 impl Node<'_> {
@@ -314,11 +330,8 @@ struct Tree<'a> {
 }
 
 impl<'a> Tree<'a> {
-    unsafe fn new(
-        exprs: &'a [Expr],
-        schema: LogicalSchema<'a>,
-        width: usize,
-    ) -> Result<Self, Failure> {
+    unsafe fn new(exprs: &'a [Expr], schema: LogicalSchema<'a>) -> Result<Self, Failure> {
+        let width = schema.fields().len();
         let mut nodes = Vec::with_capacity(exprs.len());
         for (index, item) in exprs.iter().enumerate() {
             let children = unsafe { slice(item.children, item.arity)? };
@@ -346,22 +359,19 @@ impl<'a> Tree<'a> {
                 _ => &[],
             };
             nodes.push(Node {
-                declared: wire_field(item.field.ty, text(item.field.charset)?),
+                declared: unsafe { item.field.declaration() }?,
                 tag: item.tag,
                 number: item.number,
                 bytes,
                 signature,
-                children,
+                children: children.into(),
             });
         }
         Ok(Self { nodes, schema })
     }
 
-    fn root_declaration(&self, root: usize) -> Result<WireField<'a>, Failure> {
-        self.nodes
-            .get(root)
-            .map(|node| node.declared)
-            .ok_or_else(|| Failure::transport("missing output"))
+    fn root(&self, root: usize) -> Result<&Node<'a>, Failure> {
+        (self.nodes.get(root)).ok_or_else(|| Failure::transport("missing output"))
     }
 }
 
@@ -424,6 +434,113 @@ impl HostTree for Tree<'_> {
     }
 }
 
+/// The host's expressions over one page, for the request that has them.
+pub(super) struct Program<'a> {
+    tree: Tree<'a>,
+    pub settings: StatementSettings,
+}
+
+impl<'a> Program<'a> {
+    pub(super) unsafe fn new(
+        exprs: &'a [Expr],
+        schema: LogicalSchema<'a>,
+        dag: &DagSettings,
+    ) -> Result<Self, Failure> {
+        let tree = unsafe { Tree::new(exprs, schema)? };
+        // A nested time operand can need the zone even under an integer root.
+        let needs_zone = tree.nodes.iter().any(|node| {
+            matches!(node.declared.ty.code, 7 | 10 | 12 | 14 | 17 | 18)
+                || node.signature == ScalarSig::CAST_TIME_AS_INT
+        });
+        let settings = unsafe { dag.settings(needs_zone) }.map_err(Failure::settings)?;
+        Ok(Self { tree, settings })
+    }
+
+    pub(super) fn declaration(&self, root: usize) -> Result<WireField<'a>, Failure> {
+        self.tree.root(root).map(|node| node.declared)
+    }
+
+    pub(super) fn bind(&mut self, root: usize) -> Result<BoundExpression, Failure> {
+        self.tree.root(root)?;
+        let increment = self.settings.div_precision_increment;
+        host_binding()
+            .bind_tree(
+                &mut self.tree,
+                root,
+                SessionCapabilities::default(),
+                increment,
+            )
+            .map_err(tree_failure)
+    }
+
+    fn bind_predicate(&mut self, root: usize) -> Result<BoundExpression, Failure> {
+        self.tree.root(root)?;
+        let increment = self.settings.div_precision_increment;
+        host_binding()
+            .bind_predicate(
+                &mut self.tree,
+                root,
+                SessionCapabilities::default(),
+                increment,
+            )
+            .map_err(tree_failure)
+    }
+
+    /// The column that `root` is.
+    pub(super) fn column(&self, root: usize) -> Result<Option<usize>, Failure> {
+        let node = self.tree.root(root)?;
+        Ok((node.tag == COLUMN).then_some(node.number as usize))
+    }
+
+    /// The constant that `root` is.
+    pub(super) fn constant(&self, root: usize) -> Result<Option<Constant<'_>>, Failure> {
+        let node = self.tree.root(root)?;
+        match node.tag {
+            COLUMN | CALL => Ok(None),
+            _ => node.constant().map(Some),
+        }
+    }
+
+    /// Add a reference to the column `slot`, which the host declares as `ty`.
+    pub(super) fn add_column(&mut self, slot: usize, ty: FieldType) -> usize {
+        self.add(COLUMN, slot as u64, wire_field(ty, ""), Vec::new())
+    }
+
+    pub(super) fn add_zero(&mut self) -> usize {
+        self.add(INT64, 0, wire_field(FieldType::BIGINT, ""), Vec::new())
+    }
+
+    /// Add a call that the host does not state, and return its root.
+    pub(super) fn add_call(
+        &mut self,
+        signature: ScalarSig,
+        arguments: Vec<usize>,
+        result: WireField<'a>,
+    ) -> usize {
+        let call = self.add(CALL, 0, result, arguments);
+        self.tree.nodes[call].signature = signature;
+        call
+    }
+
+    fn add(
+        &mut self,
+        tag: u32,
+        number: u64,
+        declared: WireField<'a>,
+        children: Vec<usize>,
+    ) -> usize {
+        self.tree.nodes.push(Node {
+            declared,
+            tag,
+            number,
+            bytes: &[],
+            signature: ScalarSig::UNSPECIFIED,
+            children: children.into(),
+        });
+        self.tree.nodes.len() - 1
+    }
+}
+
 /// Bind and prepare the plan. A catalog decline can leave the operator
 /// native. Invalid bridge input and failures preparing a bound plan fail
 /// the statement.
@@ -437,7 +554,6 @@ pub unsafe fn bind_over(
     filter: bool,
     dag: &DagSettings,
 ) -> Result<Plan, Failure> {
-    let binding = host_binding();
     let (input, layouts): (Vec<_>, Vec<_>) = (columns_over(source, below)?.into_iter())
         .enumerate()
         .map(|(i, (ty, layout))| ((i.to_string(), ty), layout))
@@ -446,30 +562,20 @@ pub unsafe fn bind_over(
     let schema = LogicalSchema::new(&declared)
         .and_then(|schema| schema.with_layouts(&layouts))
         .map_err(Failure::transport)?;
-    let mut tree = unsafe { Tree::new(exprs, schema, source.len())? };
-    // A nested time operand can need the zone even under an integer root.
-    let needs_zone = tree.nodes.iter().any(|node| {
-        matches!(node.declared.ty.code, 7 | 10 | 12 | 14 | 17 | 18)
-            || node.signature == ScalarSig::CAST_TIME_AS_INT
-    });
-    let settings = unsafe { dag.settings(needs_zone) }.map_err(Failure::settings)?;
-    let increment = settings.div_precision_increment;
-    let services = SessionCapabilities::default();
+    let mut program = unsafe { Program::new(exprs, schema, dag) }?;
     let mut outputs = Vec::with_capacity(roots.len());
     let mut output_nullable = Vec::with_capacity(roots.len());
-    for (i, root) in roots.iter().enumerate() {
-        let root_field = tree.root_declaration(*root)?;
+    for (i, &root) in roots.iter().enumerate() {
+        let root_field = program.declaration(root)?;
         let bound = if filter {
-            binding.bind_predicate(&mut tree, *root, services, increment)
+            program.bind_predicate(root)?
         } else {
-            binding.bind_tree(&mut tree, *root, services, increment)
-        }
-        .map_err(tree_failure)?;
-        if !filter {
-            binding
+            let bound = program.bind(root)?;
+            host_binding()
                 .check_output(&root_field, bound.physical_layout())
                 .map_err(declined)?;
-        }
+            bound
+        };
         output_nullable.push(root_field.declared_nullable());
         outputs.push((i.to_string(), bound));
     }
@@ -482,6 +588,7 @@ pub unsafe fn bind_over(
     } else {
         None
     };
+    let settings = program.settings;
     let prepared = stream::prepare(schema, selection, settings)?;
     Ok(Plan {
         outputs,
@@ -671,7 +778,7 @@ pub(super) mod tests {
         }
     }
 
-    fn node(
+    pub(in super::super) fn node(
         ty: FieldType,
         tag: u32,
         number: u64,
@@ -679,10 +786,7 @@ pub(super) mod tests {
         children: &'static [usize],
     ) -> Expr {
         Expr {
-            field: Field {
-                ty,
-                charset: std::ptr::null(),
-            },
+            field: Field::plain(ty),
             tag,
             number,
             bytes: std::ptr::null(),
@@ -767,7 +871,7 @@ pub(super) mod tests {
                 number,
                 bytes,
                 signature: S::UNSPECIFIED,
-                children: &[],
+                children: Cow::Borrowed(&[]),
             };
             let bound = node.constant().unwrap().bind(&node.declared);
             assert_eq!(

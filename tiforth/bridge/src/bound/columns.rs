@@ -8,13 +8,15 @@
 use super::{
     Failure,
     join::Join,
-    plan::Plan,
+    plan::{Below, Plan, columns_over},
     stream::{Member, PlannedPipe},
 };
+use crate::native_type::FieldType;
 use arrow_array::RecordBatch;
 use arrow_schema::{ArrowError, FieldRef, Schema, SchemaRef};
 use broken_pipeline::{BpResult, OpOutput, PipeOperator, PipelineTypes, SharedPipeOp, TaskContext};
 use std::sync::{Arc, Mutex, OnceLock};
+use tiforth_functions::scalar::ResultType;
 use tiforth_memory::HostMemory;
 use tiforth_operator::{
     Batch,
@@ -22,7 +24,38 @@ use tiforth_operator::{
     expression_program::ProgramError,
     slot_projection::SlotProjection,
 };
-use tiforth_types::{BatchPage, ErrorCode, HostPage, Origin, PageColumn};
+use tiforth_types::{
+    BatchPage, ErrorCode, HostPage, LogicalField, Origin, PageColumn, RecordBatchLayout,
+};
+
+/// Pages of columns that TiFlash declares.
+pub(super) struct DeclaredPage {
+    pub schema: SchemaRef,
+    /// Their SQL types and layouts.
+    pub declared: RecordBatchLayout,
+}
+
+impl DeclaredPage {
+    /// The columns are those of [`columns_over`].
+    pub(super) fn over(types: &[FieldType], below: &[Below<'_>]) -> Result<Self, Failure> {
+        let columns = columns_over(types, below)?;
+        let field = |(id, (ty, _)): (usize, &(ResultType, _))| LogicalField {
+            id: id as u64,
+            name: "",
+            sql_type: ty.sql_type,
+            nullable: ty.nullable,
+        };
+        let fields = columns.iter().enumerate().map(field).collect();
+        let layouts = columns.iter().map(|(_, layout)| *layout).collect();
+        let declared =
+            RecordBatchLayout::from_parts(fields, layouts).map_err(Failure::transport)?;
+        let logical = declared.schema().map_err(Failure::transport)?;
+        let fields = (0..columns.len()).map(|column| logical.arrow_field(column));
+        let fields = fields.collect::<tiforth_types::Result<Vec<_>>>();
+        let schema = Arc::new(Schema::new(fields.map_err(Failure::transport)?));
+        Ok(Self { schema, declared })
+    }
+}
 
 /// How the program that reads a host column declares it.
 #[derive(Clone)]
@@ -90,6 +123,16 @@ impl<'a> Composition<'a> {
                 Member::Expression(planned) => {
                     let declared = planned.plan.prepared.host_fields();
                     fragment.declare(declared, planned.inputs.iter().copied())?;
+                    planned.place(&fragment.page)?
+                }
+                Member::Order(planned) => {
+                    fragment.declare(planned.host_fields(), planned.keys.iter().copied())?;
+                    let kept = planned.carried.iter();
+                    let kept = kept.map(|&kept| slot(&fragment.page, kept));
+                    kept.collect::<Result<_, _>>()?
+                }
+                Member::Window(planned) => {
+                    fragment.declare(planned.host_fields(), planned.inputs.iter().copied())?;
                     planned.place(&fragment.page)?
                 }
             };

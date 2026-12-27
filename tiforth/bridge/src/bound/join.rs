@@ -4,15 +4,15 @@
 //! A key and a filter count within the page of their own input.
 use super::{
     Failure,
-    columns::{ColumnSource, HostField, Placed, slot},
-    plan::{Below, Plan, columns_over},
+    columns::{ColumnSource, DeclaredPage, HostField, Placed, slot},
+    plan::{Below, Plan},
     slice, stream,
 };
 use crate::host_rows::{self, Sources};
 use crate::native_type::{FieldType, collation};
 use crate::spill::{Spill, files::FlashSpillFiles, service::Service};
 use arrow_array::RecordBatchOptions;
-use arrow_schema::{ArrowError, Schema, SchemaRef};
+use arrow_schema::{ArrowError, SchemaRef};
 use broken_pipeline::{
     OpOutput, PipeOperator, SharedPipeOp, SharedSinkOp, SharedSourceOp, SinkOperator, Task,
     TaskContext, TaskGroup, TaskStatus,
@@ -21,7 +21,6 @@ use std::collections::HashMap;
 use std::ffi::c_void;
 use std::num::NonZeroUsize;
 use std::sync::{Arc, Mutex, OnceLock};
-use tiforth_functions::scalar::ResultType;
 use tiforth_functions::statement::StatementContext;
 use tiforth_memory::HostMemory;
 use tiforth_operator::hash_join::{
@@ -30,9 +29,7 @@ use tiforth_operator::hash_join::{
     JoinPredicate, KeyEquality, OutputColumn, PairCondition,
 };
 use tiforth_operator::{Batch, TiForthTypes};
-use tiforth_types::{
-    BatchPage, ByteSemantics, LogicalField, PageColumn, RecordBatchLayout, SqlKind, SqlType,
-};
+use tiforth_types::{BatchPage, ByteSemantics, PageColumn, SqlKind, SqlType};
 
 /// `BoundFlashJoinKey`
 #[repr(C)]
@@ -93,35 +90,30 @@ fn numbered<T: Copy>(values: &[T], number: u32) -> Result<T, Failure> {
         .ok_or_else(|| Failure::protocol("unknown kind of a TiFlash join"))
 }
 
-/// The pages of one input.
-pub(super) struct JoinInput {
-    pub schema: SchemaRef,
-    /// Their SQL types and layouts.
-    pub declared: RecordBatchLayout,
-}
-
-impl JoinInput {
-    /// The type under which `column` is compared: strings compare under the
-    /// collation of the comparison, not under their own.
-    fn compared(&self, column: usize, collation: ByteSemantics) -> Result<SqlType, Failure> {
-        let declared = self.declared.schema().map_err(Failure::transport)?;
-        let field = (declared.fields().get(column))
-            .ok_or_else(|| Failure::protocol("a TiFlash join key is outside its page"))?;
-        Ok(match field.sql_type.kind {
-            SqlKind::Binary(_) => SqlType {
-                kind: SqlKind::Binary(collation),
-            },
-            _ => field.sql_type,
-        })
-    }
+/// The type under which `column` of `page` is compared: strings compare under the
+/// collation of the comparison, not under their own.
+fn compared(
+    page: &DeclaredPage,
+    column: usize,
+    collation: ByteSemantics,
+) -> Result<SqlType, Failure> {
+    let declared = page.declared.schema().map_err(Failure::transport)?;
+    let field = (declared.fields().get(column))
+        .ok_or_else(|| Failure::protocol("a TiFlash join key is outside its page"))?;
+    Ok(match field.sql_type.kind {
+        SqlKind::Binary(_) => SqlType {
+            kind: SqlKind::Binary(collation),
+        },
+        _ => field.sql_type,
+    })
 }
 
 impl Key {
-    fn bind(&self, [left, right]: [&JoinInput; 2]) -> Result<JoinKey, Failure> {
+    fn bind(&self, [left, right]: [&DeclaredPage; 2]) -> Result<JoinKey, Failure> {
         let semantics = collation(self.collate)?;
         let types = [
-            left.compared(self.left, semantics)?,
-            right.compared(self.right, semantics)?,
+            compared(left, self.left, semantics)?,
+            compared(right, self.right, semantics)?,
         ];
         Ok(JoinKey {
             left: self.left,
@@ -135,7 +127,7 @@ impl Key {
 
 impl NativeJoin {
     /// The core's plan of this join over pages of the left and right input.
-    pub(super) unsafe fn plan(&self, inputs: [JoinInput; 2]) -> Result<HashJoinPlan, Failure> {
+    pub(super) unsafe fn plan(&self, inputs: [DeclaredPage; 2]) -> Result<HashJoinPlan, Failure> {
         let left_width = inputs[0].schema.fields().len();
         let column = |place: usize| match place.checked_sub(left_width) {
             None => InputColumn::left(place),
@@ -211,25 +203,10 @@ pub struct NativePage<'a> {
     source_count: usize,
 }
 
-impl JoinInput {
-    unsafe fn new(page: &NativePage<'_>) -> Result<Self, Failure> {
-        let types = unsafe { slice(page.types, page.width) }?;
-        let columns = columns_over(types, unsafe { slice(page.results, page.width) }?)?;
-        let field = |(id, (ty, _)): (usize, &(ResultType, _))| LogicalField {
-            id: id as u64,
-            name: "",
-            sql_type: ty.sql_type,
-            nullable: ty.nullable,
-        };
-        let fields = columns.iter().enumerate().map(field).collect();
-        let layouts = columns.iter().map(|(_, layout)| *layout).collect();
-        let declared =
-            RecordBatchLayout::from_parts(fields, layouts).map_err(Failure::transport)?;
-        let logical = declared.schema().map_err(Failure::transport)?;
-        let fields = (0..columns.len()).map(|column| logical.arrow_field(column));
-        let fields = fields.collect::<tiforth_types::Result<Vec<_>>>();
-        let schema = Arc::new(Schema::new(fields.map_err(Failure::transport)?));
-        Ok(Self { schema, declared })
+impl NativePage<'_> {
+    unsafe fn declared(&self) -> Result<DeclaredPage, Failure> {
+        let types = unsafe { slice(self.types, self.width) }?;
+        DeclaredPage::over(types, unsafe { slice(self.results, self.width) }?)
     }
 }
 
@@ -240,7 +217,7 @@ pub(super) struct JoinPage {
 }
 
 impl JoinPage {
-    fn new(input: &JoinInput) -> Result<Self, Failure> {
+    fn new(input: &DeclaredPage) -> Result<Self, Failure> {
         let declared = input.declared.schema().map_err(Failure::transport)?;
         Ok(Self {
             schema: input.schema.clone(),
@@ -370,7 +347,7 @@ impl Join {
         page_rows: usize,
         spill: Option<NativeSpill>,
     ) -> Result<Self, Failure> {
-        let inputs = unsafe { [JoinInput::new(left)?, JoinInput::new(right)?] };
+        let inputs = unsafe { [left.declared()?, right.declared()?] };
         let sources =
             |page: &NativePage<'_>| unsafe { Sources::new(page.sources, page.source_count) };
         let conditions = unsafe { native.conditions.as_ref() };
@@ -582,7 +559,7 @@ impl PipeOperator<TiForthTypes> for Probe {
 }
 
 #[cfg(test)]
-mod runs;
+pub(super) mod runs;
 #[cfg(test)]
 mod tests {
     use super::super::plan::tests::{bigint, conditions};
@@ -593,7 +570,7 @@ mod tests {
     use std::sync::Arc;
     use tiforth_host_binding::ScalarSig;
     use tiforth_operator::hash_join::NullCondition;
-    use tiforth_types::{LogicalField, LogicalSchema};
+    use tiforth_types::{LogicalField, LogicalSchema, RecordBatchLayout};
 
     const NOT_NULL: i32 = 1;
     const UNSIGNED: i32 = 32;
@@ -610,7 +587,7 @@ mod tests {
     }
 
     /// A page of `columns` and, with `filter`, the outcome of a condition.
-    fn input(columns: &[FieldType], filter: bool) -> JoinInput {
+    fn input(columns: &[FieldType], filter: bool) -> DeclaredPage {
         let columns = columns.iter().map(|ty| ty.logical().unwrap());
         let columns = columns.map(|ty| (ty.sql_type, ty.nullable));
         let boolean = SqlType::new(SqlKind::Boolean).unwrap();
@@ -626,7 +603,7 @@ mod tests {
         let arrow = |field: &LogicalField<'_>| -> Field {
             field.sql_type.arrow_field("", field.nullable).unwrap()
         };
-        JoinInput {
+        DeclaredPage {
             schema: Arc::new(Schema::new(fields.iter().map(arrow).collect::<Vec<_>>())),
             declared: RecordBatchLayout::new(LogicalSchema::new(&fields).unwrap()),
         }
