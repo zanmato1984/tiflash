@@ -479,10 +479,12 @@ std::optional<JoinSpill> joinSpill(
 {
     const auto & settings = ctx.getSettingsRef();
     size_t target = settings.max_bytes_before_external_join;
+#ifdef TIFORTH_SERVER_ADAPTER
     // As in a native join, the memory limit of the query replaces the setting. The
     // rest of what TiFlash leaves to the query is for the hash table.
     if (auto & dag = *ctx.getDAGContext(); dag.isInAutoSpillMode())
         target = std::max<Int64>(1, dag.getAutoSpillTrigger()->targetMemory());
+#endif
     // Without a key all rows are in one partition, which has to fit in memory.
     if (!target || join.keys.empty())
         return {};
