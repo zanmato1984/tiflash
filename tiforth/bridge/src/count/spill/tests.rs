@@ -1,0 +1,419 @@
+//! Keyed aggregates whose lanes put their groups into temporary files.
+use std::collections::BTreeMap;
+use std::collections::BTreeSet;
+use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+use std::thread;
+
+use arrow_array::{Int64Array, RecordBatch};
+use tiforth_pipeline::types::Batch;
+
+use super::super::parallel::ParallelFragment;
+use super::super::{
+    CountCall, EOF, Error, FAILED, NativeCountPlan, OutputPage, Page, READS, WAITS, WRITES,
+};
+use super::*;
+use crate::failure::tests::{assert_failed, assert_failed_as};
+use crate::failure::{FailureKind, take};
+use crate::native_type::FieldType;
+use crate::spill::files::mock::Disk;
+use crate::stages::testing::Threads;
+
+/// A key and a value.
+type Row = (Option<i64>, Option<i64>);
+/// COUNT(*), COUNT(value), COUNT(DISTINCT value) and MAX(value) of a key.
+type Totals = BTreeMap<Option<i64>, (i64, i64, i64, Option<i64>)>;
+
+/// A host that tells every `every`-th caller to write.
+struct Memory {
+    every: usize,
+    asked: AtomicUsize,
+    most: AtomicUsize,
+    last: AtomicUsize,
+}
+
+impl Memory {
+    fn new(every: usize) -> Self {
+        Self {
+            every,
+            asked: AtomicUsize::new(0),
+            most: AtomicUsize::new(0),
+            last: AtomicUsize::new(0),
+        }
+    }
+
+    fn spill(&self, disk: &Arc<Disk>) -> NativeCountSpill {
+        unsafe extern "C" fn requested(state: *mut c_void, _: usize, held: usize) -> bool {
+            let memory = unsafe { &*state.cast::<Memory>() };
+            memory.most.fetch_max(held, SeqCst);
+            memory.last.store(held, SeqCst);
+            (memory.asked.fetch_add(1, SeqCst) + 1).is_multiple_of(memory.every)
+        }
+        NativeCountSpill {
+            files: disk.files(0),
+            pressure: Pressure {
+                state: std::ptr::from_ref(self).cast_mut().cast(),
+                requested,
+            },
+        }
+    }
+}
+
+unsafe extern "C" fn running(_: *mut c_void) -> bool {
+    false
+}
+
+/// Open the aggregate with result pages of 7 rows.
+fn open(
+    execution: u32,
+    groups: &[usize],
+    lanes: usize,
+    threads: &Threads,
+    spill: Option<NativeCountSpill>,
+) -> Result<(Box<ParallelFragment>, usize), i32> {
+    let field = FieldType {
+        tp: 8,
+        flags: 0,
+        width: 20,
+        decimal: 0,
+        collate: 63,
+        array: 0,
+    };
+    let value = [1usize];
+    let mut calls = [0, 2, 3, 6].map(|kind| CountCall {
+        kind,
+        arguments: value.as_ptr(),
+        width: usize::from(kind != 0),
+        output_type: field,
+        concat: std::ptr::null(),
+    });
+    // The counts are NOT NULL.
+    for call in &mut calls[..3] {
+        call.output_type.flags = 1;
+    }
+    take();
+    let input = [field; 2];
+    // Auto (3) has no COUNT(DISTINCT).
+    let calls = if execution == 3 {
+        &calls[3..]
+    } else {
+        &calls[..]
+    };
+    unsafe {
+        NativeCountPlan {
+            result_page_rows: 7,
+            input: input.as_ptr(),
+            input_width: input.len(),
+            groups: groups.as_ptr(),
+            group_count: groups.len(),
+            output_groups: groups.as_ptr(),
+            output_group_count: groups.len(),
+            calls: calls.as_ptr(),
+            call_count: calls.len(),
+            execution,
+            final_agg: execution != 3,
+        }
+        .test_open_parallel(
+            FlashCountHost::granting(),
+            lanes,
+            running,
+            threads.barriers(),
+            spill,
+        )
+    }
+}
+
+/// Run a lane on, with its storage jobs on another thread, as long as it waits.
+fn settle(
+    fragment: &ParallelFragment,
+    lane: usize,
+    mut status: Result<i32, Error>,
+    again: &mut dyn FnMut() -> Result<i32, Error>,
+) -> Result<i32, Error> {
+    loop {
+        match status? {
+            READS | WRITES => {
+                let io = thread::scope(|scope| {
+                    let io = scope.spawn(|| fragment.run_io(lane).unwrap());
+                    io.join().unwrap()
+                });
+                assert_eq!(io, 0);
+            }
+            WAITS => (),
+            status => return Ok(status),
+        }
+        status = again();
+    }
+}
+
+fn page_batch(fragment: &ParallelFragment, rows: &[Row]) -> Batch {
+    let columns = [
+        Int64Array::from_iter(rows.iter().map(|row| row.0)),
+        Int64Array::from_iter(rows.iter().map(|row| row.1)),
+    ];
+    let columns = columns.map(|column| Arc::new(column) as _).to_vec();
+    Batch::all(Arc::new(
+        RecordBatch::try_new(fragment.input().schema.clone(), columns).unwrap(),
+    ))
+}
+
+fn build(fragment: &ParallelFragment, lane: usize, pages: &[Vec<Row>]) -> Result<(), Error> {
+    let batches = pages.iter().map(|rows| Some(page_batch(fragment, rows)));
+    for batch in batches.chain([None]) {
+        let status = fragment.feed(lane, batch);
+        let status = settle(fragment, lane, status, &mut || fragment.resume(lane))?;
+        assert_eq!(status, 0);
+    }
+    Ok(())
+}
+
+/// The rows of one output lane, and how many pages they came in.
+fn read(fragment: &ParallelFragment, lane: usize, totals: &mut Totals) -> Result<usize, Error> {
+    for pages in 0.. {
+        let mut page = Page::empty();
+        let status = fragment.read(lane, &mut page);
+        let status = settle(fragment, lane, status, &mut || {
+            fragment.read(lane, &mut page)
+        })?;
+        if status == EOF {
+            return Ok(pages);
+        }
+        assert_eq!(status, 0);
+        let owner = unsafe { Box::from_raw(page.handle.cast::<OutputPage>()) };
+        assert!((1..=7).contains(&page.rows));
+        let columns: Vec<&Int64Array> = owner
+            .batch
+            .columns()
+            .iter()
+            .map(|column| column.as_any().downcast_ref().unwrap())
+            .collect();
+        let cell = |column: usize, row| {
+            let column = columns[column];
+            arrow_array::Array::is_valid(column, row).then(|| column.value(row))
+        };
+        for row in 0..page.rows {
+            let count = |column| cell(column, row).unwrap();
+            let total = (count(1), count(2), count(3), cell(4, row));
+            assert_eq!(totals.insert(cell(0, row), total), None, "a group twice");
+        }
+    }
+    unreachable!()
+}
+
+fn expected(lanes: &[Vec<Vec<Row>>]) -> Totals {
+    let mut values: BTreeMap<_, Vec<_>> = BTreeMap::new();
+    for &(key, value) in lanes.iter().flatten().flatten() {
+        values.entry(key).or_default().push(value);
+    }
+    let total = |values: Vec<Option<i64>>| {
+        let valid: Vec<_> = values.iter().copied().flatten().collect();
+        let distinct = valid.iter().collect::<BTreeSet<_>>().len();
+        let max = valid.iter().copied().max();
+        (
+            values.len() as i64,
+            valid.len() as i64,
+            distinct as i64,
+            max,
+        )
+    };
+    values
+        .into_iter()
+        .map(|(key, rows)| (key, total(rows)))
+        .collect()
+}
+
+/// Pages for each lane: most keys come once or twice, some in every page.
+fn input(lanes: usize, pages: usize, rows: usize) -> Vec<Vec<Vec<Row>>> {
+    let row = |at: usize| {
+        let at = at as i64;
+        let key = match at % 5 {
+            0 => at % 35,
+            _ => at.wrapping_mul(7919) % 3001,
+        };
+        (
+            (at % 97 != 0).then_some(key),
+            (at % 11 != 0).then_some(at % 13),
+        )
+    };
+    let page = |lane, page| {
+        let first = (page * lanes + lane) * rows;
+        (first..first + rows).map(row).collect()
+    };
+    (0..lanes)
+        .map(|lane| (0..pages).map(|at| page(lane, at)).collect())
+        .collect()
+}
+
+/// Run the lanes of the aggregate at the same time, and return its groups.
+fn run(
+    execution: u32,
+    lanes: &[Vec<Vec<Row>>],
+    spill: Option<NativeCountSpill>,
+) -> Result<Totals, Error> {
+    let threads = Threads::default();
+    let (mut fragment, outputs) = open(execution, &[0], lanes.len(), &threads, spill).unwrap();
+    assert_eq!(outputs, lanes.len());
+    thread::scope(|scope| {
+        let builds: Vec<_> = lanes
+            .iter()
+            .enumerate()
+            .map(|(lane, pages)| {
+                let fragment = &fragment;
+                scope.spawn(move || build(fragment, lane, pages))
+            })
+            .collect();
+        builds
+            .into_iter()
+            .try_for_each(|build| build.join().unwrap())
+    })?;
+    fragment.publish()?;
+    let mut totals = Totals::new();
+    for lane in 0..outputs {
+        read(&fragment, lane, &mut totals)?;
+    }
+    Ok(totals)
+}
+
+/// Every file is gone, and so is the host's service.
+fn assert_released(disk: &Arc<Disk>) {
+    assert_eq!(disk.extents(), 0);
+    assert_eq!(Arc::strong_count(disk), 1);
+}
+
+#[test]
+fn lanes_return_the_groups_that_they_wrote() {
+    for lanes in [1, 3] {
+        let input = input(lanes, 6, 5600);
+        let expected = expected(&input);
+        // A lane asks about six times for a page.
+        for every in [1, 2, 7, 20, usize::MAX] {
+            let (disk, memory) = (Arc::new(Disk::default()), Memory::new(every));
+            let totals = run(0, &input, Some(memory.spill(&disk))).unwrap();
+            assert_eq!(totals, expected, "{lanes} lanes, every {every}");
+            assert_eq!(disk.appends.load(SeqCst) > 0, every != usize::MAX);
+            assert_eq!(disk.reads.load(SeqCst) > 0, every != usize::MAX);
+            assert_released(&disk);
+        }
+        assert_eq!(run(0, &input, None).unwrap(), expected);
+    }
+}
+
+/// TiFlash gives each lane of a fine-grained shuffle its own keys. The aggregate
+/// of such a lane is a fragment of its own.
+#[test]
+fn a_lone_lane_of_a_transform_writes_its_groups() {
+    let input = input(1, 5, 4000);
+    for every in [3, usize::MAX] {
+        let (disk, memory) = (Arc::new(Disk::default()), Memory::new(every));
+        let totals = run(1, &input, Some(memory.spill(&disk))).unwrap();
+        assert_eq!(totals, expected(&input));
+        assert_eq!(disk.appends.load(SeqCst) > 0, every == 3);
+        assert_released(&disk);
+    }
+}
+
+#[test]
+fn a_lane_without_input_asks_for_nothing() {
+    let (disk, memory) = (Arc::new(Disk::default()), Memory::new(1));
+    let mut input = input(3, 2, 300);
+    input[1].clear();
+    let totals = run(0, &input, Some(memory.spill(&disk))).unwrap();
+    assert_eq!(totals, expected(&input));
+
+    let (idle, asked) = (Arc::new(Disk::default()), Memory::new(1));
+    let totals = run(0, &[vec![], vec![]], Some(asked.spill(&idle))).unwrap();
+    assert!(totals.is_empty());
+    assert_eq!(asked.asked.load(SeqCst), 0);
+    for disk in [disk, idle] {
+        assert_released(&disk);
+    }
+}
+
+/// The host hears what the groups of a lane take, and that a write gives it back.
+#[test]
+fn a_lane_tells_what_it_holds() {
+    let distinct = |first: i64| (first..first + 8000).map(|key| (Some(key), None)).collect();
+    let pages: Vec<Vec<Row>> = (0..8).map(|page| distinct(page * 8000)).collect();
+    let threads = Threads::default();
+    let held = |every| {
+        let (disk, memory) = (Arc::new(Disk::default()), Memory::new(every));
+        let (fragment, _) = open(0, &[0], 1, &threads, Some(memory.spill(&disk))).unwrap();
+        let mut held = Vec::new();
+        for page in &pages {
+            let status = fragment.feed(0, Some(page_batch(&fragment, page)));
+            settle(&fragment, 0, status, &mut || fragment.resume(0)).unwrap();
+            held.push(memory.last.load(SeqCst));
+        }
+        (held, memory.most.load(SeqCst))
+    };
+    let (grown, most) = held(usize::MAX);
+    assert!(grown.is_sorted(), "{grown:?}");
+    assert!(most >= 64_000 * size_of::<i64>(), "{most}");
+    let (_, bounded) = held(8);
+    assert!(bounded < most / 4, "{bounded} of {most}");
+}
+
+#[test]
+fn a_failed_file_fails_the_aggregate() {
+    let input = input(1, 4, 5600);
+    for appends in [0, 1, 5] {
+        let (disk, memory) = (Arc::new(Disk::failing_after(appends)), Memory::new(3));
+        let error = run(0, &input, Some(memory.spill(&disk))).unwrap_err();
+        assert!(
+            error.to_string().contains("TiFlash failed to spill"),
+            "{error}"
+        );
+        assert_released(&disk);
+    }
+
+    let (disk, memory) = (Arc::new(Disk::default()), Memory::new(3));
+    let threads = Threads::default();
+    let (mut fragment, _) = open(0, &[0], 1, &threads, Some(memory.spill(&disk))).unwrap();
+    build(&fragment, 0, &input[0]).unwrap();
+    fragment.publish().unwrap();
+    disk.damage();
+    let error = read(&fragment, 0, &mut Totals::new()).unwrap_err();
+    assert!(error.to_string().contains("spilled run"), "{error}");
+    drop(fragment);
+    assert_released(&disk);
+}
+
+/// A lane that the host abandons gives back its files, also before the work of its
+/// last status.
+#[test]
+fn an_abandoned_lane_gives_back_its_files() {
+    let input = input(1, 1, 5600);
+    let threads = Threads::default();
+    for jobs in 0..4 {
+        let (disk, memory) = (Arc::new(Disk::default()), Memory::new(1));
+        let (fragment, _) = open(0, &[0], 1, &threads, Some(memory.spill(&disk))).unwrap();
+        let batch = page_batch(&fragment, &input[0][0]);
+        let mut status = fragment.feed(0, Some(batch)).unwrap();
+        for _ in 0..jobs {
+            assert_eq!(status, WRITES);
+            fragment.run_io(0).unwrap();
+            assert!(fragment.run_io(0).is_err());
+            status = fragment.resume(0).unwrap();
+        }
+        drop(fragment);
+        assert_released(&disk);
+    }
+}
+
+#[test]
+fn an_aggregate_that_never_spills_takes_no_files() {
+    let threads = Threads::default();
+    // Without a key there is one group. Auto (3) flushes a full table.
+    for (execution, groups) in [(0, &[][..]), (1, &[]), (3, &[0])] {
+        let (disk, memory) = (Arc::new(Disk::default()), Memory::new(1));
+        let failed = open(execution, groups, 1, &threads, Some(memory.spill(&disk)));
+        assert_eq!(failed.err(), Some(FAILED));
+        assert_failed_as(
+            FailureKind::Mismatch,
+            "temporary files for an aggregate that never spills",
+        );
+        assert_released(&disk);
+    }
+    // The transform of a fine-grained shuffle has its own entry without files.
+    assert!(open(1, &[0], 1, &threads, None).is_err());
+    assert_failed("scheduled COUNT: COUNT requires a blocking sink");
+}
