@@ -464,17 +464,20 @@ void calledParallelExpression(void * state, size_t lane, BoundFlashPipeCall call
 [[noreturn]] void failParallel(
     const Run & run, int status, const char * phase, const std::optional<std::string> & reason)
 {
-    if (run.spill)
-        run.spill->files->rethrowFailure();
-    std::exception_ptr error;
+    std::exception_ptr error, refused;
     if (run.parallel_origin)
     {
         auto & origin = *static_cast<ParallelCountOrigin *>(run.parallel_origin);
         std::lock_guard lock(origin.error_mutex);
-        error = origin.error || status != 1 ? origin.error : origin.refused;
+        error = origin.error;
+        refused = origin.refused;
     }
     if (error)
         std::rethrow_exception(error);
+    if (run.spill)
+        run.spill->files->rethrowFailure();
+    if (status == 1 && refused)
+        std::rethrow_exception(refused);
     rethrowCallError(run);
     if (!reason)
         throw std::logic_error(
@@ -580,8 +583,15 @@ private:
     // Nothing when the lane has done what it was called for.
     std::optional<OperatorStatus> after(int status)
     {
-        if (ended && status != count_lane_waits && run.spill)
-            run.spill->endInput();
+        if (run.spill)
+        {
+            // The first lane that goes on after the end of all input asks for every
+            // lane once more. From there this one may wait for the merge.
+            if (ended && (parked || status != count_lane_waits))
+                run.spill->endInput();
+            else if (!ended && status == 0)
+                run.spill->written(lane);
+        }
         const auto wait = parkedOn(status);
         parked = wait.has_value();
         if (!parked)

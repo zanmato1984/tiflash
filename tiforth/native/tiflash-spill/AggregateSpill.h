@@ -23,21 +23,27 @@ public:
     {}
 
     // Whether the groups of `lane`, which take `held` bytes, have to go now. The
-    // lane asks again when it has written them.
+    // lane asks again only when it has written them.
     static bool requested(void * spill, size_t lane, size_t held) noexcept
     {
         auto & self = *static_cast<AggregateSpill *>(spill);
-        auto & writes = self.writing[lane].now;
-        if (std::exchange(writes, false))
-            self.context->finishOneSpill(lane);
+        self.written(lane);
         if (!self.context->updatePerThreadRevocableMemory(held, lane))
             return false;
-        writes = true;
+        self.writing[lane].now = true;
         self.context->markSpilled();
         return true;
     }
 
-    // The merge has begun, which gives nothing back.
+    // `lane` is not writing any more. Until TiFlash knows, it counts on the memory
+    // that the lane has already given back.
+    void written(size_t lane) noexcept
+    {
+        if (std::exchange(writing[lane].now, false))
+            context->finishOneSpill(lane);
+    }
+
+    // The input of all lanes has ended, and what it leaves in memory stays there.
     void endInput()
     {
         if (context->supportFurtherSpill())

@@ -351,8 +351,16 @@ TEST_F(TiForthSpillFilesTest, AnAggregateGivesBackWhatTiFlashAsksFor)
     EXPECT_EQ(task.triggerAutoSpill(30 * MB), 0);
     EXPECT_FALSE(spill.requested(&spill, 1, 12 * MB));
     EXPECT_TRUE(spill.requested(&spill, 0, 31 * MB));
-    // Its groups count until they are written, when it asks again.
+    // Its groups count until they are written, also when it asks no more.
     EXPECT_EQ(task.totalRevocableMemories(), 43 * MB);
+    spill.written(0);
+    EXPECT_EQ(task.totalRevocableMemories(), 12 * MB);
+    EXPECT_FALSE(spill.context->isThreadMarkedForAutoSpill(0));
+    EXPECT_FALSE(spill.requested(&spill, 0, 11 * MB));
+    spill.written(0);
+    EXPECT_EQ(task.totalRevocableMemories(), 23 * MB);
+    EXPECT_EQ(task.triggerAutoSpill(11 * MB), 0);
+    EXPECT_TRUE(spill.requested(&spill, 0, 11 * MB));
     EXPECT_FALSE(spill.requested(&spill, 0, 1 * MB));
     EXPECT_EQ(task.totalRevocableMemories(), 13 * MB);
 
