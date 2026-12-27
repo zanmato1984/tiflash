@@ -72,6 +72,7 @@ public:
         std::map<String, String> engines, folded_into;
         // What each executor reports to TiDB's EXPLAIN ANALYZE.
         std::map<String, size_t> rows;
+        std::map<String, JoinProfileInfoPtr> joins;
 
         ColumnsWithTypeAndName result() const { return vstackBlocks(Blocks(blocks)).getColumnsWithTypeAndName(); }
         size_t count() const
@@ -104,6 +105,8 @@ public:
         for (const auto & [id, profiles] : dag.getOperatorProfileInfosMap())
             for (const auto & profile : profiles)
                 arm.rows[id] += profile->rows;
+        for (const auto & [id, join] : dag.getJoinExecuteInfoMap())
+            arm.joins[id] = join.join_profile_info;
         std::lock_guard lock(probe.mutex);
         for (const auto & line : probe.records)
         {

@@ -431,6 +431,22 @@ BoundFlashJoinRun * tiflash_make_join(
     size_t page_rows,
     const BoundFlashJoinSpill *,
     BoundFlashMessage);
+// What a join has done so far.
+struct BoundFlashJoinStats
+{
+    // The rows in the hash tables: those with a key that can match.
+    uint64_t table_rows;
+    // The memory of the hash tables, without the rows.
+    uint64_t table_bytes;
+    // The most memory that the rows of the build input took at a time.
+    uint64_t peak_build_bytes;
+    // The pairs of rows with equal keys, before the conditions on a pair.
+    uint64_t joined_rows;
+    // Some of the build input went to temporary files.
+    bool spilled;
+};
+static_assert(sizeof(BoundFlashJoinStats) == 40);
+void tiflash_join_stats(const BoundFlashJoinRun *, BoundFlashJoinStats *);
 void tiflash_drop_join(BoundFlashJoinRun *);
 struct BoundFlashRun;
 // The pipe descriptors are borrowed for compilation, the sources and the joins

@@ -342,6 +342,70 @@ try
 }
 CATCH
 
+TEST_F(TiForthJoinExecutorTest, AJoinReportsWhatItHasDone)
+try
+{
+    // Which pairs a join takes that stops at the first partner of a row depends on
+    // the order of the partners, and natively on its steps too.
+    enum class Pairs
+    {
+        All,
+        First,
+        FirstThatPasses,
+    };
+    const auto expect_reports = [&](const DAGRequestBuilder & request, bool has_key, Pairs pairs) {
+        const auto plan = likeTiDB(DAGRequestBuilder(request).build(context));
+        for (const size_t lanes : {1, 10})
+        {
+            SCOPED_TRACE(lanes);
+            const auto off = runArm(plan, false, lanes);
+            const auto on = runArm(plan, true, lanes);
+            const auto spilled = runSpilling(plan, 1, lanes, 7);
+            ASSERT_EQ(on.joins.size(), off.joins.size());
+            for (const auto & [id, whole] : on.joins)
+            {
+                SCOPED_TRACE(id);
+                const auto & parts = spilled.joins.at(id);
+                ASSERT_TRUE(whole->getJoinedRows());
+                if (pairs != Pairs::FirstThatPasses)
+                    EXPECT_EQ(whole->getJoinedRows(), parts->getJoinedRows());
+                if (pairs == Pairs::All)
+                    EXPECT_EQ(whole->getJoinedRows(), off.joins.at(id)->getJoinedRows());
+                EXPECT_FALSE(whole->is_spill_enabled || whole->is_spilled);
+                EXPECT_EQ(parts->is_spill_enabled, has_key);
+                EXPECT_EQ(parts->is_spilled, has_key);
+                EXPECT_GT(whole->peak_build_bytes_usage, 0);
+                const auto table = whole->getHashTableStats(), tables = parts->getHashTableStats();
+                ASSERT_EQ(table.has_value(), has_key);
+                ASSERT_EQ(tables.has_value(), has_key);
+                if (!has_key)
+                    continue;
+                EXPECT_EQ(table->size_kind, HashTableSizeKind::BuildRowCount);
+                EXPECT_GT(table->size, 0);
+                EXPECT_EQ(table->size, tables->size);
+                EXPECT_GT(table->memory_bytes, 0);
+                EXPECT_GT(tables->memory_bytes, 0);
+            }
+        }
+    };
+    for (const auto & kind : kinds())
+        for (const auto & conditions : conditionsOf(kind.type))
+        {
+            SCOPED_TRACE(nameOf(kind) + ", " + conditions.name);
+            const auto pairs = returnsRight(kind.type) ? Pairs::All
+                : conditions.pair.empty()              ? Pairs::First
+                                                       : Pairs::FirstThatPasses;
+            expect_reports(join(table("l"), table("r"), kind, conditions), !kind.keyless, pairs);
+        }
+    const Kind inner{JoinType::TypeInnerJoin, 1, false};
+    const auto two = [&] {
+        return join(table("l"), table("r"), inner).project({col("l.a"), col("b"), col("s")});
+    };
+    expect_reports(join(two(), table("m"), inner), true, Pairs::All);
+    expect_reports(join(table("m"), two(), inner), true, Pairs::All);
+}
+CATCH
+
 TEST_F(TiForthJoinExecutorTest, SeveralJoinsOfAFragmentSpill)
 try
 {

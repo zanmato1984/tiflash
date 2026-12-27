@@ -419,6 +419,10 @@ pub unsafe extern "C" fn tiflash_make_join(
         })
 }
 #[unsafe(no_mangle)]
+pub unsafe extern "C" fn tiflash_join_stats(join: &Arc<join::Join>, stats: &mut join::Stats) {
+    *stats = join.stats();
+}
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn tiflash_drop_join(join: *mut Arc<join::Join>) {
     if !join.is_null() {
         drop(unsafe { Box::from_raw(join) })

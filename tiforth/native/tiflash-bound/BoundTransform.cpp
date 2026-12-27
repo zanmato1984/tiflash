@@ -90,8 +90,11 @@ struct SharedRun
     bool split_oversized_input;
     // Nobody waits for the blocks of the source.
     bool local_source;
-    // The joins that the lanes build or probe.
+    // The joins that the lanes probe, and then the one that they build.
     std::vector<JoinRunPtr> joins;
+    size_t probed = 0;
+    // The lanes that the host is not done with.
+    std::atomic_size_t running = 0;
     size_t stages = 0;
     // They outlive the run.
     TiForthBridge::Barriers barriers;
@@ -167,6 +170,9 @@ protected:
         folded.excludeFrom(profile);
         if (shared->stages > 1 && (owed || !end_pushed))
             tiflash_stop_run(shared->run.get());
+        if (--shared->running == 0)
+            for (size_t join = 0; join < shared->probed; ++join)
+                shared->joins[join]->report();
     }
 
     // The lane has no use for a block of the source, and nobody waits for one.
@@ -730,6 +736,8 @@ auto start(
     for (const auto & join : plan.joins)
         if (join)
             shared->joins.push_back(join);
+    shared->probed = shared->joins.size();
+    shared->running = concurrency;
     if (build)
         shared->joins.push_back(build->join);
 
@@ -806,12 +814,28 @@ Names ids(const FoldedRoutes & executors)
 }
 } // namespace
 
+void JoinRun::report() const
+{
+    BoundFlashJoinStats stats;
+    tiflash_join_stats(run.get(), &stats);
+    profile->peak_build_bytes_usage = stats.peak_build_bytes;
+    profile->is_spill_enabled = files != nullptr;
+    profile->is_spilled = stats.spilled;
+    if (has_key)
+        profile->setHashTableStats(
+            {.size = stats.table_rows,
+             .size_kind = HashTableSizeKind::BuildRowCount,
+             .memory_bytes = stats.table_bytes});
+    profile->addJoinedRows(stats.joined_rows);
+}
+
 std::variant<JoinRunPtr, ProgramDecline> makeJoin(
     const Join & join,
     const JoinColumns & columns,
     const HostSources & host,
     size_t page_rows,
     const std::optional<JoinSpill> & spill,
+    JoinProfileInfoPtr profile,
     Observation & audit)
 {
     std::array<std::vector<const BoundFlashColumns *>, 2> sources;
@@ -868,6 +892,8 @@ std::variant<JoinRunPtr, ProgramDecline> makeJoin(
             .run = {made, tiflash_drop_join},
             .files = spill ? spill->files : nullptr,
             .context = spill ? spill->context : nullptr,
+            .profile = std::move(profile),
+            .has_key = !join.keys.empty(),
         });
     if (failure.origin != "tiforth_catalog_decline")
     {

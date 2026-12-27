@@ -25,9 +25,9 @@ use tiforth_functions::scalar::ResultType;
 use tiforth_functions::statement::StatementContext;
 use tiforth_memory::HostMemory;
 use tiforth_operator::hash_join::{
-    BuildSide, HashJoin, HashJoinExecution, HashJoinPlan, HashJoinProbe, HashJoinSpill,
-    HashJoinTemplate, InputColumn, JoinConditions, JoinKey, JoinMode, JoinPredicate, KeyEquality,
-    OutputColumn, PairCondition,
+    BuildSide, HashJoin, HashJoinCounters, HashJoinError, HashJoinExecution, HashJoinPlan,
+    HashJoinProbe, HashJoinSpill, HashJoinTemplate, InputColumn, JoinConditions, JoinKey, JoinMode,
+    JoinPredicate, KeyEquality, OutputColumn, PairCondition,
 };
 use tiforth_operator::{Batch, TiForthTypes};
 use tiforth_types::{
@@ -190,7 +190,12 @@ impl NativeJoin {
             output,
             HashMap::new(),
         )
-        .map_err(|error| Failure::decline(format!("TiForth does not take this join: {error:?}")))
+        .map_err(|error| match error {
+            HashJoinError::Key(error) => Failure::decline(format!(
+                "TiForth does not compare the keys of a join: {error}"
+            )),
+            error => Failure::transport(error),
+        })
     }
 }
 
@@ -315,6 +320,21 @@ impl NativeSpill {
     }
 }
 
+/// `BoundFlashJoinStats`: what a join has done so far.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Stats {
+    /// The rows in the hash tables: those with a key that can match.
+    table_rows: u64,
+    /// The memory of the hash tables, without the rows.
+    table_bytes: u64,
+    /// The most memory that the rows of the build input took at a time.
+    peak_build_bytes: u64,
+    /// The pairs with equal keys, before the conditions on a pair.
+    joined_rows: u64,
+    spilled: bool,
+}
+
 /// `BoundFlashJoinRun`: a join of a query. The run of one fragment builds it,
 /// and the run of another one probes it.
 pub struct Join {
@@ -334,6 +354,8 @@ pub struct Join {
     built: Mutex<Option<Arc<HashJoin>>>,
     /// Whether the build input alone decided that the join has no row.
     settled: OnceLock<bool>,
+    /// Once the run that builds the join has started.
+    counters: OnceLock<HashJoinCounters>,
 }
 
 type Ctx = TaskContext<TiForthTypes>;
@@ -367,6 +389,7 @@ impl Join {
             plan: Mutex::new(Some((plan, spill))),
             built: Mutex::default(),
             settled: OnceLock::new(),
+            counters: OnceLock::new(),
         })
     }
 
@@ -425,6 +448,18 @@ impl Join {
         self.settled.get() == Some(&true)
     }
 
+    pub(super) fn stats(&self) -> Stats {
+        let counted = self.counters.get().map(HashJoinCounters::read);
+        let counted = counted.unwrap_or_default();
+        Stats {
+            table_rows: counted.table_rows,
+            table_bytes: counted.table_bytes,
+            peak_build_bytes: counted.peak_build_bytes,
+            joined_rows: counted.joined_rows,
+            spilled: counted.spilled,
+        }
+    }
+
     /// The sink of the run that builds the join on `lanes` lanes, from the
     /// columns `slots` of its pages.
     pub(super) fn open(
@@ -454,6 +489,7 @@ impl Join {
             .and_then(|join| join.keeping(sources)?.instance(memory, config, spill));
         lane_memory.check_protocol()?;
         let table = Arc::new(table.map_err(|error| Failure::run(error.into()))?);
+        self.counters.get_or_init(|| table.counters());
         *self.built.lock().unwrap() = Some(table.clone());
         Ok(Arc::new(Build {
             join: self.clone(),
@@ -631,6 +667,8 @@ mod tests {
         assert_eq!(size_of::<NativeJoin>(), 88);
         assert_eq!(offset_of!(NativeJoin, keys), 8);
         assert_eq!(offset_of!(NativeJoin, output), 72);
+        assert_eq!(offset_of!(Stats, spilled), 32);
+        assert_eq!(size_of::<Stats>(), 40);
     }
 
     #[test]

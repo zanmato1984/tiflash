@@ -1,6 +1,7 @@
 #pragma once
 
 #include <Core/ColumnsWithTypeAndName.h>
+#include <Flash/Coprocessor/DAGContext.h>
 
 #include <memory>
 #include <optional>
@@ -67,6 +68,13 @@ struct JoinRun
     // Both are null for a join that keeps its build side in memory.
     TiForthSpill::FilesPtr files;
     TiForthSpill::JoinSpillContextPtr context;
+    // For the statistics of the query. Null for a join that never runs.
+    JoinProfileInfoPtr profile;
+    // Without a key a join has no hash table to report.
+    bool has_key;
+
+    // Fill `profile`, once, when no lane probes the join any more.
+    void report() const;
 };
 using JoinRunPtr = std::shared_ptr<const JoinRun>;
 // Why a join does not run in TiForth, or the join.
@@ -76,6 +84,7 @@ std::variant<JoinRunPtr, ProgramDecline> makeJoin(
     const HostSources &,
     size_t page_rows,
     const std::optional<JoinSpill> &,
+    JoinProfileInfoPtr,
     Observation &);
 
 // What the lanes of a pipeline run over the blocks of a fragment's source.

@@ -391,6 +391,7 @@ fn returns_the_rows_of_a_nested_loop(number: u32, mode: JoinMode) {
     const MAX: usize = usize::MAX;
     let kept = [None, Some([1, MAX]), Some([PART, MAX]), Some([MAX, PART])];
     let mut whole = 0;
+    let mut in_memory = None;
     for (bits, kept_bytes) in (0..48).flat_map(|bits| kept.map(|kept| (bits, kept))) {
         let tables = tables(bits);
         let set = |bit: usize| bits >> bit & 1 != 0;
@@ -509,6 +510,24 @@ fn returns_the_rows_of_a_nested_loop(number: u32, mode: JoinMode) {
             "{context}"
         );
         assert_eq!(disk.extents(), 0, "{context}");
+        let stats = join.stats();
+        assert_eq!(stats.spilled, stored > 0, "{context}");
+        // A join that stops at the first partner of a row takes the partners in the
+        // order in which the lanes brought them.
+        let fixed = !case.pair || matches!(mode, Inner | ProbeOuter | BuildOuter | FullOuter);
+        let counted = (stats.table_rows, fixed.then_some(stats.joined_rows));
+        if kept_bytes.is_none() {
+            in_memory = Some(counted);
+        }
+        assert_eq!(Some(counted), in_memory, "{context}");
+        // At most the rows of the build input that have a key.
+        let keys = tables[build].columns[0].iter().flatten().count() as u64;
+        assert!(stats.table_rows <= keys, "{context}: {stats:?}");
+        if !case.filters[0] && !case.filters[1] {
+            assert_eq!(stats.table_rows, keys, "{context}");
+        }
+        assert_eq!(stats.table_bytes > 0, stats.table_rows > 0, "{context}");
+        assert_eq!(stats.peak_build_bytes > 0, build_rows > 0, "{context}");
         // The join itself still knows the two sources.
         assert_eq!(host.held(), 2, "{context}");
         drop(join);

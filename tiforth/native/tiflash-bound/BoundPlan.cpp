@@ -796,6 +796,7 @@ private:
                 *host,
                 ctx.getSettingsRef().max_block_size,
                 joinSpill(ctx, exec, fmt::format("{}_{}", req_id, of.pipes[pipe].id), *join),
+                ctx.getDAGContext()->getJoinExecuteInfoMap().at(of.pipes[pipe].id).join_profile_info,
                 observation);
             const auto * why = std::get_if<ProgramDecline>(&made);
             RUNTIME_CHECK_MSG(!why, "TiForth no longer takes a planned join: {}", why->reason);
@@ -1936,6 +1937,7 @@ PhysicalPlanNodePtr planJoin(
         /*host=*/{},
         ctx.getSettingsRef().max_block_size,
         /*spill=*/{},
+        /*profile=*/nullptr,
         *audit);
     if (const auto * why = std::get_if<ProgramDecline>(&made))
         return decline(*why);
