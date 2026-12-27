@@ -31,6 +31,7 @@
 #include <Flash/Statistics/traverseExecutors.h>
 #include <Flash/executeQuery.h>
 #include <Interpreters/Context.h>
+#include <Interpreters/ProcessList.h>
 #include <Poco/JSON/Array.h>
 #include <Poco/JSON/Object.h>
 #include <TestUtils/ExecutorTestUtils.h>
@@ -290,9 +291,11 @@ protected:
         Object::Ptr arm = new Object;
         Array::Ptr fields = new Array, rows = new Array, pages = new Array;
         std::exception_ptr failure;
+        account = nullptr;
         try
         {
             auto executor = queryExecute(query, /*internal=*/false);
+            account = query.getProcessListElement()->getMemoryTrackerPtr();
             RUNTIME_CHECK(dynamic_cast<PipelineExecutor *>(executor.get()));
             for (const auto & column : executor->getSampleBlock())
             {
@@ -372,6 +375,9 @@ protected:
         return result.SerializeAsString();
     }
 
+    // The memory account of the last run.
+    MemoryTrackerPtr account;
+
 private:
     size_t sequence = 0;
 };
@@ -394,8 +400,13 @@ TEST_F(TiForthPlanReplayTest, DISABLED_RunsEveryPlan)
         read(request, tables);
         Object result;
         result.set("id", id);
-        result.set("off", run(request, false));
-        result.set("on", run(request, true));
+        for (const auto * arm : {"off", "on"})
+        {
+            result.set(arm, run(request, arm == std::string_view("on")));
+            // A request that fails before it runs has no account.
+            if (account)
+                EXPECT_EQ(account->get(), 0) << arm;
+        }
         result.stringify(output);
         output << '\n';
     }
