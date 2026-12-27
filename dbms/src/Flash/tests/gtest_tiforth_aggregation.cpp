@@ -1000,7 +1000,7 @@ try
 {
     if (!tiforth)
         return;
-    const auto grouped = declare(scan().aggregation({Count(col("n")), Sum(col("dec"))}, {col("s")}).build(context));
+    const auto grouped = declare(scan().aggregation({Count(col("n")), Max(col("dec"))}, {col("s")}).build(context));
     phase(grouped, tipb::AggFunctionMode::CompleteMode);
     limitMemory(1 << 30);
     SCOPE_EXIT({
@@ -1030,22 +1030,32 @@ try
 {
     if (!tiforth)
         return;
-    constexpr size_t count = 1'000'000;
+    constexpr size_t count = 2'000'000;
     std::vector<std::optional<Int64>> keys(count);
     for (size_t row = 0; row < count; ++row)
         keys[row] = row;
     context.addMockTable({"test_db", "large"}, {{"a", TiDB::TP::TypeLongLong}}, {toNullableVec<Int64>("a", keys)});
-    const auto request = scan("large").aggregation({Count(col("a")), Sum(col("a"))}, {col("a")}).build(context);
+    // The upper aggregate leaves one row, so that the query holds only the groups.
+    const auto rows = Count(col("a"));
+    const auto largest = Max(col("a"));
+    const auto request = scan("large")
+                             .aggregation({rows, largest}, {col("a")})
+                             .aggregation(
+                                 {Count(col(rows->getColumnName())),
+                                  Max(col(rows->getColumnName())),
+                                  Max(col(largest->getColumnName()))},
+                                 {})
+                             .build(context);
     set("max_block_size", 8192);
-    const auto expected = run(request, false, 1).result;
     SCOPE_EXIT({ limitMemory(0); });
     for (const size_t lanes : {1, 4})
     {
         SCOPED_TRACE(lanes);
         limitMemory(4UL << 30);
+        const auto expected = run(request, false, lanes, false).result;
         ASSERT_COLUMNS_EQ_UR(expected, run(request, true, lanes, false).result);
         EXPECT_EQ(failureToSpill(request, lanes, false), "");
-        limitMemory(96 << 20);
+        limitMemory(64 << 20);
         ASSERT_COLUMNS_EQ_UR(expected, run(request, true, lanes, false).result);
         EXPECT_NE(failureToSpill(request, lanes, false).find(FailPoints::exception_during_spill), String::npos);
     }
