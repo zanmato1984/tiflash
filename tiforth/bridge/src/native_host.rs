@@ -3,6 +3,7 @@
 use std::ffi::c_void;
 use std::ptr::{self, NonNull};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use tiforth_memory::{HostAllocator, HostBlock, HostRelease, MemoryError, RetainedLayout, SiteId};
 
@@ -113,12 +114,8 @@ impl Drop for FlashCountHost {
     }
 }
 
-impl HostAllocator for FlashCountHost {
-    fn allocate(
-        self: Arc<Self>,
-        layout: RetainedLayout,
-        site: SiteId,
-    ) -> Result<HostBlock, MemoryError> {
+impl FlashCountHost {
+    fn grant(&self, layout: RetainedLayout, site: SiteId) -> Result<NonNull<u8>, MemoryError> {
         let physical = layout.layout();
         let mut raw = ptr::null_mut();
         // SAFETY: origin lives for the call, and raw is a writable output slot.
@@ -141,10 +138,21 @@ impl HostAllocator for FlashCountHost {
         let pointer = NonNull::new(raw.cast::<u8>()).ok_or(MemoryError::AllocationFailure)?;
         if !pointer.as_ptr().addr().is_multiple_of(physical.align()) {
             // SAFETY: hand the unusable grant back unchanged to the same service.
-            unsafe { HostRelease::release(&*self, pointer, layout, site) };
+            unsafe { HostRelease::release(self, pointer, layout, site) };
             return Err(MemoryError::InvalidLayout);
         }
-        // SAFETY: status OK transfers exclusive storage of the requested size.
+        Ok(pointer)
+    }
+}
+
+impl HostAllocator for FlashCountHost {
+    fn allocate(
+        self: Arc<Self>,
+        layout: RetainedLayout,
+        site: SiteId,
+    ) -> Result<HostBlock, MemoryError> {
+        let pointer = self.grant(layout, site)?;
+        // SAFETY: `grant` transfers exclusive storage of the requested size.
         // The host's Arc and captured allocation details outlive every slice.
         Ok(unsafe { HostBlock::from_raw_parts(pointer, layout, site, self) })
     }
@@ -163,5 +171,45 @@ impl HostRelease for FlashCountHost {
                 site.site(),
             )
         }
+    }
+}
+
+/// The memory of a host as one lane takes it, which counts what the lane holds.
+pub(crate) struct LaneMemory {
+    host: Arc<FlashCountHost>,
+    held: AtomicUsize,
+}
+
+impl LaneMemory {
+    pub(crate) fn new(host: Arc<FlashCountHost>) -> Self {
+        Self {
+            host,
+            held: AtomicUsize::new(0),
+        }
+    }
+
+    pub(crate) fn held(&self) -> usize {
+        self.held.load(Ordering::Relaxed)
+    }
+}
+
+impl HostAllocator for LaneMemory {
+    fn allocate(
+        self: Arc<Self>,
+        layout: RetainedLayout,
+        site: SiteId,
+    ) -> Result<HostBlock, MemoryError> {
+        let pointer = self.host.grant(layout, site)?;
+        self.held.fetch_add(layout.charge(), Ordering::Relaxed);
+        // SAFETY: as for `FlashCountHost`, which `self` holds.
+        Ok(unsafe { HostBlock::from_raw_parts(pointer, layout, site, self) })
+    }
+}
+
+impl HostRelease for LaneMemory {
+    unsafe fn release(&self, pointer: NonNull<u8>, layout: RetainedLayout, site: SiteId) {
+        self.held.fetch_sub(layout.charge(), Ordering::Relaxed);
+        // SAFETY: the host granted this block, and gets it back once.
+        unsafe { self.host.release(pointer, layout, site) }
     }
 }

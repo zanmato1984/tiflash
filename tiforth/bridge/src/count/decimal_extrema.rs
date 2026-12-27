@@ -12,8 +12,8 @@ use arrow_buffer::i256;
 use arrow_schema::DataType;
 
 use super::parallel::{
-    ParallelFragment, end_build, scheduled_count_parallel_drop, scheduled_count_parallel_offer,
-    scheduled_count_parallel_publish, scheduled_count_parallel_read,
+    end_build, scheduled_count_parallel_offer, scheduled_count_parallel_publish,
+    scheduled_count_parallel_read,
 };
 use super::*;
 use crate::arrays::testing;
@@ -250,9 +250,7 @@ impl Plan {
             .collect();
         let groups = self.groups();
         crate::failure::take();
-        let mut fragment: *mut ParallelFragment = std::ptr::null_mut();
-        let mut outputs = 0;
-        let status = unsafe {
+        let opened = unsafe {
             NativeCountPlan {
                 result_page_rows: 2,
                 input: fields.as_ptr(),
@@ -271,28 +269,28 @@ impl Plan {
                 lanes,
                 running,
                 HostBarriers::for_one_thread(),
-                &mut fragment,
-                &mut outputs,
+                None,
             )
         };
-        assert_eq!(status, 0, "{:?}", crate::failure::take());
-        let fragment = unsafe { &mut *fragment };
+        let (mut fragment, outputs) =
+            opened.unwrap_or_else(|_| panic!("{:?}", crate::failure::take()));
         let native: Vec<_> = pages
             .iter()
             .map(|rows| NativePage::new(rows, self.width()))
             .collect();
         for (index, page) in native.iter().enumerate() {
             let page = page.offer();
-            let status = unsafe { scheduled_count_parallel_offer(fragment, index % lanes, &*page) };
+            let status =
+                unsafe { scheduled_count_parallel_offer(&fragment, index % lanes, &*page) };
             assert_eq!(status, 0, "{:?}", crate::failure::take());
         }
-        end_build(fragment, lanes);
-        assert_eq!(scheduled_count_parallel_publish(fragment), 0);
+        end_build(&fragment, lanes);
+        assert_eq!(scheduled_count_parallel_publish(&mut fragment), 0);
         let mut batches = vec![];
         for lane in 0..outputs {
             loop {
                 let mut page = empty_page();
-                let status = scheduled_count_parallel_read(fragment, lane, &mut page);
+                let status = scheduled_count_parallel_read(&fragment, lane, &mut page);
                 if status == EOF {
                     break;
                 }
@@ -300,7 +298,7 @@ impl Plan {
                 batches.push(take_page(page));
             }
         }
-        unsafe { scheduled_count_parallel_drop(std::ptr::from_ref(fragment).cast_mut()) };
+        drop(fragment);
         drop(native);
         batches
     }

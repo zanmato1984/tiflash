@@ -489,20 +489,9 @@ std::optional<JoinSpill> joinSpill(
     const auto log = Logger::get(id);
     const auto context = std::make_shared<TiForthSpill::JoinSpillContext>(log);
     exec.registerOperatorSpillContext(context);
-    const SpillConfig config(
-        ctx.getTemporaryPath(),
-        id + "_join",
-        settings.max_cached_data_bytes_in_spiller,
-        settings.max_spilled_rows_per_file,
-        settings.max_spilled_bytes_per_file,
-        ctx.getFileProvider());
-    const TiForthSpill::FileLimits limits{
-        .rows = settings.max_spilled_rows_per_file,
-        .bytes = settings.max_spilled_bytes_per_file,
-    };
     static constexpr size_t page_rows = 8192;
     return JoinSpill{
-        .files = std::make_shared<TiForthSpill::Files>(config, limits, log),
+        .files = TiForthSpill::openFiles(ctx, id + "_join", log),
         .context = context,
         .target_build_bytes = target,
         .max_page_rows = std::min<size_t>(page_rows, settings.max_block_size),

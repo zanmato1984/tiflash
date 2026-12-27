@@ -8,6 +8,7 @@ mod decimal_extrema;
 mod driver;
 mod parallel;
 mod prefix;
+mod spill;
 #[cfg(test)]
 mod value_extrema;
 use super::{
@@ -58,6 +59,7 @@ use tiforth_types::{
 
 use crate::stages::{Stages, Turn};
 use driver::Stage;
+use spill::NativeCountSpill;
 type ResultCode = Result<i32, Error>;
 const FAILED: i32 = 2;
 const EOF: i32 = 3;
@@ -65,6 +67,9 @@ const NEED_INPUT: i32 = 4;
 const CANCELLED: i32 = 5;
 /// The lane waits for the others at the host's barrier.
 const WAITS: i32 = 6;
+/// The lane has a storage job for an I/O thread.
+const READS: i32 = 7;
+const WRITES: i32 = 8;
 
 #[derive(Debug)]
 pub(crate) enum Error {
@@ -464,10 +469,14 @@ fn shape_hash(
 ) -> Result<HashAgg, Error> {
     let shape = HashAggShape {
         route,
-        merge_tasks: if route == HashAggRoute::Resident {
-            merge_lanes
-        } else {
-            NonZeroUsize::MIN
+        merge_tasks: match route {
+            HashAggRoute::Resident | HashAggRoute::Spill => merge_lanes,
+            _ => NonZeroUsize::MIN,
+        },
+        // A lane never waits for the page buffer of another one.
+        spill_writers: match route {
+            HashAggRoute::Spill => input_lanes,
+            _ => NonZeroUsize::MIN,
         },
         ..HashAggShape::resident(input_lanes)
     };
@@ -475,25 +484,47 @@ fn shape_hash(
 }
 
 impl BoundCount {
+    /// With `spill`, a plan of complete groups is one breaker for all lanes that
+    /// may put them into temporary files.
     fn open(
         &self,
         host: FlashCountHost,
         cancelled: unsafe extern "C" fn(*mut c_void) -> bool,
         input_lanes: NonZeroUsize,
         merge_lanes: NonZeroUsize,
+        spill: Option<NativeCountSpill>,
     ) -> Result<(NativeInput, CountOperator, NonZeroUsize), Error> {
         let host = Arc::new(host);
         let check_host = host.clone();
-        let memory = HostMemory::new(host);
+        let memory = HostMemory::new(host.clone());
         let check = move || check_cancelled(&check_host, cancelled);
-        let (operator, outputs) = match &self.plan {
-            BoundCountPlan::Scalar(plan) => {
+        let (operator, outputs) = match (&self.plan, spill) {
+            (
+                BoundCountPlan::Hash(plan, HashAggRoute::Resident | HashAggRoute::Local),
+                Some(spill),
+            ) if self.preaggregate_limit.is_none() => {
+                let bound = shape_hash(plan, HashAggRoute::Spill, input_lanes, merge_lanes)?;
+                let (lanes, spill) = spill.policy(&host, input_lanes, memory.clone());
+                let sink = bound.sink_with_spill_and_task_memory::<Types>(
+                    memory.clone(),
+                    lanes,
+                    spill,
+                    check,
+                )?;
+                (CountOperator::Breaker(sink), bound.output_tasks())
+            }
+            (_, Some(_)) => {
+                return Err(Error::InvalidInput(
+                    "temporary files for an aggregate that never spills",
+                ));
+            }
+            (BoundCountPlan::Scalar(plan), None) => {
                 let bound = plan.with_input_tasks(input_lanes);
                 let outputs = bound.output_tasks();
                 let sink = bound.sink_with_cancel::<Types>(memory.clone(), check)?;
                 (CountOperator::Breaker(sink), outputs)
             }
-            BoundCountPlan::Hash(plan, route) => {
+            (BoundCountPlan::Hash(plan, route), None) => {
                 let bound = shape_hash(plan, *route, input_lanes, merge_lanes)?;
                 match route {
                     HashAggRoute::Resident => {
@@ -872,30 +903,38 @@ impl NativeCountPlan {
         unsafe { self.with_test_plan(|plan| scheduled_count_open(plan, host, cancelled, out)) }
     }
 
+    /// The open fragment and the number of its output lanes.
     unsafe fn test_open_parallel(
         self,
         host: FlashCountHost,
         lanes: usize,
         cancelled: unsafe extern "C" fn(*mut c_void) -> bool,
         barriers: crate::stages::HostBarriers,
-        out: &mut *mut parallel::ParallelFragment,
-        output_count: &mut usize,
-    ) -> i32 {
-        unsafe {
+        spill: Option<NativeCountSpill>,
+    ) -> Result<(Box<parallel::ParallelFragment>, usize), i32> {
+        let spill = std::mem::ManuallyDrop::new(spill);
+        let (mut fragment, mut outputs) = (std::ptr::null_mut(), 0);
+        let status = unsafe {
             self.with_test_plan(|plan| {
                 parallel::scheduled_count_parallel_open(
                     plan,
                     std::ptr::null(),
+                    spill.as_ref().map_or(std::ptr::null(), std::ptr::from_ref),
                     host,
                     lanes,
                     cancelled,
                     barriers,
-                    out,
+                    &mut fragment,
                     &mut 0,
-                    output_count,
+                    &mut outputs,
                 )
             })
+        };
+        assert_eq!(status == 0, !fragment.is_null());
+        if status != 0 {
+            return Err(status);
         }
+        Ok((unsafe { Box::from_raw(fragment) }, outputs))
     }
 }
 
@@ -926,7 +965,7 @@ pub unsafe extern "C" fn scheduled_count_open(
     construct(|| {
         let out = NonNull::new(out).ok_or(Error::InvalidInput("missing fragment destination"))?;
         let (input, operator, _) =
-            plan.open(host, cancelled, NonZeroUsize::MIN, NonZeroUsize::MIN)?;
+            plan.open(host, cancelled, NonZeroUsize::MIN, NonZeroUsize::MIN, None)?;
         let terminals = Arc::new(Terminals::new(1, 1));
         let stage = match operator {
             CountOperator::Breaker(sink) => Stage::new(sink, terminals.clone())?,
@@ -1589,6 +1628,7 @@ mod tests {
                 running,
                 NonZeroUsize::MIN,
                 NonZeroUsize::MIN,
+                None,
             )
             .unwrap();
         let terminals = Arc::new(Terminals::new(1, 1));

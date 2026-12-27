@@ -236,6 +236,7 @@ mod tests {
                 running,
                 NonZeroUsize::MIN,
                 NonZeroUsize::MIN,
+                None,
             )
             .unwrap();
         let CountOperator::Breaker(sink) = operator else {
