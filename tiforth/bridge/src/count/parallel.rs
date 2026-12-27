@@ -1,39 +1,36 @@
-//! Shared state for one blocking aggregate. Each TiFlash input, merge, and
-//! output lane drives the corresponding BP task, and the native Event joins
-//! all merge workers before publishing the sole implicit source.
+//! Shared state for one blocking aggregate. Each TiFlash build lane feeds its
+//! BP task and then takes tasks of the merge. Once all of them are through, the
+//! native Event of the build publishes the sole implicit source, which the
+//! output lanes drive.
 
 use std::ffi::c_void;
 use std::num::NonZeroUsize;
 use std::ptr::NonNull;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
-use broken_pipeline::{PipelineExec, SharedPipeOp, SharedSinkOp, TaskStatus};
+use broken_pipeline::{SharedPipeOp, SharedSinkOp};
 use tiforth_pipeline::types::Batch;
 
-use super::driver::{self, DataTasks};
+use super::driver;
 use super::prefix::NativeCountPrefix;
 use super::{
-    BoundCount, CountOperator, EOF, Error, Fragment, NativeInput, Page, ResultCode, Terminals,
-    Types, arrays, construct, export_page, ffi,
+    BoundCount, CountOperator, EOF, Error, Fragment, NativeInput, Page, ResultCode, Slot,
+    Terminals, Types, WAITS, arrays, construct, export_page, ffi,
 };
 use crate::native_host::FlashCountHost;
+use crate::stages::{HostBarriers, Stages, Turn};
 
 pub struct ParallelFragment {
     input: NativeInput,
     terminals: Arc<Terminals>,
     build: Option<Build>,
-    output: Option<DataTasks>,
-    eof: Box<[Mutex<bool>]>,
+    output: Option<Stages<Types>>,
 }
 
 struct Build {
-    data: DataTasks,
-    compiled: PipelineExec<Types>,
+    stages: Stages<Types>,
     aggregate: SharedSinkOp<Types>,
-    // One driver per lane. The host scheduler never re-enters a lane.
-    sealed: Box<[AtomicBool]>,
-    merged: Box<[AtomicBool]>,
+    outputs: usize,
 }
 
 const _: fn() = || {
@@ -48,36 +45,23 @@ impl ParallelFragment {
         lanes: usize,
         outputs: usize,
         pipes: Vec<SharedPipeOp<Types>>,
+        barriers: HostBarriers,
     ) -> Result<Self, Error> {
         let terminals = Arc::new(Terminals::new(lanes, outputs));
-        let (data, compiled) = driver::compile_build(&aggregate, terminals.clone(), lanes, pipes)?;
-        if driver::frontend(&compiled)?.num_tasks() != outputs {
-            return Err(Error::InvalidState(
-                "COUNT frontend and result lane counts differ",
-            ));
-        }
-        let pending = |count| (0..count).map(|_| AtomicBool::new(false)).collect();
+        let stages = driver::build(&aggregate, terminals.clone(), lanes, pipes, Some(barriers))?;
         Ok(Self {
             input,
             terminals,
             build: Some(Build {
-                data,
-                compiled,
+                stages,
                 aggregate,
-                sealed: pending(lanes),
-                merged: pending(outputs),
+                outputs,
             }),
             output: None,
-            eof: (0..outputs).map(|_| Mutex::new(false)).collect(),
         })
     }
 
-    fn offer(&self, lane: usize, page: Option<NonNull<arrays::Page>>) -> ResultCode {
-        let batch = page.map(|page| self.input.import(page)).transpose()?;
-        self.feed(lane, batch)
-    }
-
-    fn feed(&self, lane: usize, batch: Option<Batch>) -> ResultCode {
+    fn building(&self, lane: usize) -> Result<(&Build, &Mutex<Slot>), Error> {
         let build = self
             .build
             .as_ref()
@@ -87,12 +71,25 @@ impl ParallelFragment {
             .input
             .get(lane)
             .ok_or(Error::InvalidInput("invalid native COUNT build lane"))?;
+        Ok((build, terminal))
+    }
+
+    fn offer(&self, lane: usize, page: Option<NonNull<arrays::Page>>) -> ResultCode {
+        let batch = page.map(|page| self.input.import(page)).transpose()?;
+        self.feed(lane, batch)
+    }
+
+    fn feed(&self, lane: usize, batch: Option<Batch>) -> ResultCode {
+        let (build, terminal) = self.building(lane)?;
         let eof = batch.is_none();
         Fragment::supply_input(terminal, batch)?;
+        if eof {
+            return self.finish(lane);
+        }
         loop {
-            match build.data.step(lane)? {
-                TaskStatus::Continue | TaskStatus::Yield => (),
-                TaskStatus::Blocked(_) if !eof => {
+            match build.stages.step(lane)? {
+                Turn::Ran => (),
+                Turn::Blocked => {
                     let terminal = terminal.lock().unwrap();
                     if terminal.page.is_none() && terminal.wait.is_some() {
                         return Ok(0);
@@ -101,94 +98,66 @@ impl ParallelFragment {
                         "COUNT build parked outside native input",
                     ));
                 }
-                TaskStatus::Finished if eof => {
-                    build.sealed[lane].store(true, Ordering::Release);
-                    return Ok(0);
-                }
-                TaskStatus::Cancelled => return Err(Error::Cancelled),
+                Turn::Cancelled => return Err(Error::Cancelled),
                 _ => return Err(Error::InvalidState("unexpected COUNT build boundary")),
             }
         }
     }
 
-    fn merge(&self, partition: usize) -> ResultCode {
-        let build = self
-            .build
-            .as_ref()
-            .ok_or(Error::InvalidState("COUNT build already closed"))?;
-        if build
-            .sealed
-            .iter()
-            .any(|lane| !lane.load(Ordering::Acquire))
-        {
-            return Err(Error::InvalidState(
-                "COUNT frontend before all build lanes ended",
-            ));
+    /// Run the lane from the end of its input through the merge, or until it
+    /// waits for the others.
+    fn finish(&self, lane: usize) -> ResultCode {
+        let (build, terminal) = self.building(lane)?;
+        if !terminal.lock().unwrap().eof {
+            return Err(Error::InvalidState("COUNT merge before the input ended"));
         }
-        let merged = build
-            .merged
-            .get(partition)
-            .ok_or(Error::InvalidInput("invalid native COUNT merge partition"))?;
-        driver::merge_partition(driver::frontend(&build.compiled)?, partition)?;
-        merged.store(true, Ordering::Release);
-        Ok(0)
+        loop {
+            match build.stages.step(lane)? {
+                Turn::Ran => (),
+                Turn::Waits => return Ok(WAITS),
+                Turn::Finished => return Ok(0),
+                Turn::Cancelled => return Err(Error::Cancelled),
+                Turn::Blocked => return Err(Error::InvalidState("COUNT merge parked")),
+            }
+        }
     }
 
     fn publish(&mut self) -> ResultCode {
-        let build = self
-            .build
-            .as_ref()
-            .ok_or(Error::InvalidState("COUNT build already closed"))?;
-        if build
-            .merged
-            .iter()
-            .any(|partition| !partition.load(Ordering::Acquire))
-        {
-            return Err(Error::InvalidState(
-                "COUNT publish before all merge partitions ended",
-            ));
+        if !(self.build.as_ref()).is_some_and(|build| build.stages.is_finished()) {
+            return Err(Error::InvalidState("COUNT publish outside the merge's end"));
         }
-        // The native merge event grants unique access here. Only the BP
-        // implicit source survives the handoff. A failed handoff also
-        // drops the joined build and merge tasks.
+        // The native event of the build grants unique access here. Only the BP
+        // implicit source survives the handoff. A failed handoff also drops
+        // the joined build and merge tasks.
         let build = self.build.take().expect("validated COUNT build");
-        driver::publish(driver::frontend(&build.compiled)?)?;
-        self.output = Some(driver::compile_read(
+        self.output = Some(driver::read(
             &build.aggregate,
             self.terminals.clone(),
-            self.eof.len(),
+            build.outputs,
         )?);
         Ok(0)
     }
 
     fn read(&self, lane: usize, page: &mut Page) -> ResultCode {
-        let data = self
+        let stages = self
             .output
             .as_ref()
             .ok_or(Error::InvalidState("COUNT output before publish"))?;
-        let mut done = self
-            .eof
+        let terminal = self
+            .terminals
+            .output
             .get(lane)
-            .ok_or(Error::InvalidInput("invalid native COUNT output lane"))?
-            .lock()
-            .unwrap();
-        if *done {
-            return Ok(EOF);
-        }
-        let terminal = &self.terminals.output[lane];
+            .ok_or(Error::InvalidInput("invalid native COUNT output lane"))?;
         let wait = terminal.lock().unwrap().wait.take();
         if let Some(wait) = wait {
             wait.resume();
         }
         loop {
-            match data.step(lane)? {
-                TaskStatus::Continue | TaskStatus::Yield => (),
-                TaskStatus::Cancelled => return Err(Error::Cancelled),
-                TaskStatus::Finished => {
-                    *done = true;
-                    return Ok(EOF);
-                }
-                TaskStatus::Blocked(_) => {
+            match stages.step(lane)? {
+                Turn::Ran => (),
+                Turn::Cancelled => return Err(Error::Cancelled),
+                Turn::Finished => return Ok(EOF),
+                Turn::Blocked => {
                     let (batch, eof_after) = {
                         let mut terminal = terminal.lock().unwrap();
                         let batch = terminal
@@ -200,29 +169,30 @@ impl ParallelFragment {
                     export_page(page, batch, eof_after, &self.input)?;
                     return Ok(0);
                 }
+                Turn::Waits => return Err(Error::InvalidState("COUNT output lanes wait")),
             }
         }
     }
 }
 
-/// Open a previously bound plan at the actual native lane count.
+/// Open a previously bound plan at the actual native lane count. `stage_count`
+/// tells the host how many stages its barriers see, before a lane runs.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn scheduled_count_parallel_open(
     plan: &BoundCount,
     prefix: *const NativeCountPrefix,
     host: FlashCountHost,
     lanes: usize,
-    partitions: usize,
     cancelled: unsafe extern "C" fn(*mut c_void) -> bool,
+    barriers: HostBarriers,
     out: &mut *mut ParallelFragment,
+    stage_count: &mut usize,
     output_count: &mut usize,
 ) -> i32 {
     construct(|| {
         let lanes = NonZeroUsize::new(lanes)
             .ok_or(Error::InvalidInput("COUNT requires a native build lane"))?;
-        let partitions = NonZeroUsize::new(partitions.min(lanes.get()))
-            .ok_or(Error::InvalidInput("COUNT requires a merge partition"))?;
-        let (mut input, aggregate, outputs) = plan.open(host, cancelled, lanes, partitions)?;
+        let (mut input, aggregate, outputs) = plan.open(host, cancelled, lanes, lanes)?;
         let CountOperator::Breaker(aggregate) = aggregate else {
             return Err(Error::InvalidState("COUNT requires a blocking sink"));
         };
@@ -230,15 +200,27 @@ pub unsafe extern "C" fn scheduled_count_parallel_open(
             Some(prefix) => unsafe { prefix.compile(&mut input, lanes.get())? },
             None => Vec::new(),
         };
-        let fragment = ParallelFragment::new(input, aggregate, lanes.get(), outputs.get(), pipes)?;
+        let fragment = ParallelFragment::new(
+            input,
+            aggregate,
+            lanes.get(),
+            outputs.get(),
+            pipes,
+            barriers,
+        )?;
+        *stage_count = fragment
+            .build
+            .as_ref()
+            .map_or(0, |build| build.stages.len());
         *out = Box::into_raw(Box::new(fragment));
         *output_count = outputs.get();
         Ok(0)
     })
 }
 
-/// A null page denotes EOF on this lane. The host keeps at most one call per
-/// lane in flight, and transfers the owner of each non-null page.
+/// A null page denotes EOF on this lane, which goes on to the merge. The host
+/// keeps at most one call per lane in flight, and transfers the owner of each
+/// non-null page.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn scheduled_count_parallel_offer(
     fragment: &ParallelFragment,
@@ -248,16 +230,14 @@ pub unsafe extern "C" fn scheduled_count_parallel_offer(
     ffi(|| fragment.offer(lane, NonNull::new(page.cast_mut())))
 }
 
+/// Run a lane on after `WAITS`, once its barrier has opened.
 #[unsafe(no_mangle)]
-pub extern "C" fn scheduled_count_parallel_merge(
-    fragment: &ParallelFragment,
-    partition: usize,
-) -> i32 {
-    ffi(|| fragment.merge(partition))
+pub extern "C" fn scheduled_count_parallel_finish(fragment: &ParallelFragment, lane: usize) -> i32 {
+    ffi(|| fragment.finish(lane))
 }
 
-/// Called once by the native completion event after it joins all build and
-/// merge tasks, before the result lanes can borrow the fragment.
+/// Called once by the native completion event after it joins all build lanes,
+/// before the result lanes can borrow the fragment.
 #[unsafe(no_mangle)]
 pub extern "C" fn scheduled_count_parallel_publish(fragment: &mut ParallelFragment) -> i32 {
     ffi(|| fragment.publish())
@@ -276,6 +256,18 @@ pub extern "C" fn scheduled_count_parallel_read(
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn scheduled_count_parallel_drop(fragment: *mut ParallelFragment) {
     unsafe { drop(Box::from_raw(fragment)) };
+}
+
+/// End the input of all lanes, one after another, and run the merge.
+#[cfg(test)]
+pub(super) fn end_build(fragment: &ParallelFragment, lanes: usize) {
+    for lane in 0..lanes {
+        let status = unsafe { scheduled_count_parallel_offer(fragment, lane, std::ptr::null()) };
+        assert!(matches!(status, 0 | WAITS), "{:?}", crate::failure::take());
+    }
+    for lane in 0..lanes {
+        assert_eq!(scheduled_count_parallel_finish(fragment, lane), 0);
+    }
 }
 
 #[cfg(test)]
@@ -301,6 +293,7 @@ mod tests {
     use super::*;
     use crate::count::OutputPage;
     use crate::failure::tests::assert_failed;
+    use crate::stages::testing::Threads;
 
     fn evaluate(keyed: bool, lanes: &[&[i64]]) -> Vec<RecordBatch> {
         let memory = HostMemory::new(Arc::new(SystemAllocator));
@@ -376,10 +369,19 @@ mod tests {
             .unwrap();
             (bound.sink(memory).unwrap(), 1)
         };
-        let mut fragment =
-            ParallelFragment::new(input, sink, inputs.get(), outputs, Vec::new()).unwrap();
+        let threads = Threads::default();
+        let mut fragment = ParallelFragment::new(
+            input,
+            sink,
+            inputs.get(),
+            outputs,
+            Vec::new(),
+            threads.barriers(),
+        )
+        .unwrap();
         let build_sink = Arc::downgrade(&fragment.build.as_ref().unwrap().aggregate);
-        assert!(fragment.merge(0).is_err());
+        assert!(fragment.finish(0).is_err());
+        assert!(fragment.publish().is_err());
         thread::scope(|scope| {
             for (lane, keys) in lanes.iter().enumerate() {
                 let fragment = &fragment;
@@ -398,15 +400,12 @@ mod tests {
                             0
                         );
                     }
-                    assert_eq!(fragment.feed(lane, None).unwrap(), 0);
+                    let mut status = fragment.feed(lane, None).unwrap();
+                    while status == WAITS {
+                        status = fragment.finish(lane).unwrap();
+                    }
+                    assert_eq!(status, 0);
                 });
-            }
-        });
-        assert!(fragment.publish().is_err());
-        thread::scope(|scope| {
-            for partition in 0..outputs {
-                let fragment = &fragment;
-                scope.spawn(move || assert_eq!(fragment.merge(partition).unwrap(), 0));
             }
         });
         assert_eq!(fragment.publish().unwrap(), 0);
@@ -476,8 +475,8 @@ mod tests {
             .test_open_parallel(
                 FlashCountHost::refusing(),
                 0,
-                1,
                 running,
+                HostBarriers::for_one_thread(),
                 &mut fragment,
                 &mut outputs,
             )
