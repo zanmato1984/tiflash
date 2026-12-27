@@ -1126,6 +1126,14 @@ std::optional<PreparedCount::Prefix> preparePrefix(
 }
 } // namespace
 
+// Only the server's driver runs the expressions in front of an aggregate as its
+// input. The classic one opens the aggregate alone, so they keep their own stage.
+#ifdef TIFORTH_SERVER_ADAPTER
+constexpr bool folds_input = true;
+#else
+constexpr bool folds_input = false;
+#endif
+
 std::shared_ptr<const PreparedCount> prepareAggregate(
     const Context & ctx,
     const String & executor_id,
@@ -1180,7 +1188,8 @@ std::shared_ptr<const PreparedCount> prepareAggregate(
         failBridge(Audit{}, status, "binding", takeBindingFailure(status));
     if (execution == CountExecution::Breaker && !classic)
     {
-        plan->prefix = preparePrefix(plan->bound.get(), *plan->descriptor, child, before_aggregate);
+        if (folds_input)
+            plan->prefix = preparePrefix(plan->bound.get(), *plan->descriptor, child, before_aggregate);
         if (plan->prefix)
             TiForthBound::recordFoldedInput(ctx, executor_id, plan->prefix->expressions.members);
         else
@@ -1391,6 +1400,7 @@ bool installBuild(
     else
 #endif
     {
+        require(!prepared->prefix, "this driver does not run the expressions in front of an aggregate");
         const auto & tracker = exec.getMemoryTracker();
         auto origin = std::make_unique<Origin>(tracker, run->audit, exec, run->retain_page != 0);
         CountFragment * started = nullptr;
