@@ -457,7 +457,9 @@ try
         SCOPE_EXIT({ FailPointHelper::disableFailPoint(FailPoints::random_marked_for_auto_spill); });
         for (const size_t lanes : {1, 10})
             ASSERT_COLUMNS_EQ_UR(off.result(), runSpilling(plan, kept, lanes, 7).result());
-        // They did go to a file.
+        // They do go to a file.
+        FailPointHelper::disableFailPoint(FailPoints::random_marked_for_auto_spill);
+        FailPointHelper::enableRandomFailPoint(FailPoints::random_marked_for_auto_spill, 1);
         if (!kind.keyless)
             EXPECT_NE(failure(plan).find(FailPoints::exception_during_spill), String::npos);
     }
