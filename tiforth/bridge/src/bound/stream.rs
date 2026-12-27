@@ -2,8 +2,9 @@
 //! Each task owns the offered block and its native callbacks.
 use super::{
     Failure, arrays,
-    columns::{self, Composition, HostField},
+    columns::{self, ColumnSource, Composition, HostField, Placed},
     expand::Levels,
+    join::Join,
     memory::FlashMemory,
     plan::Plan,
 };
@@ -11,16 +12,17 @@ use crate::boundary::Boundary;
 #[cfg(test)]
 use crate::host_rows::testing;
 use crate::host_rows::{PageRows, Rows, Sources};
-use arrow_schema::{ArrowError, Field, FieldRef, Schema, SchemaRef};
+use crate::stages::{HostBarriers, Stages, Turn};
+use arrow_schema::{ArrowError, DataType, Field, FieldRef, Schema, SchemaRef};
 use broken_pipeline::{
-    OpOutput, PipeOperator, Pipeline, PipelineChannel, PipelineTypes, SharedPipeOp, SinkOperator,
-    SourceOperator, Task, TaskContext, TaskStatus, compile,
+    OpOutput, PipeOperator, Pipeline, PipelineChannel, PipelineTypes, SharedPipeOp, SharedSinkOp,
+    SharedSourceOp, SinkOperator, SourceOperator, TaskContext, TaskGroup, compile,
 };
 use std::{
     cell::RefCell,
     ffi::c_void,
     sync::{
-        Arc, Mutex,
+        Arc, Mutex, OnceLock,
         atomic::{AtomicBool, AtomicPtr, Ordering},
     },
     time::Instant,
@@ -41,7 +43,7 @@ use tiforth_operator::{
     selection::{SelectionPipe, SelectionPlan},
 };
 use tiforth_types::{
-    DeferredError, HostPage, LogicalSchema, RecordBatchLayout, SqlKind,
+    DeferredError, HostPage, LogicalField, LogicalSchema, RecordBatchLayout, SqlKind,
     statement::RenderedCondition,
 };
 
@@ -58,15 +60,10 @@ pub struct PipeCall {
 }
 impl PipeCall {
     fn new<E>(member: usize, since: Instant, out: &Result<OpOutput<Batch>, E>) -> Self {
-        let rows = match out {
-            Ok(OpOutput::PipeEven(batch) | OpOutput::SourcePipeHasMore(batch)) => {
-                batch.rows().len(batch.page().num_rows())
-            }
-            _ => 0,
-        };
+        let batch = out.as_ref().ok().and_then(handed_on);
         Self {
             member,
-            rows,
+            rows: batch.map_or(0, Batch::len),
             nanoseconds: since.elapsed().as_nanos() as u64,
         }
     }
@@ -118,6 +115,20 @@ impl Sink {
         pipe: ignore_pipe,
         condition: ignore_condition,
     };
+
+    pub(super) fn new(
+        state: *mut c_void,
+        write: Write,
+        pipe: unsafe extern "C" fn(*mut c_void, PipeCall),
+        condition: unsafe extern "C" fn(*mut c_void, bool, u16, *const u8, *const u8, usize),
+    ) -> Self {
+        Self {
+            state,
+            write,
+            pipe,
+            condition,
+        }
+    }
 }
 /// The text the client reads for a report.
 pub(crate) fn display(condition: RenderedCondition<'_>) -> Result<Vec<u8>, KernelError> {
@@ -161,11 +172,10 @@ struct Lane {
     boundary: AtomicPtr<Boundary>,
     /// The host has no further block for this lane.
     ended: AtomicBool,
-    /// The lane has no more rows of the offered block.
-    done: AtomicBool,
     /// The host received a page during this call.
     written: AtomicBool,
-    /// The last call left pages behind, which the host takes one by one.
+    /// The host resumes the lane before it offers another block: the last call
+    /// left pages behind, which it takes one by one, or waits for other lanes.
     more: AtomicBool,
     /// The pipes BP still has to resume for this lane, upstream first. BP
     /// resumes the last one next.
@@ -191,7 +201,6 @@ impl From<HostLane> for Lane {
             offered: Mutex::default(),
             boundary: AtomicPtr::default(),
             ended: AtomicBool::new(false),
-            done: AtomicBool::new(false),
             written: AtomicBool::new(false),
             more: AtomicBool::new(false),
             pending: Mutex::default(),
@@ -210,19 +219,59 @@ struct ActiveLane<'a> {
     previous: Option<Arc<Lane>>,
 }
 
+impl Lane {
+    /// Whether the lane has no more rows of the offered block.
+    ///
+    /// Rows handed on ahead of a row's error are the last page of their block:
+    /// the host emits them, and the next push raises the error (#187). Failing
+    /// this call would discard the page the sink already wrote; a call that
+    /// wrote none goes on (`Run::advance`). Any other pending pipe still has
+    /// rows to deliver from the same native block.
+    fn is_done(&self) -> bool {
+        let pending = self.pending.lock().unwrap();
+        self.offered.lock().unwrap().is_none()
+            && pending.last().is_none_or(|pipe| pipe.raises.is_some())
+    }
+
+    /// Run `call` with the memory and the diagnostics of this lane.
+    fn enter<T>(self: &Arc<Self>, call: impl FnOnce() -> T) -> T {
+        ACTIVE_LANE.with(|slot| {
+            let _active = ActiveLane {
+                slot,
+                previous: slot.replace(Some(self.clone())),
+            };
+            call()
+        })
+    }
+}
+
 impl Drop for ActiveLane<'_> {
     fn drop(&mut self) {
         self.slot.replace(self.previous.take());
     }
 }
 
+/// The configuration of a program that evaluates under `statement` and reports
+/// to the lane that runs it.
+pub(super) fn lane_config(statement: &Arc<StatementContext>) -> ExpressionConfig {
+    ExpressionConfig::default()
+        .context(statement.clone())
+        .diagnostics(|_, level, condition| {
+            let sink = ACTIVE_LANE
+                .with(|slot| slot.borrow().as_ref().map(|lane| lane.sink))
+                .ok_or(KernelError::DiagnosticSink)?;
+            sink.report(level, condition)
+        })
+}
+
+/// The memory of the lane that allocates.
 #[derive(Default)]
-struct LaneMemory {
+pub(super) struct LaneMemory {
     allocated_without_lane: AtomicBool,
 }
 
 impl LaneMemory {
-    fn check_protocol(&self) -> Result<(), Failure> {
+    pub(super) fn check_protocol(&self) -> Result<(), Failure> {
         if self.allocated_without_lane.load(Ordering::Relaxed) {
             return Err(Failure::protocol(
                 "TiFlash expression allocation without an active lane",
@@ -252,8 +301,31 @@ impl HostAllocator for LaneMemory {
     }
 }
 
+/// The lanes of a run, and the source of its pipes: the blocks the host offers.
+struct Lanes(Box<[Arc<Lane>]>);
+
+impl Lanes {
+    fn lane(&self, task: usize) -> Result<&Arc<Lane>, ArrowError> {
+        (self.0.get(task)).ok_or_else(|| invalid(format!("invalid TiFlash expression task {task}")))
+    }
+}
+
+impl SourceOperator<TiForthTypes> for Lanes {
+    fn name(&self) -> &str {
+        "TiFlash native block"
+    }
+    fn source(&self, _: &Ctx, task: usize) -> Step {
+        match self.lane(task)?.offered.lock().unwrap().take() {
+            Some(Some(b)) => Ok(OpOutput::SourcePipeHasMore(b)),
+            Some(None) => Ok(OpOutput::Finished(None)),
+            None => Err(invalid("BP read beyond its single native offer")),
+        }
+    }
+}
+
+/// The host, which receives the pages of the last pipe.
 struct End {
-    lanes: Box<[Arc<Lane>]>,
+    lanes: Arc<Lanes>,
     /// The columns of the last page that the host receives.
     exports: Box<[usize]>,
     /// The host's NOT NULL declaration of each. Every emitted block passes
@@ -269,33 +341,12 @@ struct End {
     /// (`arrays::narrow_output_decimals`).
     memory: HostMemory,
 }
-impl End {
-    fn lane(&self, task: usize) -> Result<&Lane, ArrowError> {
-        self.lanes
-            .get(task)
-            .map(Arc::as_ref)
-            .ok_or_else(|| invalid(format!("invalid TiFlash expression task {task}")))
-    }
-}
-
-impl SourceOperator<TiForthTypes> for End {
-    fn name(&self) -> &str {
-        "TiFlash native block"
-    }
-    fn source(&self, _: &Ctx, task: usize) -> Step {
-        match self.lane(task)?.offered.lock().unwrap().take() {
-            Some(Some(b)) => Ok(OpOutput::SourcePipeHasMore(b)),
-            Some(None) => Ok(OpOutput::Finished(None)),
-            None => Err(invalid("BP read beyond its single native offer")),
-        }
-    }
-}
 impl SinkOperator<TiForthTypes> for End {
     fn name(&self) -> &str {
         "TiFlash result block"
     }
     fn sink(&self, _: &Ctx, task: usize, b: Option<Batch>) -> Step {
-        let lane = self.lane(task)?;
+        let lane = self.lanes.lane(task)?;
         let b = b.ok_or_else(|| invalid("unexpected sink resumption"))?;
         // An empty page delivers nothing to the host. An operator hands one
         // on to carry a row's error that no row precedes (#187, #270).
@@ -348,16 +399,17 @@ impl SinkOperator<TiForthTypes> for End {
         Ok(OpOutput::PipeSinkNeedsMore)
     }
 }
-struct Pipe {
-    end: Arc<End>,
+/// The place of an operator in a fragment.
+#[derive(Clone)]
+struct Place {
+    lanes: Arc<Lanes>,
     index: usize,
-    inner: SharedPipeOp<TiForthTypes>,
     /// The next pipe receives an output's deferred error with its rows.
     /// Otherwise that error fails the block here.
     forwards_errors: bool,
 }
 
-impl Pipe {
+impl Place {
     /// Report a call that began at `since`, and raise the error its output
     /// carries unless the next pipe takes it.
     fn finish(&self, lane: &Lane, since: Instant, out: Step) -> Step {
@@ -370,11 +422,56 @@ impl Pipe {
     }
 }
 
-fn deferred_error(out: &OpOutput<Batch>) -> Option<&DeferredError> {
+struct Pipe {
+    place: Place,
+    inner: SharedPipeOp<TiForthTypes>,
+    limits: Limits,
+}
+
+/// The rows that a pipe hands on when all lanes have ended its input: those of
+/// a join's build input that no lane found a partner for.
+struct Remainder {
+    place: Place,
+    inner: SharedSourceOp<TiForthTypes>,
+    limits: Limits,
+}
+
+impl SourceOperator<TiForthTypes> for Remainder {
+    fn name(&self) -> &str {
+        self.inner.name()
+    }
+
+    fn frontend(&self) -> Vec<TaskGroup<TiForthTypes>> {
+        self.inner.frontend()
+    }
+
+    fn backend(&self) -> Option<TaskGroup<TiForthTypes>> {
+        self.inner.backend()
+    }
+
+    fn source(&self, ctx: &Ctx, tid: usize) -> Step {
+        // A LIMIT above takes no more of them.
+        if self.limits.last_satisfied() > Some(self.place.index) {
+            return Ok(OpOutput::Finished(None));
+        }
+        let lane = self.place.lanes.lane(tid)?;
+        let since = Instant::now();
+        self.place.finish(lane, since, self.inner.source(ctx, tid))
+    }
+}
+
+/// The page that a step of an operator handed on.
+fn handed_on(out: &OpOutput<Batch>) -> Option<&Batch> {
     match out {
-        OpOutput::PipeEven(batch) | OpOutput::SourcePipeHasMore(batch) => batch.deferred_error(),
+        OpOutput::PipeEven(batch)
+        | OpOutput::SourcePipeHasMore(batch)
+        | OpOutput::Finished(Some(batch)) => Some(batch),
         _ => None,
     }
+}
+
+fn deferred_error(out: &OpOutput<Batch>) -> Option<&DeferredError> {
+    handed_on(out).and_then(Batch::deferred_error)
 }
 
 impl PipeOperator<TiForthTypes> for Pipe {
@@ -387,13 +484,22 @@ impl PipeOperator<TiForthTypes> for Pipe {
     }
 
     fn drain(&self, ctx: &Ctx, tid: usize) -> Step {
-        let lane = self.end.lane(tid)?;
+        let lane = self.place.lanes.lane(tid)?;
         let since = Instant::now();
-        self.finish(lane, since, self.inner.drain(ctx, tid))
+        self.place.finish(lane, since, self.inner.drain(ctx, tid))
+    }
+
+    fn implicit_source(&self) -> Option<SharedSourceOp<TiForthTypes>> {
+        let inner = self.inner.implicit_source()?;
+        Some(Arc::new(Remainder {
+            place: self.place.clone(),
+            inner,
+            limits: self.limits.clone(),
+        }))
     }
 
     fn pipe(&self, ctx: &Ctx, tid: usize, input: Option<Batch>) -> Step {
-        let lane = self.end.lane(tid)?;
+        let lane = self.place.lanes.lane(tid)?;
         let since = Instant::now();
         let input_error = match &input {
             Some(batch) => batch.deferred_error().cloned(),
@@ -404,31 +510,19 @@ impl PipeOperator<TiForthTypes> for Pipe {
                     .input_error
             }
         };
-        let out = self.finish(lane, since, self.inner.pipe(ctx, tid, input))?;
-        let mut pending = lane.pending.lock().unwrap();
+        let out = (self.place).finish(lane, since, self.inner.pipe(ctx, tid, input))?;
         if matches!(out, OpOutput::SourcePipeHasMore(_)) {
             // An operator that fails on an earlier row settles its input's
             // error. Until then the output forwards that error.
             let raises = deferred_error(&out)
                 .filter(|_| input_error.as_ref().is_none_or(DeferredError::is_settled))
                 .cloned();
-            pending.push(Pending {
-                pipe: self.index,
+            lane.pending.lock().unwrap().push(Pending {
+                pipe: self.place.index,
                 input_error,
                 raises,
             });
         }
-        // Rows handed on ahead of a row's error are the last page of their
-        // block: the host emits them, and the next push raises the error
-        // (#187). Failing this call would discard the page the sink already
-        // wrote; a call that wrote none goes on (`Run::advance`). Any other
-        // pending pipe still has rows to deliver from the same native block.
-        lane.done.store(
-            lane.offered.lock().unwrap().is_none()
-                && pending.last().is_none_or(|pipe| pipe.raises.is_some()),
-            Ordering::Relaxed,
-        );
-        drop(pending);
         Ok(out)
     }
 }
@@ -437,8 +531,11 @@ enum Operator {
     Projection,
 }
 
+/// `flagged` are the pages it reads if it keeps every row and appends whether
+/// the row passed.
 fn selection_pipe<T>(
     selection: Arc<SelectionPlan>,
+    flagged: Option<Schema>,
     memory: HostMemory,
     config: ExpressionConfig,
     lanes: usize,
@@ -447,9 +544,12 @@ where
     T: PipelineTypes<Batch = Batch>,
     T::Error: From<ArrowError>,
 {
-    let pipe = SelectionPipe::from_bound(selection, memory, lanes)
+    let mut pipe = SelectionPipe::from_bound(selection, memory, lanes)
         .with_config(config)
         .map_err(Failure::transport)?;
+    if let Some(input) = flagged {
+        pipe = pipe.with_flag_column(&input);
+    }
     Ok(Arc::new(pipe))
 }
 
@@ -468,7 +568,8 @@ where
     let program = || -> Result<SharedPipeOp<T>, Failure> {
         match &plan.prepared.operator {
             Operator::Selection(selection) => {
-                selection_pipe(selection.clone(), memory.clone(), config, lanes)
+                let flagged = (planned.flags).then(|| plan.prepared.pages()).transpose()?;
+                selection_pipe(selection.clone(), flagged, memory.clone(), config, lanes)
             }
             Operator::Projection => {
                 let memory = memory.clone();
@@ -497,23 +598,55 @@ impl Prepared {
         matches!(self.operator, Operator::Selection(_))
     }
 
+    pub(super) fn statement(&self) -> &Arc<StatementContext> {
+        &self.statement
+    }
+
     /// The types and layouts of the columns the program reads.
     pub(super) fn input(&self) -> &RecordBatchLayout {
         &self.input
     }
 
+    /// The pages the program reads. Any column can have a NULL, whatever the
+    /// program declares.
+    fn pages(&self) -> Result<Schema, Failure> {
+        let input = self.input.schema().map_err(Failure::transport)?;
+        let field = |(index, field): (usize, &LogicalField<'_>)| {
+            let stored = input.layout(index).arrow_data_type(field.sql_type);
+            Ok(Field::new(field.name, stored?, true))
+        };
+        let fields = input.fields().iter().enumerate().map(field);
+        let fields = fields.collect::<tiforth_types::Result<Vec<_>>>();
+        Ok(Schema::new(fields.map_err(Failure::transport)?))
+    }
+
     /// The declarations of the columns the program reads.
     pub(super) fn host_fields(&self) -> impl ExactSizeIterator<Item = HostField> + '_ {
-        self.schema
-            .fields()
-            .iter()
-            .zip(&self.fsp)
-            .map(|(field, &fsp)| HostField {
-                field: field.clone(),
-                fsp,
-            })
+        host_fields(&self.schema, &self.fsp)
     }
 }
+
+/// How a page of `schema` declares the columns of the host.
+pub(super) fn host_fields<'a>(
+    schema: &'a Schema,
+    fsp: &'a [u8],
+) -> impl ExactSizeIterator<Item = HostField> + 'a {
+    let field = |(field, &fsp): (&'a FieldRef, &u8)| HostField {
+        field: field.clone(),
+        fsp,
+    };
+    schema.fields().iter().zip(fsp).map(field)
+}
+
+/// The fractional digits that TiFlash's values of each column have.
+pub(super) fn fsp(fields: &[LogicalField<'_>]) -> Vec<u8> {
+    let digits = |field: &LogicalField<'_>| match field.sql_type.kind {
+        SqlKind::DateTime { fsp } => fsp,
+        _ => 0,
+    };
+    fields.iter().map(digits).collect()
+}
+
 /// Bind the plan. BP compiles its task graph once when the host opens it.
 pub(super) fn prepare(
     input: LogicalSchema<'_>,
@@ -533,13 +666,7 @@ pub(super) fn prepare(
             })
             .collect::<Result<Vec<_>, Failure>>()?,
     ));
-    let fsp = fields
-        .iter()
-        .map(|f| match f.sql_type.kind {
-            SqlKind::DateTime { fsp } => fsp,
-            _ => 0,
-        })
-        .collect();
+    let fsp = fsp(fields);
     let statement = Arc::new(StatementContext::try_from(settings).map_err(Failure::transport)?);
     let operator = selection.map_or(Operator::Projection, Operator::Selection);
     Ok(Prepared {
@@ -550,30 +677,6 @@ pub(super) fn prepare(
         operator,
     })
 }
-fn stage(
-    input: &Arc<End>,
-    pipes: Vec<SharedPipeOp<TiForthTypes>>,
-) -> Result<Task<TiForthTypes>, Failure> {
-    let compiled = compile(
-        &Pipeline::new(
-            "TiFlash host expression fragment",
-            vec![PipelineChannel::new(input.clone(), pipes)],
-            input.clone(),
-        ),
-        input.lanes.len(),
-    )
-    .map_err(Failure::transport)?;
-    let [stage] = compiled.pipelinexes() else {
-        return Err(Failure::transport("expected streaming expression stage"));
-    };
-    let tasks = stage.pipe_exec().task_group();
-    if tasks.num_tasks() != input.lanes.len() {
-        return Err(Failure::transport_text(
-            "unexpected TiFlash expression task count".into(),
-        ));
-    }
-    Ok(tasks.task().clone())
-}
 #[repr(i32)]
 #[derive(Debug, PartialEq, Eq)]
 pub(super) enum PushStatus {
@@ -582,31 +685,70 @@ pub(super) enum PushStatus {
     Cancelled = 2,
     /// The host received a page, and resumes the lane for the next one.
     More = 3,
+    /// The host's barrier has the lane, and the host resumes it from there.
+    Waiting = 4,
 }
 
 /// A LIMIT and its position in the fragment, counted from the source.
 struct PlacedLimit(usize, Arc<Limit>);
 
-/// The columns a fragment takes from the host and hands back, and those that
+#[derive(Clone)]
+struct Limits(Arc<[PlacedLimit]>);
+
+impl Limits {
+    /// The position of the last one that has all its rows, on whichever lane.
+    fn last_satisfied(&self) -> Option<usize> {
+        let mut limits = self.0.iter().rev();
+        limits
+            .find(|PlacedLimit(_, limit)| limit.remaining_input() == 0)
+            .map(|&PlacedLimit(pipe, _)| pipe)
+    }
+}
+
+/// The columns a fragment takes from the host and hands on, and those that
 /// stay there.
 struct Exchange {
     schema: SchemaRef,
     fsp: Vec<u8>,
-    /// The columns of the last page that the host receives, and whether it
-    /// declares each nullable.
+    /// Those that stay, of the blocks the host offers.
+    offered: Sources,
+    /// The columns of the last page that its receiver takes, and whether the
+    /// host declares each nullable.
     exports: Box<[usize]>,
     nullable: Vec<bool>,
-    sources: Sources,
+    /// Those that stay, of the last page.
+    named: Sources,
+}
+
+/// A pipe of a run.
+enum Link {
+    Pipe(SharedPipeOp<TiForthTypes>),
+    /// The probe of a join. Its table is ready when a lane first runs, but
+    /// TiFlash can start this run ahead of the one that builds it.
+    Probe(Arc<Join>),
+}
+
+/// What BP compiles when all of it is there.
+struct Chain {
+    links: Vec<Link>,
+    sink: SharedSinkOp<TiForthTypes>,
 }
 
 pub struct Run {
-    task: Task<TiForthTypes>,
-    context: Ctx,
-    input: Arc<End>,
-    limits: Vec<PlacedLimit>,
+    lanes: Arc<Lanes>,
+    chain: Mutex<Option<Chain>>,
+    stages: OnceLock<Stages<TiForthTypes>>,
+    /// No less than the number of stages.
+    most_stages: usize,
+    barriers: Option<HostBarriers>,
+    /// The host has left a lane, so none of them has anything to do.
+    stopped: AtomicBool,
+    limits: Limits,
+    probed: Vec<Arc<Join>>,
     schema: SchemaRef,
-    memory: HostMemory,
     fsp: Vec<u8>,
+    sources: Sources,
+    memory: HostMemory,
 }
 const _: fn() = || {
     fn shared<T: Send + Sync>() {}
@@ -621,6 +763,8 @@ pub(super) struct PlannedPipe<'a> {
     pub inputs: &'a [usize],
     /// The page columns a Projection keeps, ahead of its results.
     pub carried: &'a [usize],
+    /// A Filter that keeps every row and appends whether it passed.
+    pub flags: bool,
 }
 
 impl<'a> PlannedPipe<'a> {
@@ -628,33 +772,63 @@ impl<'a> PlannedPipe<'a> {
     #[cfg(test)]
     pub(super) fn over_whole_page(plan: &'a Plan) -> Self {
         const SLOTS: &[usize] = &[0, 1, 2, 3, 4, 5, 6, 7];
+        Self::new(plan, &SLOTS[..plan.prepared.host_fields().len()], &[])
+    }
+
+    #[cfg(test)]
+    pub(super) fn new(plan: &'a Plan, inputs: &'a [usize], carried: &'a [usize]) -> Self {
         Self {
             plan,
             budget: None,
-            inputs: &SLOTS[..plan.prepared.host_fields().len()],
-            carried: &[],
+            inputs,
+            carried,
+            flags: false,
         }
     }
 
-    /// The columns of the page handed on for a page of `width` columns.
-    fn width_after(&self, width: usize) -> usize {
+    /// The columns of the page handed on for the columns `page`. `flag` stands
+    /// for the one that says which rows passed.
+    fn after<T: Clone>(
+        &self,
+        page: &[T],
+        flag: T,
+        results: impl IntoIterator<Item = T>,
+    ) -> Result<Vec<T>, Failure> {
         if self.plan.prepared.filters() {
-            width
-        } else {
-            self.carried.len() + self.plan.outputs.len()
+            let flag = self.flags.then_some(flag);
+            return Ok(page.iter().cloned().chain(flag).collect());
         }
+        let carried = self.carried.iter().map(|&kept| columns::slot(page, kept));
+        carried.chain(results.into_iter().map(Ok)).collect()
+    }
+
+    /// Where the columns of the page handed on come from.
+    pub(super) fn place(&self, page: &[Placed<'a>]) -> Result<Vec<Placed<'a>>, Failure> {
+        let plan = self.plan;
+        let results = 0..plan.outputs.len();
+        let results = results.map(|index| ColumnSource::Result(plan, index).into());
+        self.after(
+            page,
+            ColumnSource::Added { nullable: false }.into(),
+            results,
+        )
     }
 
     /// The fields of the page handed on for a page of the fields `page`.
-    fn fields_after(&self, page: Vec<FieldRef>) -> Result<Vec<FieldRef>, Failure> {
-        if self.plan.prepared.filters() {
-            return Ok(page);
-        }
-        let mut fields = (self.carried.iter())
-            .map(|&column| columns::slot(&page, column))
-            .collect::<Result<Vec<_>, _>>()?;
-        fields.extend(self.plan.result_schema()?.fields().iter().cloned());
-        Ok(fields)
+    fn fields_after(&self, page: &[FieldRef]) -> Result<Vec<FieldRef>, Failure> {
+        let results = if self.plan.prepared.filters() {
+            Schema::empty()
+        } else {
+            self.plan.result_schema()?
+        };
+        let flag = Arc::new(Field::new("selected", DataType::Boolean, false));
+        self.after(page, flag, results.fields().iter().cloned())
+    }
+
+    /// The columns of the page handed on for a page of `width` columns.
+    fn width_after(&self, width: usize) -> Result<usize, Failure> {
+        let results = vec![(); self.plan.outputs.len()];
+        Ok(self.after(&vec![(); width], (), results)?.len())
     }
 }
 
@@ -665,6 +839,37 @@ pub(super) enum Member<'a> {
     /// The rows all lanes of the run may pass together.
     Limit(u64),
     Expand(Levels<'a>),
+    /// The probe of a join.
+    Join(&'a Arc<Join>),
+}
+
+/// A streaming fragment.
+pub(super) struct Fragment<'a> {
+    pub members: &'a [Member<'a>],
+    /// The number of columns in the blocks the host offers. The members read
+    /// all of them, which may be none.
+    pub width: usize,
+    /// The columns of the last page that go to its receiver.
+    pub exports: &'a [usize],
+    /// Of the columns of the blocks that stay with the host.
+    pub sources: Sources,
+    /// The join that receives the pages as its build input. Without one the
+    /// host receives them.
+    pub build: Option<&'a Arc<Join>>,
+}
+
+#[cfg(test)]
+impl<'a> Fragment<'a> {
+    /// For a host that keeps no column and receives the pages.
+    pub(super) fn of(members: &'a [Member<'a>], width: usize, exports: &'a [usize]) -> Self {
+        Self {
+            members,
+            width,
+            exports,
+            sources: Sources::default(),
+            build: None,
+        }
+    }
 }
 
 struct PrefixPipe<T: PipelineTypes, O> {
@@ -735,6 +940,9 @@ where
                         "an Expand ahead of a TiFlash aggregation",
                     ));
                 }
+                Member::Join(_) => {
+                    return Err(Failure::protocol("a join ahead of a TiFlash aggregation"));
+                }
             };
             let mut config = ExpressionConfig::default()
                 .context(planned.plan.prepared.statement.clone())
@@ -743,7 +951,7 @@ where
                 config = config.warning_budget(budget);
             }
             let inner = expression_pipe(planned, width, memory.clone(), config, lanes)?;
-            width = planned.width_after(width);
+            width = planned.width_after(width)?;
             Ok(Arc::new(PrefixPipe {
                 index,
                 inner,
@@ -754,76 +962,80 @@ where
 }
 
 impl Run {
-    /// The host offers blocks of the `width` columns the members read, which
-    /// may be none, and receives the columns `exports` of the last page with
-    /// the rows of each of the `sources`.
+    /// The host runs `host_lanes`, which wait for each other at `barriers`.
     pub(super) fn start_fragment(
-        members: &[Member<'_>],
-        width: usize,
-        exports: &[usize],
-        sources: Sources,
+        fragment: Fragment<'_>,
+        barriers: Option<HostBarriers>,
         host_lanes: Vec<HostLane>,
     ) -> Result<Self, Failure> {
-        if members.is_empty() {
+        let Fragment {
+            members,
+            width,
+            exports,
+            sources,
+            build,
+        } = fragment;
+        if members.is_empty() && build.is_none() {
             return Err(Failure::protocol("empty TiFlash fragment"));
         }
-        let composition = Composition::new(width, members)?;
+        let mut composition = Composition::new(width, members)?;
+        let nullable = if let Some(join) = build {
+            composition.feed(join, true, exports.iter().copied())?;
+            Vec::new()
+        } else {
+            let nullable = exports.iter().map(|&column| composition.nullable(column));
+            nullable.collect::<Result<_, _>>()?
+        };
         let (schema, fsp) = composition.import()?;
         let mut page = schema.fields().to_vec();
-        let columns = Exchange {
-            schema,
-            fsp,
-            exports: exports.into(),
-            nullable: exports
-                .iter()
-                .map(|&exported| composition.nullable(exported))
-                .collect::<Result<_, _>>()?,
-            sources,
-        };
+        let mut named = sources.clone();
         let lane_memory = Arc::new(LaneMemory::default());
         let memory = HostMemory::new(lane_memory.clone());
-        let mut pipes = Vec::with_capacity(members.len());
+        let mut links = Vec::with_capacity(members.len());
         let mut limits = Vec::new();
         for (index, &member) in members.iter().enumerate() {
-            let planned = match member {
-                Member::Expression(planned) => planned,
+            links.push(match member {
+                Member::Expression(planned) => {
+                    let width = page.len();
+                    page = planned.fields_after(&page)?;
+                    let mut config = lane_config(&planned.plan.prepared.statement);
+                    // Each budget belongs to the statement's evaluation of this
+                    // operator. The budgets and bound programs are shared by
+                    // lanes.
+                    if let Some(budget) = planned.budget {
+                        config = config.warning_budget(budget);
+                    }
+                    let lanes = host_lanes.len();
+                    let pipe = expression_pipe(planned, width, memory.clone(), config, lanes)?;
+                    lane_memory.check_protocol()?;
+                    Link::Pipe(pipe)
+                }
                 Member::Limit(rows) => {
                     let limit = Arc::new(Limit::new(0, rows));
                     limits.push(PlacedLimit(index, limit.clone()));
-                    pipes.push(limit as SharedPipeOp<TiForthTypes>);
-                    continue;
+                    Link::Pipe(limit)
                 }
                 Member::Expand(levels) => {
-                    let expand = levels.pipe(page, columns.sources.columns(), host_lanes.len())?;
+                    let expand = levels.pipe(page, named.columns(), host_lanes.len())?;
                     page = expand.output_schema().fields().to_vec();
-                    pipes.push(Arc::new(expand));
-                    continue;
+                    Link::Pipe(Arc::new(expand))
                 }
-            };
-            let mut config = ExpressionConfig::default()
-                .context(planned.plan.prepared.statement.clone())
-                .diagnostics(|_, level, condition| {
-                    let sink = ACTIVE_LANE
-                        .with(|slot| slot.borrow().as_ref().map(|lane| lane.sink))
-                        .ok_or(KernelError::DiagnosticSink)?;
-                    sink.report(level, condition)
-                });
-            // Each budget belongs to the statement's evaluation of this
-            // operator. The budgets and bound programs are shared by lanes.
-            if let Some(budget) = planned.budget {
-                config = config.warning_budget(budget);
-            }
-            pipes.push(expression_pipe(
-                planned,
-                page.len(),
-                memory.clone(),
-                config,
-                host_lanes.len(),
-            )?);
-            lane_memory.check_protocol()?;
-            page = planned.fields_after(page)?;
+                Member::Join(join) => {
+                    page = join.output_schema().fields().to_vec();
+                    named = join.named();
+                    Link::Probe(join.clone())
+                }
+            });
         }
-        let run = Self::assemble(pipes, limits, columns, memory, host_lanes);
+        let columns = Exchange {
+            schema,
+            fsp,
+            offered: sources,
+            exports: exports.into(),
+            nullable,
+            named,
+        };
+        let run = Self::assemble(links, limits, columns, build, memory, barriers, host_lanes);
         lane_memory.check_protocol()?;
         run
     }
@@ -831,22 +1043,21 @@ impl Run {
     /// Whether a LIMIT of the fragment has all its rows, on whichever lane.
     /// The host then offers no further block and ends each lane.
     pub(super) fn limit_satisfied(&self) -> bool {
-        self.last_satisfied_limit().is_some()
+        self.is_stopped() || self.limits.last_satisfied().is_some()
     }
 
-    fn last_satisfied_limit(&self) -> Option<usize> {
-        self.limits
-            .iter()
-            .rev()
-            .find(|PlacedLimit(_, limit)| limit.remaining_input() == 0)
-            .map(|&PlacedLimit(pipe, _)| pipe)
+    /// Whether a join of the fragment has no row, whatever the host offers. The
+    /// host then ends each lane, after it has emptied a source that others wait
+    /// for.
+    pub(super) fn settled(&self) -> bool {
+        self.probed.iter().any(|join| join.is_settled())
     }
 
     /// A satisfied LIMIT never reaches the rows after its last one, so the
     /// errors held below it are not raised, whichever lane took that row. An
     /// operator above it still raises the error of a row that passed.
     fn settle_beyond_limit(&self, lane: &Lane) {
-        let Some(limit) = self.last_satisfied_limit() else {
+        let Some(limit) = self.limits.last_satisfied() else {
             return;
         };
         for pending in lane.pending.lock().unwrap().iter() {
@@ -858,67 +1069,129 @@ impl Run {
         }
     }
 
-    /// The BP task that runs all pipes between a native offer and the output sink.
+    #[allow(clippy::too_many_arguments)]
     fn assemble(
-        pipes: Vec<SharedPipeOp<TiForthTypes>>,
+        links: Vec<Link>,
         limits: Vec<PlacedLimit>,
         columns: Exchange,
+        build: Option<&Arc<Join>>,
         memory: HostMemory,
+        barriers: Option<HostBarriers>,
         host_lanes: Vec<HostLane>,
     ) -> Result<Self, Failure> {
-        let Exchange {
-            schema,
-            fsp,
-            exports,
-            nullable,
-            sources,
-        } = columns;
-        let input = Arc::new(End {
-            lanes: host_lanes
-                .into_iter()
-                .map(|host| Arc::new(host.into()))
-                .collect(),
-            exports,
-            declared: arrays::DeclaredOutput::new(nullable),
-            sources,
-            memory: memory.clone(),
-        });
+        let lanes: Box<[_]> = (host_lanes.into_iter())
+            .map(|host| Arc::new(host.into()))
+            .collect();
+        let lanes = Arc::new(Lanes(lanes));
+        let sink: SharedSinkOp<TiForthTypes> = match build {
+            Some(join) => {
+                let first = lanes.lane(0).map_err(Failure::transport)?;
+                first.enter(|| join.open(lanes.0.len(), columns.exports))?
+            }
+            None => Arc::new(End {
+                lanes: lanes.clone(),
+                exports: columns.exports,
+                declared: arrays::DeclaredOutput::new(columns.nullable),
+                sources: columns.named,
+                memory: memory.clone(),
+            }),
+        };
+        let probed: Vec<_> = (links.iter())
+            .filter_map(|link| match link {
+                Link::Pipe(_) => None,
+                Link::Probe(join) => Some(join.clone()),
+            })
+            .collect();
+        let run = Self {
+            lanes,
+            // Each join can have rows left when the lanes have ended its input.
+            most_stages: 1 + probed.len() + sink.frontend().len(),
+            chain: Mutex::new(Some(Chain { links, sink })),
+            stages: OnceLock::new(),
+            barriers,
+            stopped: AtomicBool::new(false),
+            limits: Limits(limits.into()),
+            probed,
+            schema: columns.schema,
+            fsp: columns.fsp,
+            sources: columns.offered,
+            memory,
+        };
+        if run.probed.is_empty() {
+            run.stages()?;
+        }
+        Ok(run)
+    }
+
+    /// The stages of the run, or `None` if a lane has failed to compile them.
+    fn stages(&self) -> Result<Option<&Stages<TiForthTypes>>, Failure> {
+        if let Some(stages) = self.stages.get() {
+            return Ok(Some(stages));
+        }
+        let mut chain = self.chain.lock().unwrap();
+        if let Some(chain) = chain.take() {
+            let stages = self.compile(chain)?;
+            return Ok(Some(self.stages.get_or_init(|| stages)));
+        }
+        Ok(self.stages.get())
+    }
+
+    fn compile(&self, chain: Chain) -> Result<Stages<TiForthTypes>, Failure> {
+        let lanes = self.lanes.0.len();
+        let count = chain.links.len();
         // TiFlash evaluates a native block through one whole operator before
         // the next sees any rows, so an operator's error comes ahead of the
         // next one. A LIMIT is the exception: the rows ahead of the error
         // must reach it first, since they can satisfy it.
-        let whole_blocks = limits.is_empty();
-        let count = pipes.len();
-        let metered = pipes
-            .into_iter()
-            .enumerate()
-            .map(|(index, inner)| {
-                Arc::new(Pipe {
-                    end: input.clone(),
-                    index,
-                    inner,
-                    forwards_errors: !whole_blocks || index + 1 == count,
-                }) as SharedPipeOp<TiForthTypes>
-            })
-            .collect();
-        let task = stage(&input, metered)?;
-        let context = Ctx::new(
-            (),
-            Arc::new(|| Err(invalid("unexpected block"))),
-            Arc::new(|_| Err(invalid("unexpected wait"))),
-        );
-        Ok(Self {
-            task,
-            context,
-            input,
-            limits,
-            schema,
-            memory,
-            fsp,
-        })
+        let whole_blocks = self.limits.0.is_empty();
+        let pipe = |(index, link)| {
+            let inner = match link {
+                Link::Pipe(pipe) => pipe,
+                Link::Probe(join) => join.probe(lanes)?,
+            };
+            let place = Place {
+                lanes: self.lanes.clone(),
+                index,
+                forwards_errors: !whole_blocks || index + 1 == count,
+            };
+            let limits = self.limits.clone();
+            Ok(Arc::new(Pipe {
+                place,
+                inner,
+                limits,
+            }) as SharedPipeOp<TiForthTypes>)
+        };
+        let pipes = chain.links.into_iter().enumerate().map(pipe);
+        let pipes = pipes.collect::<Result<Vec<_>, Failure>>()?;
+        let input = PipelineChannel::new(self.lanes.clone(), pipes);
+        let pipeline = Pipeline::new("TiFlash host fragment", vec![input], chain.sink);
+        let compiled = compile(&pipeline, lanes).map_err(Failure::transport)?;
+        let stages = Stages::new(&compiled, self.barriers).map_err(Failure::protocol)?;
+        if stages.len() > self.most_stages {
+            return Err(Failure::protocol("a TiFlash fragment has too many stages"));
+        }
+        Ok(stages)
     }
+
+    pub(super) fn most_stages(&self) -> usize {
+        self.most_stages
+    }
+
+    /// The host leaves a lane that has more to do, because it needs no further
+    /// row. Lanes that wait for this one would wait for ever, so all lanes end.
+    pub(super) fn stop(&self) {
+        self.stopped.store(true, Ordering::Release);
+        if let Some(barriers) = self.barriers {
+            barriers.open_all(self.most_stages);
+        }
+    }
+
+    fn is_stopped(&self) -> bool {
+        self.stopped.load(Ordering::Acquire)
+    }
+
     pub(super) fn sources(&self) -> &Sources {
-        &self.input.sources
+        &self.sources
     }
 
     /// As [`Self::offer`], for a host that keeps no column.
@@ -960,7 +1233,6 @@ impl Run {
                 .transpose()?;
             lane.ended.store(batch.is_none(), Ordering::Relaxed);
             *lane.offered.lock().unwrap() = Some(batch);
-            lane.done.store(false, Ordering::Relaxed);
             self.advance(task, lane)
         })
     }
@@ -995,19 +1267,16 @@ impl Run {
         task: usize,
         call: impl FnOnce(&Lane) -> Result<PushStatus, Failure>,
     ) -> Result<PushStatus, Failure> {
-        let lane = self.input.lanes.get(task).ok_or_else(|| {
-            Failure::transport_text(format!("invalid TiFlash expression task {task}"))
-        })?;
-        ACTIVE_LANE.with(|slot| {
-            let _active = ActiveLane {
-                slot,
-                previous: slot.replace(Some(lane.clone())),
-            };
-            let status = call(lane)?;
-            lane.more
-                .store(status == PushStatus::More, Ordering::Relaxed);
-            Ok(status)
-        })
+        let lane = self.lanes.lane(task).map_err(Failure::transport)?;
+        if self.is_stopped() {
+            return Ok(PushStatus::Complete);
+        }
+        let status = lane.enter(|| call(lane))?;
+        lane.more.store(
+            matches!(status, PushStatus::More | PushStatus::Waiting),
+            Ordering::Relaxed,
+        );
+        Ok(status)
     }
 
     /// Run the lane until the host has a page or the lane needs input. One BP
@@ -1015,10 +1284,13 @@ impl Run {
     fn advance(&self, task: usize, lane: &Lane) -> Result<PushStatus, Failure> {
         let eof = lane.ended.load(Ordering::Relaxed);
         lane.written.store(false, Ordering::Relaxed);
+        let Some(stages) = self.stages()? else {
+            return Ok(PushStatus::Cancelled);
+        };
         loop {
-            match self.task.run(&self.context, task).map_err(Failure::run)? {
-                TaskStatus::Finished if eof => return Ok(PushStatus::Complete),
-                TaskStatus::Continue if !eof && lane.done.load(Ordering::Relaxed) => {
+            match stages.step(task).map_err(Failure::run)? {
+                Turn::Finished if eof => return Ok(PushStatus::Complete),
+                Turn::Ran if !eof && lane.is_done() => {
                     if lane.written.load(Ordering::Relaxed)
                         || lane.pending.lock().unwrap().is_empty()
                     {
@@ -1029,14 +1301,15 @@ impl Run {
                     // the error of a later row first.
                     self.settle_beyond_limit(lane);
                 }
-                TaskStatus::Continue if lane.written.load(Ordering::Relaxed) => {
+                Turn::Ran if lane.written.load(Ordering::Relaxed) => {
                     return Ok(PushStatus::More);
                 }
-                TaskStatus::Cancelled => return Ok(PushStatus::Cancelled),
-                TaskStatus::Continue => {}
-                status => {
+                Turn::Ran => {}
+                Turn::Waits => return Ok(PushStatus::Waiting),
+                Turn::Cancelled => return Ok(PushStatus::Cancelled),
+                turn => {
                     return Err(Failure::transport(format_args!(
-                        "unexpected BP expression transition: {status}; eof={eof}"
+                        "unexpected BP expression transition: {turn:?}; eof={eof}"
                     )));
                 }
             }
@@ -1145,16 +1418,13 @@ pub(super) fn execute_fragment_written(
     };
     let failure = (|| {
         let exports = Composition::new(columns.len(), members)?.page.len();
-        let run = Run::start_fragment(
-            members,
-            columns.len(),
-            &(0..exports).collect::<Vec<_>>(),
-            Sources::default(),
-            vec![HostLane {
-                memory: FlashMemory::system(),
-                sink,
-            }],
-        )?;
+        let exports: Vec<_> = (0..exports).collect();
+        let lane = HostLane {
+            memory: FlashMemory::system(),
+            sink,
+        };
+        let fragment = Fragment::of(members, columns.len(), &exports);
+        let run = Run::start_fragment(fragment, None, vec![lane])?;
         let page = arrays::native::page(columns, rows);
         run.offer_all_pages(0, Some((page, HostPage::default())))?;
         run.offer_all_pages(0, None)?;
@@ -1223,7 +1493,11 @@ pub(super) fn host_pages(
     };
     let host = testing::Host::default();
     let sources = host.sources(nullable);
-    let run = Run::start_fragment(members, columns.len(), &[], sources, vec![lane])?;
+    let fragment = Fragment {
+        sources,
+        ..Fragment::of(members, columns.len(), &[])
+    };
+    let run = Run::start_fragment(fragment, None, vec![lane])?;
     let positions: testing::Numbers = (0..rows as i64).map(Some).collect();
     let positions = host.page(run.sources(), vec![positions; nullable.len()]);
     run.offer_all_pages(0, Some((arrays::native::page(columns, rows), positions)))?;
@@ -1337,9 +1611,22 @@ mod tests {
             nullable: vec![schema.field(0).is_nullable()],
             schema,
             fsp: vec![0],
+            offered: Sources::default(),
             exports: [0].into(),
-            sources: Sources::default(),
+            named: Sources::default(),
         }
+    }
+
+    /// A run of `pipes` whose pages the host receives.
+    fn run_of(
+        pipes: Vec<SharedPipeOp<TiForthTypes>>,
+        limits: Vec<PlacedLimit>,
+        columns: Exchange,
+        memory: HostMemory,
+        lanes: Vec<HostLane>,
+    ) -> Result<Run, Failure> {
+        let links = pipes.into_iter().map(Link::Pipe).collect();
+        Run::assemble(links, limits, columns, None, memory, None, lanes)
     }
 
     static DECLARED_VALUE: [LogicalField<'static>; 1] = [LogicalField {
@@ -1356,7 +1643,7 @@ mod tests {
     ) -> Result<(), Failure> {
         let schema = Arc::new(Schema::new(vec![Field::new("0", DataType::Int64, false)]));
         let logical = LogicalSchema::new(&DECLARED_VALUE).unwrap();
-        let run = Run::assemble(
+        let run = run_of(
             vec![build(logical, memory.clone())],
             Vec::new(),
             one_column(schema),
@@ -1396,7 +1683,7 @@ mod tests {
                 )
                 .unwrap();
                 let plan = SelectionPlan::compile(&[predicate], logical).unwrap();
-                selection_pipe(plan, memory, ExpressionConfig::default(), 1).unwrap()
+                selection_pipe(plan, None, memory, ExpressionConfig::default(), 1).unwrap()
             },
             &mut written,
         )
@@ -1452,7 +1739,7 @@ mod tests {
                 },
             })
             .collect();
-        Run::assemble(pipes, limits, one_column(schema), memory, lanes)
+        run_of(pipes, limits, one_column(schema), memory, lanes)
             .unwrap_or_else(|failure| panic!("{failure:?}"))
     }
 
@@ -1480,7 +1767,7 @@ mod tests {
             });
             let downstream = Arc::new(FailAtThirdRow(downstream_called.clone()));
             let mut written = Rows::new();
-            let run = Run::assemble(
+            let run = run_of(
                 vec![upstream, downstream],
                 Vec::new(),
                 one_column(schema),
@@ -1607,7 +1894,7 @@ mod tests {
                 ..Sink::DETACHED
             },
         };
-        Run::assemble(pipes, limits, one_column(schema), memory, vec![lane])
+        run_of(pipes, limits, one_column(schema), memory, vec![lane])
             .unwrap_or_else(|failure| panic!("{failure:?}"))
     }
 
@@ -1635,7 +1922,7 @@ mod tests {
                 let predicate =
                     BoundExpression::call(ScalarFunction::GtI64, [plus(logical, 1), zero]).unwrap();
                 let plan = SelectionPlan::compile(&[predicate], logical).unwrap();
-                selection_pipe(plan, memory, ExpressionConfig::default(), 1).unwrap()
+                selection_pipe(plan, None, memory, ExpressionConfig::default(), 1).unwrap()
             },
             None,
             &mut kept,
@@ -1694,7 +1981,7 @@ mod tests {
     fn an_error_on_no_rows_comes_after_the_page_ahead_of_it() {
         let schema = Arc::new(Schema::new(vec![Field::new("0", DataType::Int64, true)]));
         let mut written = Rows::new();
-        let run = Run::assemble(
+        let run = run_of(
             vec![Arc::new(FailsOnSecondHandoff(Mutex::default())) as _],
             Vec::new(),
             one_column(schema),
@@ -1951,10 +2238,11 @@ mod tests {
         let mut lanes = [Vec::<testing::Numbers>::new(), Vec::new()];
         let host = testing::Host::default();
         let run = Run::start_fragment(
-            &[Member::Limit(7), Member::Limit(9)],
-            0,
-            &[],
-            host.sources(&[false]),
+            Fragment {
+                sources: host.sources(&[false]),
+                ..Fragment::of(&[Member::Limit(7), Member::Limit(9)], 0, &[])
+            },
+            None,
             lanes
                 .iter_mut()
                 .map(|passed| HostLane {
@@ -1981,7 +2269,7 @@ mod tests {
         drop(run);
         assert_eq!(lanes, [vec![numbers(10..14)], vec![numbers(20..23)]]);
         assert_eq!(host.held(), 0);
-        let run = Run::start_fragment(&[], 0, &[], Sources::default(), Vec::new());
+        let run = Run::start_fragment(Fragment::of(&[], 0, &[]), None, Vec::new());
         assert_eq!(run.err().unwrap().origin, b"tiforth_protocol\0");
     }
 
@@ -2012,7 +2300,7 @@ mod tests {
         let schema = Arc::new(Schema::new(vec![Field::new("0", DataType::Int64, true)]));
         let limit = Arc::new(Limit::new(0, 3));
         let mut host = Host::default();
-        let run = Run::assemble(
+        let run = run_of(
             vec![
                 Arc::new(FailsAfter {
                     ahead: 4,
@@ -2048,8 +2336,10 @@ mod tests {
         written: &mut Vec<testing::Numbers>,
     ) -> Run {
         let schema = Arc::new(Schema::new(vec![Field::new("0", DataType::Int64, true)]));
+        let sources = host.sources(&[false]);
         let columns = Exchange {
-            sources: host.sources(&[false]),
+            offered: sources.clone(),
+            named: sources,
             ..one_column(schema)
         };
         let lane = HostLane {
@@ -2061,7 +2351,7 @@ mod tests {
             },
         };
         let memory = HostMemory::new(Arc::new(LaneMemory::default()));
-        Run::assemble(vec![pipe], Vec::new(), columns, memory, vec![lane]).unwrap()
+        run_of(vec![pipe], Vec::new(), columns, memory, vec![lane]).unwrap()
     }
 
     fn offer(run: &Run, host: &testing::Host, kept: &[i64]) -> Result<PushStatus, Failure> {

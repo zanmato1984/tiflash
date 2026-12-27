@@ -4,6 +4,7 @@ target_sources(dbms PRIVATE
     "${TIFORTH_NATIVE}/tiflash-bound/BoundAggregate.cpp"
     "${TIFORTH_NATIVE}/tiflash-bound/BoundPlan.cpp"
     "${TIFORTH_NATIVE}/tiflash-bound/BoundTransform.cpp"
+    "${TIFORTH_NATIVE}/tiflash-bound/Fragment.cpp"
     "${TIFORTH_NATIVE}/tiflash-bound/Gather.cpp"
     "${TIFORTH_NATIVE}/tiflash-bound/JoinPlan.cpp"
     "${TIFORTH_NATIVE}/tiflash-bound/RouteLog.cpp"

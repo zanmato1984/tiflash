@@ -1,8 +1,11 @@
 #pragma once
 #include <Core/Block.h>
+#include <Flash/Coprocessor/FineGrainedShuffle.h>
 #include <Flash/Planner/PhysicalPlanNode.h>
 #include <tipb/select.pb.h>
 
+#include <array>
+#include <limits>
 #include <optional>
 #include <span>
 #include <variant>
@@ -168,6 +171,9 @@ enum class IntegerHandoff
     Converted,
 };
 IntegerHandoff integerHandoff(const DataTypePtr & native, const BoundFlashType & declared);
+// Whether one import of a host column serves programs that declare it as `a`
+// and as `b`.
+bool sameImport(const BoundFlashType & a, const BoundFlashType & b);
 // The declarations of the input columns `slots`, the ones the expressions read.
 // Nothing when TiForth cannot read one as it is declared.
 std::optional<std::vector<BoundFlashType>> resolveInputFields(
@@ -249,47 +255,84 @@ PhysicalPlanNodePtr planExpand(
     const String &,
     const tipb::Expand2 &,
     const PhysicalPlanNodePtr &);
-// Which columns of the host's block a fragment takes, and where each of its
+PhysicalPlanNodePtr planJoin(
+    const Context &,
+    const String &,
+    const String &,
+    const tipb::Join &,
+    const FineGrainedShuffle &,
+    const PhysicalPlanNodePtr & left,
+    const PhysicalPlanNodePtr & right);
+struct FragmentColumns;
+using FragmentColumnsPtr = std::shared_ptr<const FragmentColumns>;
+// Where a join finds the columns of its two input pages.
+struct JoinColumns
+{
+    // The page of an input: its columns as an expression reads them, and the
+    // sources of those that stay with the host.
+    struct Page
+    {
+        std::vector<BoundFlashType> types;
+        std::vector<BoundFlashResult> results;
+        std::vector<size_t> sources;
+    };
+    std::array<Page, 2> pages; // the left and the right one
+    std::vector<BoundFlashJoinKey> keys;
+    std::array<size_t, 2> filters;
+    std::vector<size_t> condition_places, output;
+    FragmentColumnsPtr build; // of the fragment on its build side
+};
+// Which columns of the host's blocks a fragment takes, and where each of its
 // pipes finds the columns of its page. A column that no expression reads stays
-// with the host, which applies the rows the fragment kept to it.
+// with the host, which applies the rows the fragment kept to it. The sources of
+// such columns are numbered over the whole fragment with its build sides.
 struct FragmentColumns
 {
     struct Slots
     {
         std::vector<size_t> reads, carried;
         // Of an Expand, level by level: the columns of its page, and whether the
-        // level makes each of `sources` NULL.
+        // level makes each of the `sources` sources of a page NULL.
         std::vector<BoundFlashLevelColumn> levels;
         std::vector<uint8_t> absent;
+        size_t sources = 0;
+        std::shared_ptr<const JoinColumns> join;
     };
     Names input_names;
     std::vector<Slots> pipes;
     std::vector<size_t> exports;
-    // The sources of the columns that stay with the host (ResultColumn::source).
-    std::vector<size_t> sources;
+    // The sources of the fragment's own blocks, and those of its last page.
+    std::vector<size_t> sources, named;
 };
-using FragmentColumnsPtr = std::shared_ptr<const FragmentColumns>;
 // Where a column of a fragment's result comes from.
 struct ResultColumn
 {
     enum class Kind
     {
-        Host, // the column `host` of the source's block
-        Computed, // the result `index` of the pipe `pipe`
+        Host, // the column `host` of the blocks of the leaf `leaf`
+        // The result `index` of the pipe `pipe`. A join has those that its build
+        // side computes, by their number among all columns there, and MARK.
+        Computed,
         RowCount, // no logical column; keeps a Block of no columns from signalling EOF
     };
+    // Whether a row has a partner in the join.
+    static constexpr size_t MARK = std::numeric_limits<size_t>::max();
+
     Kind kind;
     String host;
+    // 0 for the blocks on the probe side of every join (Fragment::source).
+    size_t leaf = 0;
     size_t pipe = 0, index = 0;
-    // Columns with the same source are NULL in the same rows because of an
-    // Expand. An Expand never makes the columns of source 0 NULL.
+    // Columns with the same source are NULL in the same rows because of an Expand
+    // or an outer join. Nothing makes the columns of source 0 NULL.
     size_t source = 0;
+    bool operator==(const ResultColumn &) const = default;
 };
 struct ExpressionInput
 {
     PhysicalPlanNodePtr source;
     FragmentColumnsPtr columns;
-    std::vector<BoundFlashFragmentPipe> pipes; // point into `columns`
+    std::vector<BoundFlashFragmentPipe> pipes; // point into `columns` and the fragment
     FoldedRoutes members;
 };
 // Whether an aggregation can take `child`, a TiForth fragment, as its input.
@@ -302,19 +345,4 @@ void recordSegmentCut(const Context &, const String & root_id, const PhysicalPla
 String segmentCut(const Context &, const String & root_id);
 void recordExecutionFailure(const Context &, const Failure &);
 void recordFoldedInput(const Context &, const String & root_id, const FoldedRoutes &);
-void install(
-    PipelineExecutorContext &,
-    PipelineExecGroupBuilder &,
-    Context &,
-    const String &,
-    const String & executor_id,
-    // The executors of every pipe but the last.
-    std::span<const String> folded_ids,
-    std::span<const BoundFlashFragmentPipe>,
-    const FragmentColumnsPtr &,
-    // The result's columns and where each comes from.
-    const Block & result,
-    const std::vector<ResultColumn> &,
-    bool split_oversized_input,
-    Observation &);
 } // namespace DB::TiForthBound

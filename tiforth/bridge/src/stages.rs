@@ -25,12 +25,22 @@ pub struct HostBarriers {
     state: *mut c_void,
     /// The calling lane waits for a stage, which may have opened by now.
     wait: unsafe extern "C" fn(*mut c_void, usize),
+    /// Again for a stage that is open does nothing.
     open: unsafe extern "C" fn(*mut c_void, usize),
 }
 // SAFETY: the host's barriers take calls from all lanes at once, and outlive
 // the stages.
 unsafe impl Send for HostBarriers {}
 unsafe impl Sync for HostBarriers {}
+
+impl HostBarriers {
+    /// Let every lane go on that waits for one of `stages` stages.
+    pub(crate) fn open_all(&self, stages: usize) {
+        for stage in 1..stages {
+            unsafe { (self.open)(self.state, stage) };
+        }
+    }
+}
 
 /// What became of a lane's step.
 #[derive(Debug, PartialEq, Eq)]
@@ -149,6 +159,8 @@ impl<T: PipelineTypes<Context = ()> + 'static> Stages<T> {
             *task = Some(running);
             match at.group.task().run(&self.context, running)? {
                 TaskStatus::Continue | TaskStatus::Yield => return Ok(Turn::Ran),
+                // An operator that only gives up its turn.
+                TaskStatus::Blocked(awaiter) if is_resumed(&awaiter) => return Ok(Turn::Ran),
                 TaskStatus::Blocked(awaiter) => {
                     *wait = Some(awaiter);
                     return Ok(Turn::Blocked);

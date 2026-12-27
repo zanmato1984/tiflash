@@ -4,6 +4,7 @@
 //! names their rows (`tiforth_types::HostRows`). `BoundBridge.h` describes
 //! the types that cross here.
 use crate::bound::{Failure, Message};
+use crate::native_error::slice;
 use arrow_schema::ArrowError;
 use std::{
     ffi::c_void,
@@ -237,15 +238,43 @@ fn no_temporary_file() -> HostError {
     .into()
 }
 
-/// The sources of a fragment, in TiFlash's order.
-#[derive(Default)]
+/// `BoundFlashColumns`: a source as TiFlash holds it, to give it to every
+/// fragment and join that its rows pass through.
+pub struct Columns(Arc<dyn HostColumns>);
+
+impl From<Source> for Columns {
+    fn from(source: Source) -> Self {
+        Self(Arc::new(source))
+    }
+}
+
+#[cfg(test)]
+impl From<Arc<dyn HostColumns>> for Columns {
+    fn from(columns: Arc<dyn HostColumns>) -> Self {
+        Self(columns)
+    }
+}
+
+/// The sources of a page, in the order of the page.
+#[derive(Clone, Default)]
 pub struct Sources(Box<[Arc<dyn HostColumns>]>);
 
+impl FromIterator<Arc<dyn HostColumns>> for Sources {
+    fn from_iter<I: IntoIterator<Item = Arc<dyn HostColumns>>>(sources: I) -> Self {
+        Self(sources.into_iter().collect())
+    }
+}
+
 impl Sources {
-    /// Takes the `count` sources at `sources` from TiFlash.
-    pub unsafe fn take(sources: *const Source, count: usize) -> Self {
-        let source = |index| Arc::new(unsafe { ptr::read(sources.add(index)) }) as _;
-        Self((0..count).map(source).collect())
+    /// The `count` sources at `sources`.
+    pub unsafe fn new(sources: *const *const Columns, count: usize) -> Result<Self, Failure> {
+        let sources = unsafe { slice(sources, count) }?;
+        let source = |&source: &*const Columns| {
+            let source = unsafe { source.as_ref() };
+            source.map(|Columns(columns)| columns.clone())
+        };
+        (sources.iter().map(source).collect::<Option<_>>())
+            .ok_or_else(|| Failure::protocol("a missing source of TiFlash columns"))
     }
 
     pub fn len(&self) -> usize {
@@ -309,9 +338,8 @@ pub(crate) mod testing {
                 list,
                 gather,
             };
-            let sources = nullable.iter().map(source).map(ManuallyDrop::new);
-            let sources: Vec<_> = sources.collect();
-            unsafe { Sources::take(sources.as_ptr().cast(), sources.len()) }
+            let sources = nullable.iter().map(source);
+            sources.map(|source| Arc::new(source) as _).collect()
         }
 
         /// The host's rows of a block with the column `values` of each source.

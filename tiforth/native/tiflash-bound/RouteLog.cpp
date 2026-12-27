@@ -145,6 +145,12 @@ void recordRoute(const Context & ctx, const PhysicalPlanNode & plan, Operator & 
         addRecord(metered, log, stmt, id, name, {routePlanId(*plan.children(0))}, on, "host");
     else if (hostOperator(type))
         addRecord(metered, log, stmt, id, name, graph.at(id), on, "host");
+    else if (type == PlanType::JoinBuild && metered)
+    {
+        // The operator that probes the join opens the record of the join itself.
+        for (const auto & [child, op] : foldedRoutes(ctx, id + ":build"))
+            addRecord(metered, log, stmt, child, op, graph.at(child), on, "tiforth", nullptr, {}, id);
+    }
     else if (metered)
     {
         addRecord(metered, log, stmt, id, name, graph.at(id), on, "tiforth", nullptr, {}, {}, segmentCut(ctx, id));

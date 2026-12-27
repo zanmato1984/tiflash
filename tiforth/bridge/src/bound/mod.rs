@@ -7,27 +7,36 @@ use super::{
 };
 mod columns;
 mod expand;
-#[cfg_attr(not(test), expect(dead_code, reason = "no route runs a join yet"))]
 mod join;
 mod plan;
 mod stream;
+use crate::stages::HostBarriers;
 use arrow_schema::ArrowError;
 pub(crate) use columns::{ColumnSource, Composition, HostField};
 use std::{
     ffi::{c_char, c_void},
     panic::{AssertUnwindSafe, catch_unwind},
     ptr,
+    sync::Arc,
 };
 pub(crate) use stream::PipeCall;
 use tiforth_functions::scalar::RegistryError;
 use tiforth_host_binding::Decline;
-use tiforth_operator::{UnsupportedOperator, expression_program::ProgramError};
+use tiforth_operator::{
+    UnsupportedOperator, expression_program::ProgramError, hash_join::HashJoinError,
+};
 /// The code of an error Go raises without one.
 pub(crate) const UNCODED: u16 = 1105;
 /// Go's text of such an error, if a row of the program raised one.
 pub(crate) fn client_text(error: &ArrowError) -> Option<String> {
     match error {
-        ArrowError::ExternalError(cause) => cause.downcast_ref::<ProgramError>()?.client_text(),
+        ArrowError::ExternalError(cause) => {
+            let error = match cause.downcast_ref::<HashJoinError>() {
+                Some(HashJoinError::Predicate(error)) => error,
+                _ => cause.downcast_ref::<ProgramError>()?,
+            };
+            error.client_text()
+        }
         _ => None,
     }
 }
@@ -274,23 +283,33 @@ pub struct FragmentPipe {
     limit: *const u64,
     /// An Expand without a plan.
     levels: expand::NativeLevels,
+    /// The probe of a join without a plan.
+    join: *const Arc<join::Join>,
+    /// A Filter that keeps every row and appends whether it passed.
+    flags: bool,
 }
 
 /// `BoundFlashFragmentColumns`: the width of the host's pages, the columns of
-/// the last page the host receives, and the sources of those it keeps.
+/// the last page that go to the host or into a join, and the sources of those
+/// that the host keeps of its own pages.
 #[repr(C)]
 pub struct FragmentColumns {
     input_width: usize,
     exports: *const usize,
     export_count: usize,
-    sources: *const host_rows::Source,
+    sources: *const *const host_rows::Columns,
     source_count: usize,
+    /// The join that the fragment builds, or null.
+    build: *const Arc<join::Join>,
 }
 
 impl FragmentPipe {
     unsafe fn member(&self) -> Result<stream::Member<'_>, Failure> {
         if let Some(levels) = unsafe { self.levels.get() }? {
             return Ok(stream::Member::Expand(levels));
+        }
+        if let Some(join) = unsafe { self.join.as_ref() } {
+            return Ok(stream::Member::Join(join));
         }
         match unsafe { self.limit.as_ref() } {
             Some(&rows) => Ok(stream::Member::Limit(rows)),
@@ -312,6 +331,7 @@ impl FragmentPipe {
             budget,
             inputs: unsafe { slice(self.input_slots, self.input_count) }?,
             carried: unsafe { slice(self.carried_slots, self.carried_count) }?,
+            flags: self.flags,
         })
     }
 }
@@ -368,24 +388,57 @@ where
 }
 
 pub(crate) use stream::display;
+/// The host gives up `source`. TiForth drops it when this handle is gone and
+/// the last join and run that has it.
+#[unsafe(no_mangle)]
+pub extern "C" fn tiflash_share_source(source: host_rows::Source) -> *mut host_rows::Columns {
+    Box::into_raw(Box::new(source.into()))
+}
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tiflash_drop_source(source: *mut host_rows::Columns) {
+    if !source.is_null() {
+        drop(unsafe { Box::from_raw(source) })
+    }
+}
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tiflash_make_join(
+    join: &join::NativeJoin,
+    left: &join::NativePage<'_>,
+    right: &join::NativePage<'_>,
+    page_rows: usize,
+    msg: Message,
+) -> *mut Arc<join::Join> {
+    msg.run(|| unsafe { join::Join::new(join, [left, right], page_rows) })
+        .map_or(ptr::null_mut(), |join| {
+            Box::into_raw(Box::new(Arc::new(join)))
+        })
+}
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tiflash_drop_join(join: *mut Arc<join::Join>) {
+    if !join.is_null() {
+        drop(unsafe { Box::from_raw(join) })
+    }
+}
+/// `stages` receives how many stages `barriers` can see. The host prepares for
+/// them before a lane runs.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn tiflash_start_expression_fragment(
     pipes: *const FragmentPipe,
     pipe_count: usize,
     columns: FragmentColumns,
+    barriers: HostBarriers,
+    stages: &mut usize,
     lanes: *const stream::HostLane,
     lane_count: usize,
     msg: Message,
 ) -> *mut stream::Run {
     msg.run(|| {
-        // The host transfers the sources and every memory lease even if opening
-        // fails.
-        let sources = unsafe { host_rows::Sources::take(columns.sources, columns.source_count) };
         if lanes.is_null() || lane_count == 0 {
             return Err(Failure::transport_text(
                 "missing TiFlash expression lanes".into(),
             ));
         }
+        // The host transfers every memory lease even if opening fails.
         let lanes = (0..lane_count)
             .map(|index| unsafe { ptr::read(lanes.add(index)) })
             .collect();
@@ -393,8 +446,16 @@ pub unsafe extern "C" fn tiflash_start_expression_fragment(
             .iter()
             .map(|pipe| unsafe { pipe.member() })
             .collect::<Result<Vec<_>, Failure>>()?;
-        let exports = unsafe { slice(columns.exports, columns.export_count) }?;
-        stream::Run::start_fragment(&members, columns.input_width, exports, sources, lanes)
+        let fragment = stream::Fragment {
+            members: &members,
+            width: columns.input_width,
+            exports: unsafe { slice(columns.exports, columns.export_count) }?,
+            sources: unsafe { host_rows::Sources::new(columns.sources, columns.source_count) }?,
+            build: unsafe { columns.build.as_ref() },
+        };
+        let run = stream::Run::start_fragment(fragment, Some(barriers), lanes)?;
+        *stages = run.most_stages();
+        Ok(run)
     })
     .map_or(ptr::null_mut(), |r| Box::into_raw(Box::new(r)))
 }
@@ -436,6 +497,14 @@ pub unsafe extern "C" fn tiflash_resume_plan(
 #[unsafe(no_mangle)]
 pub extern "C" fn tiflash_limit_satisfied(run: &stream::Run) -> bool {
     run.limit_satisfied()
+}
+#[unsafe(no_mangle)]
+pub extern "C" fn tiflash_join_settled(run: &stream::Run) -> bool {
+    run.settled()
+}
+#[unsafe(no_mangle)]
+pub extern "C" fn tiflash_stop_run(run: &stream::Run) {
+    run.stop();
 }
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn tiflash_drop_plan_run(p: *mut stream::Run) {

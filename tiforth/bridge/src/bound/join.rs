@@ -1,16 +1,36 @@
-//! A TiFlash join as TiForth's HashJoin takes it.
+//! A TiFlash join as TiForth's HashJoin runs it.
 //!
 //! A place counts the columns of the left page and then those of the right one.
 //! A key and a filter count within the page of their own input.
-use super::{Failure, plan::Plan, slice};
-use crate::native_type::collation;
-use arrow_schema::SchemaRef;
-use std::collections::HashMap;
-use tiforth_operator::hash_join::{
-    BuildSide, HashJoinPlan, InputColumn, JoinConditions, JoinKey, JoinMode, JoinPredicate,
-    KeyEquality, OutputColumn, PairCondition,
+use super::{
+    Failure,
+    columns::{ColumnSource, HostField, Placed, slot},
+    plan::{Below, Plan, columns_over},
+    slice, stream,
 };
-use tiforth_types::{ByteSemantics, RecordBatchLayout, SqlKind, SqlType};
+use crate::host_rows::{self, Sources};
+use crate::native_type::{FieldType, collation};
+use arrow_array::RecordBatchOptions;
+use arrow_schema::{ArrowError, Schema, SchemaRef};
+use broken_pipeline::{
+    OpOutput, PipeOperator, SharedPipeOp, SharedSinkOp, SharedSourceOp, SinkOperator, Task,
+    TaskContext, TaskGroup, TaskStatus,
+};
+use std::collections::HashMap;
+use std::num::NonZeroUsize;
+use std::sync::{Arc, Mutex, OnceLock};
+use tiforth_functions::scalar::ResultType;
+use tiforth_functions::statement::StatementContext;
+use tiforth_memory::HostMemory;
+use tiforth_operator::hash_join::{
+    BuildSide, HashJoin, HashJoinExecution, HashJoinPlan, HashJoinProbe, HashJoinTemplate,
+    InputColumn, JoinConditions, JoinKey, JoinMode, JoinPredicate, KeyEquality, OutputColumn,
+    PairCondition,
+};
+use tiforth_operator::{Batch, TiForthTypes};
+use tiforth_types::{
+    BatchPage, ByteSemantics, LogicalField, PageColumn, RecordBatchLayout, SqlKind, SqlType,
+};
 
 /// `BoundFlashJoinKey`
 #[repr(C)]
@@ -168,10 +188,303 @@ impl NativeJoin {
             output,
             HashMap::new(),
         )
-        .map_err(Failure::transport)
+        .map_err(|error| Failure::decline(format!("TiForth does not take this join: {error:?}")))
     }
 }
 
+/// `BoundFlashJoinPage`: the pages of one input.
+#[repr(C)]
+pub struct NativePage<'a> {
+    /// The columns as `tiflash_bind_plan` takes them.
+    types: *const FieldType,
+    results: *const Below<'a>,
+    width: usize,
+    /// Of the columns that stay with the host.
+    sources: *const *const host_rows::Columns,
+    source_count: usize,
+}
+
+impl JoinInput {
+    unsafe fn new(page: &NativePage<'_>) -> Result<Self, Failure> {
+        let types = unsafe { slice(page.types, page.width) }?;
+        let columns = columns_over(types, unsafe { slice(page.results, page.width) }?)?;
+        let field = |(id, (ty, _)): (usize, &(ResultType, _))| LogicalField {
+            id: id as u64,
+            name: "",
+            sql_type: ty.sql_type,
+            nullable: ty.nullable,
+        };
+        let fields = columns.iter().enumerate().map(field).collect();
+        let layouts = columns.iter().map(|(_, layout)| *layout).collect();
+        let declared =
+            RecordBatchLayout::from_parts(fields, layouts).map_err(Failure::transport)?;
+        let logical = declared.schema().map_err(Failure::transport)?;
+        let fields = (0..columns.len()).map(|column| logical.arrow_field(column));
+        let fields = fields.collect::<tiforth_types::Result<Vec<_>>>();
+        let schema = Arc::new(Schema::new(fields.map_err(Failure::transport)?));
+        Ok(Self { schema, declared })
+    }
+}
+
+/// The pages that a fragment hands to one input of a join.
+pub(super) struct JoinPage {
+    schema: SchemaRef,
+    fsp: Vec<u8>,
+}
+
+impl JoinPage {
+    fn new(input: &JoinInput) -> Result<Self, Failure> {
+        let declared = input.declared.schema().map_err(Failure::transport)?;
+        Ok(Self {
+            schema: input.schema.clone(),
+            fsp: stream::fsp(declared.fields()),
+        })
+    }
+
+    pub(super) fn host_fields(&self) -> impl ExactSizeIterator<Item = HostField> + '_ {
+        stream::host_fields(&self.schema, &self.fsp)
+    }
+
+    /// `batch` with the schema that the join was bound with. The pages of a
+    /// fragment name their columns otherwise, and one that another member can
+    /// make NULL may say that it has no NULL.
+    fn declare(&self, batch: &Batch, page: &BatchPage) -> Result<Batch, ArrowError> {
+        let columns = page.columns().map(PageColumn::cloned).collect();
+        let options = RecordBatchOptions::new()
+            .with_match_field_names(false)
+            .with_row_count(Some(page.num_rows()));
+        let page = BatchPage::try_new_with_options(self.schema.clone(), columns, options)?;
+        batch
+            .with_page(page)
+            .map_err(|code| ArrowError::ComputeError(format!("a TiFlash join input: {code:?}")))
+    }
+}
+
+/// `BoundFlashJoinRun`: a join of a query. The run of one fragment builds it,
+/// and the run of another one probes it.
+pub struct Join {
+    mode: JoinMode,
+    build_side: BuildSide,
+    /// Of the left and the right input.
+    pages: [JoinPage; 2],
+    sources: [Sources; 2],
+    output: Box<[OutputColumn]>,
+    output_schema: SchemaRef,
+    page_rows: NonZeroUsize,
+    /// Of the conditions on a pair.
+    statement: Option<Arc<StatementContext>>,
+    plan: Mutex<Option<HashJoinPlan>>,
+    /// Between the starts of the two runs.
+    built: Mutex<Option<Arc<HashJoin>>>,
+    /// Whether the build input alone decided that the join has no row.
+    settled: OnceLock<bool>,
+}
+
+type Ctx = TaskContext<TiForthTypes>;
+type Step = Result<OpOutput<Batch>, ArrowError>;
+
+impl Join {
+    /// The join hands on pages of up to `page_rows` rows.
+    pub(super) unsafe fn new(
+        native: &NativeJoin,
+        [left, right]: [&NativePage<'_>; 2],
+        page_rows: usize,
+    ) -> Result<Self, Failure> {
+        let inputs = unsafe { [JoinInput::new(left)?, JoinInput::new(right)?] };
+        let sources =
+            |page: &NativePage<'_>| unsafe { Sources::new(page.sources, page.source_count) };
+        let conditions = unsafe { native.conditions.as_ref() };
+        let pages = [JoinPage::new(&inputs[0])?, JoinPage::new(&inputs[1])?];
+        let plan = unsafe { native.plan(inputs) }?;
+        Ok(Self {
+            mode: plan.mode,
+            build_side: plan.build_side,
+            pages,
+            sources: [sources(left)?, sources(right)?],
+            output: plan.output.clone(),
+            output_schema: plan.output_schema.clone(),
+            page_rows: NonZeroUsize::new(page_rows)
+                .ok_or_else(|| Failure::protocol("a TiFlash join with pages of no row"))?,
+            statement: conditions.map(|plan| plan.prepared.statement().clone()),
+            plan: Mutex::new(Some(plan)),
+            built: Mutex::default(),
+            settled: OnceLock::new(),
+        })
+    }
+
+    /// The position of an input among the left and the right one.
+    fn side(&self, build: bool) -> usize {
+        usize::from((self.build_side == BuildSide::Right) == build)
+    }
+
+    pub(super) fn input(&self, build: bool) -> &JoinPage {
+        &self.pages[self.side(build)]
+    }
+
+    /// The columns of a result page, for a probe page of the columns `page`.
+    pub(super) fn place<'a>(&self, page: &[Placed<'a>]) -> Result<Vec<Placed<'a>>, Failure> {
+        let probe = self.side(false);
+        let columns = self.output.iter().zip(self.output_schema.fields());
+        let place = |(column, field): (&OutputColumn, &arrow_schema::FieldRef)| {
+            let nullable = field.is_nullable();
+            match *column {
+                OutputColumn::Input(InputColumn { side, slot: at })
+                    if usize::from(side == BuildSide::Right) == probe =>
+                {
+                    let mut placed = slot(page, at)?;
+                    placed.nulled |= nullable;
+                    Ok(placed)
+                }
+                _ => Ok(ColumnSource::Added { nullable }.into()),
+            }
+        };
+        columns.map(place).collect()
+    }
+
+    pub(super) fn output_schema(&self) -> &SchemaRef {
+        &self.output_schema
+    }
+
+    /// The sources of a result page: those of the probe page, then those of the
+    /// build input, each if the join returns rows of that side.
+    pub(super) fn named(&self) -> Sources {
+        use JoinMode::*;
+        let (probe, build) = match self.mode {
+            Inner | ProbeOuter | BuildOuter | FullOuter => (true, true),
+            Semi | Anti | Mark | AntiMark => (true, false),
+            BuildSemi | BuildAnti | BuildMark | BuildAntiMark => (false, true),
+        };
+        let of = |build, returned: bool| {
+            let sources = self.sources[self.side(build)].columns();
+            sources.iter().filter(move |_| returned)
+        };
+        of(false, probe).chain(of(true, build)).cloned().collect()
+    }
+
+    /// Whether the join has no row whatever the probe input is. The build run
+    /// has ended.
+    pub(super) fn is_settled(&self) -> bool {
+        self.settled.get() == Some(&true)
+    }
+
+    /// The sink of the run that builds the join on `lanes` lanes, from the
+    /// columns `slots` of its pages.
+    pub(super) fn open(
+        self: &Arc<Self>,
+        lanes: usize,
+        slots: Box<[usize]>,
+    ) -> Result<SharedSinkOp<TiForthTypes>, Failure> {
+        let plan = self.plan.lock().unwrap().take();
+        let plan = plan.ok_or_else(|| Failure::protocol("a TiFlash join is built twice"))?;
+        let execution = HashJoinExecution {
+            build_tasks: tasks(lanes)?,
+            // The probe says how many there are.
+            probe_tasks: NonZeroUsize::MIN,
+            probe_channels: [0].into(),
+            output_rows: self.page_rows,
+        };
+        let sources = self.sources.each_ref().map(|side| side.columns().to_vec());
+        let lane_memory = Arc::new(stream::LaneMemory::default());
+        let memory = HostMemory::new(lane_memory.clone());
+        let config = self.statement.as_ref().map(stream::lane_config);
+        let config = config.unwrap_or_default();
+        let table = HashJoinTemplate::bind(plan, execution, false)
+            .and_then(|join| join.keeping(sources)?.instance(memory, config, None));
+        lane_memory.check_protocol()?;
+        let table = Arc::new(table.map_err(|error| Failure::run(error.into()))?);
+        *self.built.lock().unwrap() = Some(table.clone());
+        Ok(Arc::new(Build {
+            join: self.clone(),
+            table,
+            slots,
+        }))
+    }
+
+    /// The pipe of the run that probes the join on `lanes` lanes.
+    pub(super) fn probe(
+        self: &Arc<Self>,
+        lanes: usize,
+    ) -> Result<SharedPipeOp<TiForthTypes>, Failure> {
+        let table = self.built.lock().unwrap().take();
+        let table = table.ok_or_else(|| Failure::protocol("a TiFlash join without its build"))?;
+        let probe = table.probe_by(tasks(lanes)?);
+        Ok(Arc::new(Probe {
+            join: self.clone(),
+            probe: probe.map_err(|error| Failure::run(error.into()))?,
+        }))
+    }
+}
+
+fn tasks(lanes: usize) -> Result<NonZeroUsize, Failure> {
+    NonZeroUsize::new(lanes).ok_or_else(|| Failure::protocol("a TiFlash join without a lane"))
+}
+
+struct Build {
+    join: Arc<Join>,
+    table: Arc<HashJoin>,
+    slots: Box<[usize]>,
+}
+
+impl SinkOperator<TiForthTypes> for Build {
+    fn name(&self) -> &str {
+        "hash-join-build"
+    }
+
+    fn sink(&self, ctx: &Ctx, lane: usize, batch: Option<Batch>) -> Step {
+        let declare = |batch: Batch| {
+            let page = batch.page().project(&self.slots)?;
+            self.join.input(true).declare(&batch, &page)
+        };
+        let batch = batch.map(declare).transpose()?;
+        self.table.sink(ctx, lane, batch)
+    }
+
+    /// TiFlash can start a lane of the probe run once the same lane of this run
+    /// has ended. So every lane stays until the whole table is there.
+    fn frontend(&self) -> Vec<TaskGroup<TiForthTypes>> {
+        let mut groups = SinkOperator::<TiForthTypes>::frontend(&*self.table);
+        let (join, table) = (self.join.clone(), self.table.clone());
+        let settle = Task::new("hash-join-settle", move |_: &Ctx, _| {
+            let settled = table.is_settled()?;
+            join.settled.get_or_init(|| settled);
+            Ok(TaskStatus::Finished)
+        });
+        groups.push(TaskGroup::new("hash-join-settle", settle, 1));
+        groups
+    }
+}
+
+struct Probe {
+    join: Arc<Join>,
+    probe: HashJoinProbe,
+}
+
+impl PipeOperator<TiForthTypes> for Probe {
+    fn name(&self) -> &str {
+        PipeOperator::<TiForthTypes>::name(&self.probe)
+    }
+
+    fn pipe(&self, ctx: &Ctx, lane: usize, batch: Option<Batch>) -> Step {
+        let page = self.join.input(false);
+        let batch = batch.map(|batch| page.declare(&batch, batch.page()));
+        self.probe.pipe(ctx, lane, batch.transpose()?)
+    }
+
+    fn implicit_source(&self) -> Option<SharedSourceOp<TiForthTypes>> {
+        self.probe.implicit_source()
+    }
+
+    fn has_drain(&self) -> bool {
+        PipeOperator::<TiForthTypes>::has_drain(&self.probe)
+    }
+
+    fn drain(&self, ctx: &Ctx, lane: usize) -> Step {
+        self.probe.drain(ctx, lane)
+    }
+}
+
+#[cfg(test)]
+mod runs;
 #[cfg(test)]
 mod tests {
     use super::super::plan::tests::{bigint, conditions};
@@ -221,7 +534,7 @@ mod tests {
         }
     }
 
-    fn equal(left: usize, right: usize) -> Key {
+    pub(super) fn equal(left: usize, right: usize) -> Key {
         Key {
             left,
             right,
@@ -231,7 +544,7 @@ mod tests {
     }
 
     /// An inner join that builds its right input and has no conditions.
-    fn join(keys: &[Key], output: &[usize]) -> NativeJoin {
+    pub(super) fn join(keys: &[Key], output: &[usize]) -> NativeJoin {
         NativeJoin {
             mode: 0,
             build_left: false,

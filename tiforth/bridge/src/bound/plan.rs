@@ -15,7 +15,7 @@ use arrow_schema::Schema;
 use std::ffi::{CStr, c_char};
 use std::sync::OnceLock;
 use tiforth_expression::BoundExpression;
-use tiforth_functions::scalar::{ResultType, SessionCapabilities};
+use tiforth_functions::scalar::{BOOLEAN, ResultType, SessionCapabilities};
 use tiforth_host_binding::{
     CallMetadata, CarrierSupport, Constant, ConstantError, ConstantKind, ConstantValue,
     DecimalCarrier, Decline, HostBinding, HostTree, NodeBinding, NodeKind, ScalarSig, TreeError,
@@ -24,7 +24,7 @@ use tiforth_host_binding::{
 use tiforth_operator::{TiForthTypes, projection::Projection, selection::SelectionPlan};
 use tiforth_types::{
     DecimalIntermediate, DecimalIntermediateLayout, LogicalField, LogicalSchema, PhysicalLayout,
-    mysql::WireFieldType, statement::KnownSourceFlags,
+    SqlKind, SqlType, mysql::WireFieldType, statement::KnownSourceFlags,
 };
 
 /// `BoundFlashField`: a node's tipb `FieldType` on the bound path. It adds
@@ -53,27 +53,73 @@ pub struct Expr {
     arity: usize,
 }
 
-/// `BoundFlashResult`: an input column that the expression below computes in
-/// the same fragment.
+const MARK: SqlType = SqlType {
+    kind: SqlKind::Signed {
+        original_bits: 8,
+        display_width: None,
+    },
+};
+
+/// `BoundFlashResult`: an input column that a member below computes in the same
+/// fragment.
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub struct Below<'a> {
-    /// Null for a column of the host.
+    /// Null for a column of the host, and for one that no expression computes.
     plan: Option<&'a Plan>,
     index: usize,
+    /// The result can be NULL though its expression is not.
+    nulled: bool,
+    /// Without a plan: whether the row passed a Filter. TiForth has a truth value
+    /// there, whatever the plan declares.
+    truth: bool,
+    /// Without a plan: whether the row has a partner in a join, which TiForth
+    /// returns as a TINYINT.
+    mark: bool,
 }
 
 impl<'a> Below<'a> {
-    fn result(self) -> Result<Option<&'a BoundExpression>, Failure> {
+    fn result(self) -> Result<Option<(ResultType, PhysicalLayout)>, Failure> {
+        let own = match (self.truth, self.mark) {
+            (true, _) => Some(BOOLEAN),
+            (_, true) => Some(MARK),
+            _ => None,
+        };
+        if let Some(sql_type) = own {
+            let ty = ResultType {
+                sql_type,
+                nullable: self.nulled,
+            };
+            return Ok(Some((ty, PhysicalLayout::Default)));
+        }
         self.plan
             .map(|plan| {
-                plan.outputs
-                    .get(self.index)
-                    .map(|(_, bound)| bound)
-                    .ok_or_else(|| Failure::protocol("no such result below a TiFlash expression"))
+                let (_, bound) = plan.outputs.get(self.index).ok_or_else(|| {
+                    Failure::protocol("no such result below a TiFlash expression")
+                })?;
+                let mut ty = bound.result_type();
+                ty.nullable |= self.nulled;
+                Ok((ty, bound.physical_layout()))
             })
             .transpose()
     }
+}
+
+/// The types and layouts of columns that TiFlash declares as `source`. Each has
+/// an entry in `below`. A result of the fragment has the type and layout it has
+/// there, as it does as an operand in one expression: a comparison declared
+/// BIGINT is a Boolean, and a DECIMAL keeps Go's working words.
+pub(super) fn columns_over(
+    source: &[FieldType],
+    below: &[Below<'_>],
+) -> Result<Vec<(ResultType, PhysicalLayout)>, Failure> {
+    let host = |ty: &FieldType| host_binding().column(&wire_field(*ty, "", 0));
+    (source.iter().zip(below))
+        .map(|(ty, below)| match below.result()? {
+            Some(result) => Ok(result),
+            None => Ok((host(ty).map_err(declined)?, PhysicalLayout::Default)),
+        })
+        .collect()
 }
 
 /// `BoundFlashExpr::tag`.
@@ -369,10 +415,7 @@ impl HostTree for Tree<'_> {
 /// native. Invalid bridge input and failures preparing a bound plan fail
 /// the statement.
 ///
-/// `below` has an entry for each column of `source`. A result of the fragment
-/// binds with the type and layout it has there, as it does as an operand in one
-/// expression: a comparison declared BIGINT is a Boolean, and a DECIMAL keeps
-/// Go's working words.
+/// The columns are those of [`columns_over`].
 pub unsafe fn bind_over(
     source: &[FieldType],
     below: &[Below<'_>],
@@ -382,23 +425,10 @@ pub unsafe fn bind_over(
     dag: &DagSettings,
 ) -> Result<Plan, Failure> {
     let binding = host_binding();
-    let mut layouts = vec![PhysicalLayout::Default; source.len()];
-    let input = source
-        .iter()
-        .zip(below)
-        .zip(&mut layouts)
+    let (input, layouts): (Vec<_>, Vec<_>) = (columns_over(source, below)?.into_iter())
         .enumerate()
-        .map(|(i, ((t, below), layout))| {
-            let column = match below.result()? {
-                Some(result) => {
-                    *layout = result.physical_layout();
-                    result.result_type()
-                }
-                None => binding.column(&wire_field(*t, "", 0)).map_err(declined)?,
-            };
-            Ok((i.to_string(), column))
-        })
-        .collect::<Result<Vec<_>, Failure>>()?;
+        .map(|(i, (ty, layout))| ((i.to_string(), ty), layout))
+        .unzip();
     let declared = fields(&input);
     let schema = LogicalSchema::new(&declared)
         .and_then(|schema| schema.with_layouts(&layouts))
@@ -458,14 +488,45 @@ unsafe fn bind(
     filter: bool,
     dag: &DagSettings,
 ) -> Result<Plan, Failure> {
-    unsafe { bind_over(source, &vec![HOST; source.len()], exprs, roots, filter, dag) }
+    unsafe {
+        bind_over(
+            source,
+            &vec![Below::HOST; source.len()],
+            exprs,
+            roots,
+            filter,
+            dag,
+        )
+    }
 }
 
 #[cfg(test)]
-const HOST: Below<'static> = Below {
-    plan: None,
-    index: 0,
-};
+impl<'a> Below<'a> {
+    pub(super) const HOST: Below<'static> = Below {
+        plan: None,
+        index: 0,
+        nulled: false,
+        truth: false,
+        mark: false,
+    };
+    pub(super) const PASSED: Below<'static> = Below {
+        truth: true,
+        ..Self::HOST
+    };
+    pub(super) const MARK: Below<'static> = Below {
+        nulled: true,
+        mark: true,
+        ..Self::HOST
+    };
+
+    pub(super) fn of(plan: &'a Plan, index: usize) -> Self {
+        Self {
+            plan: Some(plan),
+            index,
+            ..Self::HOST
+        }
+    }
+}
 
 #[cfg(test)]
 pub(super) mod tests {
@@ -477,7 +538,7 @@ pub(super) mod tests {
     use tiforth_functions::statement::StatementContext;
     use tiforth_host_binding::ScalarSig as S;
     use tiforth_test_expression::Program;
-    use tiforth_types::{DateTimeValue, SqlKind};
+    use tiforth_types::DateTimeValue;
 
     const UNSIGNED: i32 = 32;
 
@@ -515,6 +576,8 @@ pub(super) mod tests {
         assert_eq!(offset_of!(Expr, size), 64);
         assert_eq!(offset_of!(Expr, children), 72);
         assert_eq!(offset_of!(Expr, arity), 80);
+        assert_eq!(size_of::<Below<'_>>(), 24);
+        assert_eq!(offset_of!(Below<'_>, mark), 18);
     }
 
     #[test]
@@ -577,7 +640,7 @@ pub(super) mod tests {
             let plan = unsafe {
                 super::super::tiflash_bind_plan(
                     &field,
-                    &HOST,
+                    &Below::HOST,
                     1,
                     std::ptr::null(),
                     0,
@@ -821,12 +884,7 @@ pub(super) mod tests {
             let output = stream::execute_fragment(
                 &[
                     stream::PlannedPipe::over_whole_page(&first),
-                    stream::PlannedPipe {
-                        plan,
-                        budget: None,
-                        inputs: kept,
-                        carried: &[],
-                    },
+                    stream::PlannedPipe::new(plan, kept, &[]),
                 ],
                 offered,
                 flags.len(),
@@ -837,7 +895,7 @@ pub(super) mod tests {
     }
 
     /// `x + 1` over one BIGINT column.
-    fn plus_one() -> Plan {
+    pub(in super::super) fn plus_one() -> Plan {
         let field = bigint(0);
         let nodes = [
             node(field, COLUMN, 0, S::UNSPECIFIED, &[]),
@@ -856,12 +914,7 @@ pub(super) mod tests {
         let filter = unsafe { bind(&[field], &predicate, &[0], true, &dag()) }.unwrap();
         let plan = plus_one();
         let member = |plan, inputs, carried| {
-            stream::Member::Expression(stream::PlannedPipe {
-                plan,
-                budget: None,
-                inputs,
-                carried,
-            })
+            stream::Member::Expression(stream::PlannedPipe::new(plan, inputs, carried))
         };
         let flags = [1_i64, 0, 1, 1, 1];
         let first = [10_i64, 20, 30, 40, 50];
@@ -915,6 +968,40 @@ pub(super) mod tests {
         unsafe { bind(&[field, field], &nodes, &roots, true, &dag()) }.unwrap()
     }
 
+    /// A Filter of the rows without a partner, which a join below marks.
+    pub(in super::super) fn unmatched() -> Plan {
+        let field = bigint(0);
+        let nodes = [
+            node(field, COLUMN, 0, S::UNSPECIFIED, &[]),
+            node(field, CALL, 0, S::UNARY_NOT_INT, &[0]),
+        ];
+        unsafe { bind_over(&[field], &[Below::MARK], &nodes, &[1], true, &dag()) }.unwrap()
+    }
+
+    /// `x < y` over two BIGINT columns.
+    pub(in super::super) fn comparison() -> Plan {
+        let field = bigint(0);
+        let nodes = [
+            node(field, COLUMN, 0, S::UNSPECIFIED, &[]),
+            node(field, COLUMN, 1, S::UNSPECIFIED, &[]),
+            node(field, CALL, 0, S::LT_INT, &[0, 1]),
+        ];
+        unsafe { bind(&[field, field], &nodes, &[2], false, &dag()) }.unwrap()
+    }
+
+    /// A Filter `x + 1 < y` over two BIGINT columns.
+    pub(in super::super) fn next_is_less() -> Plan {
+        let field = bigint(0);
+        let nodes = [
+            node(field, COLUMN, 0, S::UNSPECIFIED, &[]),
+            node(field, COLUMN, 1, S::UNSPECIFIED, &[]),
+            node(field, INT64, 1, S::UNSPECIFIED, &[]),
+            node(field, CALL, 0, S::PLUS_INT, &[0, 2]),
+            node(field, CALL, 0, S::LT_INT, &[3, 1]),
+        ];
+        unsafe { bind(&[field, field], &nodes, &[4], true, &dag()) }.unwrap()
+    }
+
     fn expand(levels: &NativeLevels) -> stream::Member<'_> {
         stream::Member::Expand(unsafe { levels.get() }.unwrap().unwrap())
     }
@@ -927,12 +1014,7 @@ pub(super) mod tests {
         const NOT_NULL: i32 = 1;
         let (plan, by_key, by_id) = (plus_one(), is_true(0), is_true(UNSIGNED | NOT_NULL));
         let member = |plan, inputs, carried| {
-            stream::Member::Expression(stream::PlannedPipe {
-                plan,
-                budget: None,
-                inputs,
-                carried,
-            })
+            stream::Member::Expression(stream::PlannedPipe::new(plan, inputs, carried))
         };
         let levels = [
             [Level::null(0), Level::null(1), Level::number(0)],
@@ -993,14 +1075,8 @@ pub(super) mod tests {
     fn a_level_names_no_row_of_the_columns_it_makes_null() {
         const NOT_NULL: i32 = 1;
         let (by_value, by_id) = (is_true(0), is_true(UNSIGNED | NOT_NULL));
-        let filter = |plan, inputs| {
-            stream::Member::Expression(stream::PlannedPipe {
-                plan,
-                budget: None,
-                inputs,
-                carried: &[],
-            })
-        };
+        let filter =
+            |plan, inputs| stream::Member::Expression(stream::PlannedPipe::new(plan, inputs, &[]));
         let (on_value, on_id) = (filter(&by_value, &[0]), filter(&by_id, &[1]));
         let columns: Vec<_> = (0..3)
             .flat_map(|id| [Level::input(0), Level::number(id)])
@@ -1096,10 +1172,7 @@ pub(super) mod tests {
         let result = &below.outputs[0].1;
         assert_eq!(result.physical_layout(), WORDS);
         assert!(!result.result_type().nullable);
-        let input = [Below {
-            plan: Some(&below),
-            index: 0,
-        }];
+        let input = [Below::of(&below, 0)];
         let above = unsafe { bind_over(&[target], &input, &square, &[1], false, &dag()) }.unwrap();
         let levels = [Level::null(0), Level::input(0)];
         let levels = NativeLevels::new(2, &levels);
@@ -1154,12 +1227,8 @@ pub(super) mod tests {
             (&[], &[]),
             (&[0, 0], &[]),
         ] {
-            let member = stream::Member::Expression(stream::PlannedPipe {
-                plan: &plan,
-                budget: None,
-                inputs,
-                carried,
-            });
+            let member =
+                stream::Member::Expression(stream::PlannedPipe::new(&plan, inputs, carried));
             let failure = Composition::new(1, &[member]).err().unwrap();
             assert_eq!(failure.origin, b"tiforth_protocol\0");
         }
@@ -1892,10 +1961,7 @@ pub(super) mod tests {
         ];
         let first = unsafe { bind(&[operand, operand], &divide, &[2], false, &dag()) }.unwrap();
         assert_eq!(first.outputs[0].1.physical_layout(), WORDS);
-        let below = [Below {
-            plan: Some(&first),
-            index: 0,
-        }];
+        let below = [Below::of(&first, 0)];
         // 0.1667 and 6 as Go's `codec.EncodeDecimal` sends them.
         let constant = |ty, encoded: &'static [u8]| {
             let mut constant = node(ty, DECIMAL, 0, S::UNSPECIFIED, &[]);
@@ -1935,10 +2001,7 @@ pub(super) mod tests {
             .unwrap_or_else(|failure| panic!("{failure:?}"));
             assert_eq!(output, [(13, written(expected))]);
         }
-        let missing = [Below {
-            plan: Some(&first),
-            index: 1,
-        }];
+        let missing = [Below::of(&first, 1)];
         let column = [node(quotient, COLUMN, 0, S::UNSPECIFIED, &[])];
         let failure = unsafe { bind_over(&[quotient], &missing, &column, &[0], false, &dag()) }
             .err()
@@ -1973,10 +2036,7 @@ pub(super) mod tests {
             node(field, CALL, 0, S::GT_INT, &[0, 1]),
         ];
         let first = unsafe { bind(&[field], &compare, &[2], false, &dag()) }.unwrap();
-        let below = [Below {
-            plan: Some(&first),
-            index: 0,
-        }];
+        let below = [Below::of(&first, 0)];
         let add = [
             node(field, COLUMN, 0, S::UNSPECIFIED, &[]),
             node(field, INT64, 1, S::UNSPECIFIED, &[]),

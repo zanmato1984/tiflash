@@ -931,6 +931,38 @@ pub(crate) mod testing {
         }
     }
 
+    /// A page of BIGINT columns of the same length. It holds them until the
+    /// bridge releases it, as a page of TiFlash holds its Block.
+    pub(crate) fn block(columns: &[&[Option<i64>]]) -> Page {
+        struct Block {
+            _values: Vec<(Vec<i64>, Vec<u8>)>,
+            columns: Vec<Column>,
+        }
+        unsafe extern "C" fn release(block: *mut c_void) {
+            drop(unsafe { Box::from_raw(block.cast::<Block>()) });
+        }
+        let copy = |column: &&[Option<i64>]| {
+            // The word of a NULL means nothing.
+            let values = column.iter().map(|value| value.unwrap_or(99)).collect();
+            let nulls = column.iter().map(|value| value.is_none().into()).collect();
+            (values, nulls)
+        };
+        let values: Vec<(Vec<i64>, Vec<u8>)> = columns.iter().map(copy).collect();
+        let column = |(values, nulls): &(Vec<i64>, Vec<u8>)| bigints(values, Some(nulls));
+        let block = Box::new(Block {
+            columns: values.iter().map(column).collect(),
+            _values: values,
+        });
+        Page {
+            columns: block.columns.as_ptr(),
+            width: columns.len(),
+            rows: columns.first().map_or(0, |column| column.len()),
+            owner: Box::into_raw(block).cast(),
+            release,
+            boundary: ptr::null_mut(),
+        }
+    }
+
     unsafe extern "C" fn words(values: *const c_void, first: usize, rows: usize, words: *mut u8) {
         let values = unsafe { values.cast::<[u8; 32]>().add(first) };
         unsafe { ptr::copy_nonoverlapping(values, words.cast(), rows) }
@@ -1052,17 +1084,18 @@ pub(crate) mod native {
     }
 
     /// The written coefficients or integers of one result, by its kind:
-    /// Int64 (0), UInt64 (1), Decimal128 (13) or Decimal256 (14).
+    /// Int64 (0), UInt64 (1), Boolean (2), Int8 (6), Decimal128 (13) or
+    /// Decimal256 (14).
     ///
     /// # Safety
     /// `output` describes `rows` values the host has not released.
     pub(crate) unsafe fn values(output: &Output, rows: usize) -> (u32, Vec<Option<i256>>) {
+        let set = |bits: *const u8, bit: usize| {
+            let byte = unsafe { *bits.add(bit / 8) };
+            byte & (1 << (bit % 8)) != 0
+        };
         let valid = |row: usize| {
-            output.validity.is_null() || {
-                let bit = output.valid_offset + row;
-                let byte = unsafe { *output.validity.add(bit / 8) };
-                byte & (1 << (bit % 8)) != 0
-            }
+            output.validity.is_null() || set(output.validity, output.valid_offset + row)
         };
         let values = (0..rows)
             .map(|row| {
@@ -1070,6 +1103,11 @@ pub(crate) mod native {
                     match output.kind {
                         0 => i256::from_i128(i128::from(*output.values.cast::<i64>().add(row))),
                         1 => i256::from_i128(i128::from(*output.values.cast::<u64>().add(row))),
+                        2 => i256::from_i128(i128::from(set(
+                            output.values.cast(),
+                            output.bit_offset + row,
+                        ))),
+                        6 => i256::from_i128(i128::from(*output.values.cast::<i8>().add(row))),
                         13 => i256::from_i128(*output.values.cast::<i128>().add(row)),
                         14 => *output.values.cast::<i256>().add(row),
                         kind => panic!("unexpected result kind {kind}"),

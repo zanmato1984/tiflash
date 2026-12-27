@@ -12,10 +12,8 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-// BoundPlan.h must precede the `eq` macro that TestUtils/mockExecutor.h defines.
-// clang-format off
-#include "../../../../tiforth/native/tiflash-bound/BoundPlan.h"
-// clang-format on
+// TiForthExecutorTest.h must precede the `eq` macro of TestUtils/mockExecutor.h.
+#include "TiForthExecutorTest.h"
 
 #include <Common/TiFlashException.h>
 #include <DataTypes/DataTypeFactory.h>
@@ -24,32 +22,14 @@
 #include <Flash/Coprocessor/DAGCodec.h>
 #include <Flash/Planner/PhysicalPlan.h>
 #include <Flash/Planner/PhysicalPlanVisitor.h>
-#include <Flash/executeQuery.h>
 #include <IO/Buffer/WriteBufferFromString.h>
-#include <Interpreters/Context.h>
 #include <TestUtils/ColumnGenerator.h>
-#include <TestUtils/ExecutorTestUtils.h>
-#include <TestUtils/mockExecutor.h>
 #include <TiDB/Decode/TypeMapping.h>
-#include <TiDB/Schema/TiDB.h>
-
-#pragma GCC diagnostic push
-#pragma GCC diagnostic ignored "-Wunused-parameter"
-#include <Poco/JSON/Object.h>
-#include <Poco/JSON/Parser.h>
-#pragma GCC diagnostic pop
-
-#include <ext/scope_guard.h>
-#include <functional>
-#include <map>
-#include <tuple>
 
 namespace DB::tests
 {
 namespace
 {
-constexpr size_t WHOLE_BLOCK = 65536;
-
 String slotOf(Int64 slot)
 {
     WriteBufferFromOwnString out;
@@ -65,65 +45,11 @@ ASTPtr null()
 {
     return lit(Field(Null()));
 }
-
-// Go declares a comparison, and BIGINT arithmetic over signed operands, as
-// signed BIGINT, where the mock declares every such call UNSIGNED.
-void signedCalls(tipb::Expr & expr)
-{
-    if (expr.tp() != tipb::ExprType::ScalarFunc)
-        return;
-    expr.mutable_field_type()->set_flag(expr.field_type().flag() & ~static_cast<UInt32>(TiDB::ColumnFlagUnsigned));
-    for (auto & child : *expr.mutable_children())
-        signedCalls(child);
-}
-
-std::shared_ptr<tipb::DAGRequest> likeTiDB(std::shared_ptr<tipb::DAGRequest> request)
-{
-    auto * executor = request->mutable_root_executor();
-    while (!executor->has_tbl_scan())
-    {
-        if (executor->has_selection())
-        {
-            for (auto & condition : *executor->mutable_selection()->mutable_conditions())
-                signedCalls(condition);
-            executor = executor->mutable_selection()->mutable_child();
-        }
-        else if (executor->has_projection())
-        {
-            for (auto & expr : *executor->mutable_projection()->mutable_exprs())
-                signedCalls(expr);
-            executor = executor->mutable_projection()->mutable_child();
-        }
-        else if (executor->has_limit())
-            executor = executor->mutable_limit()->mutable_child();
-        else if (executor->has_aggregation())
-            executor = executor->mutable_aggregation()->mutable_child();
-        else if (executor->has_expand2())
-            executor = executor->mutable_expand2()->mutable_child();
-        else
-            throw Exception("likeTiDB expects unary executors over a table scan");
-    }
-    return request;
-}
 } // namespace
 
-class TiForthExpandTest : public ExecutorTest
+class TiForthExpandTest : public TiForthExecutorTest
 {
 public:
-    void SetUp() override
-    {
-        ExecutorTest::SetUp();
-        enablePipeline(true);
-        const auto & settings = context.context->getSettingsRef();
-        was_enabled = settings.tiforth_enabled;
-        was_receipt = settings.tiforth_route_receipt;
-    }
-    void TearDown() override
-    {
-        context.context->setSetting("tiforth_enabled", Field(was_enabled));
-        context.context->setSetting("tiforth_route_receipt", Field(was_receipt));
-        ExecutorTest::TearDown();
-    }
     void initializeContext() override
     {
         ExecutorTest::initializeContext();
@@ -136,65 +62,6 @@ public:
     }
 
     auto sales() { return context.scan("test_db", "sales"); }
-
-    struct Arm
-    {
-        Blocks blocks;
-        std::map<String, String> engines;
-        // What each executor reports to TiDB's EXPLAIN ANALYZE.
-        std::map<String, size_t> rows;
-
-        ColumnsWithTypeAndName result() const { return vstackBlocks(Blocks(blocks)).getColumnsWithTypeAndName(); }
-    };
-
-    Arm runArm(
-        const std::shared_ptr<tipb::DAGRequest> & request,
-        bool enabled,
-        size_t lanes = 1,
-        size_t block_size = WHOLE_BLOCK)
-    {
-        context.context->setSetting("tiforth_enabled", Field(UInt64(enabled)));
-        context.context->setSetting("tiforth_route_receipt", Field(UInt64(1)));
-        context.context->setSetting("max_block_size", Field(UInt64(block_size)));
-        TiForthBound::ReceiptProbe probe;
-        TiForthBound::installReceiptProbe(&probe);
-        SCOPE_EXIT({ TiForthBound::installReceiptProbe(nullptr); });
-        Arm arm;
-        DAGContext dag(*request, dag_context_ptr->log->identifier(), lanes);
-        TiFlashTestEnv::setUpTestContext(*context.context, &dag, context.mockStorage(), TestType::EXECUTOR_TEST);
-        queryExecute(*context.context, /*internal=*/true)
-            ->execute([&arm](const Block & block) { arm.blocks.push_back(block); })
-            .verify();
-        for (const auto & [id, profiles] : dag.getOperatorProfileInfosMap())
-            for (const auto & profile : profiles)
-                arm.rows[id] += profile->rows;
-        std::lock_guard lock(probe.mutex);
-        for (const auto & line : probe.records)
-        {
-            const auto record = Poco::JSON::Parser().parse(line).extract<Poco::JSON::Object::Ptr>();
-            if (record->has("engine"))
-                arm.engines[record->getValue<String>("plan_id")] = record->getValue<String>("engine");
-        }
-        return arm;
-    }
-
-    // Both arms hand on the same rows, and TiForth runs every executor. The
-    // final projection TiFlash adds for its client stays native.
-    void expectSameRows(const std::shared_ptr<tipb::DAGRequest> & request)
-    {
-        for (const size_t lanes : {1, 10})
-            for (const size_t block_size : {size_t(1), size_t(2), WHOLE_BLOCK})
-            {
-                SCOPED_TRACE(fmt::format("lanes={} block_size={}", lanes, block_size));
-                const auto off = runArm(request, false, lanes, block_size);
-                const auto on = runArm(request, true, lanes, block_size);
-                ASSERT_COLUMNS_EQ_UR(off.result(), on.result());
-                EXPECT_EQ(on.rows, off.rows);
-                for (const auto & [id, engine] : on.engines)
-                    if (!id.ends_with(":final_projection"))
-                        EXPECT_NE(engine, "native") << id;
-            }
-    }
 
     // GROUP BY a, b WITH ROLLUP over the three columns of `child`.
     static auto rollup(DAGRequestBuilder child, const ASTPtr & a, const ASTPtr & b, const ASTPtr & c)
@@ -247,9 +114,6 @@ public:
             EXPECT_EQ(e.message(), reason);
         }
     }
-
-private:
-    UInt64 was_enabled = 0, was_receipt = 0;
 };
 
 // One block gives one block for each level, first to last, before the next
