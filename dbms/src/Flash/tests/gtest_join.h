@@ -28,6 +28,13 @@ namespace tests
 class JoinTestRunner : public DB::tests::ExecutorTest
 {
 public:
+    // TiForth runs the joins of a pipeline when it is on.
+    bool runsTiForth() const
+    {
+        const auto & settings = context.context->getSettingsRef();
+        return settings.enable_resource_control && settings.tiforth_enabled;
+    }
+
     void initializeContext() override
     {
         ExecutorTest::initializeContext();
