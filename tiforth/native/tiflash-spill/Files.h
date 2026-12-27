@@ -12,6 +12,11 @@
 
 #include "SpillBridge.h"
 
+namespace DB
+{
+class Context;
+}
+
 namespace DB::TiForthSpill
 {
 /// What a file may hold before it takes no more runs. A file can pass a limit
@@ -50,6 +55,8 @@ public:
     /// Deletes every file. No extent may be in use.
     ~Files();
 
+    const SpillConfig config;
+
     UInt64 maxReadAheadBytes() const { return config.max_cached_data_bytes_in_spiller; }
 
     static size_t frameBound(size_t page_bytes);
@@ -76,7 +83,6 @@ private:
     std::list<File> open();
     void deleteUnused();
 
-    const SpillConfig config;
     const FileLimits limits;
     const LoggerPtr log;
 
@@ -90,6 +96,9 @@ private:
 };
 
 using FilesPtr = std::shared_ptr<Files>;
+
+/// Files with the settings of `ctx`, whose names begin with `name`.
+FilesPtr openFiles(const Context & ctx, const String & name, const LoggerPtr & log);
 
 /// The callbacks hold `files` until the bridge releases them.
 FlashSpillFiles bridge(const FilesPtr & files);

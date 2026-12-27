@@ -12,6 +12,7 @@
 #include <IO/Compression/CompressionSettings.h>
 #include <IO/FileProvider/EncryptionPath.h>
 #include <IO/FileProvider/FileProvider.h>
+#include <Interpreters/Context.h>
 #include <Poco/File.h>
 #include <city.h>
 #include <common/logger_useful.h>
@@ -422,6 +423,21 @@ void releaseExtent(void * files, void * file) noexcept
 void release(void * files) noexcept
 { delete static_cast<FilesPtr *>(files); }
 } // namespace
+
+FilesPtr openFiles(const Context & ctx, const String & name, const LoggerPtr & log)
+{
+    const auto & settings = ctx.getSettingsRef();
+    const UInt64 rows = settings.max_spilled_rows_per_file;
+    const UInt64 bytes = settings.max_spilled_bytes_per_file;
+    const SpillConfig config(
+        ctx.getTemporaryPath(),
+        name,
+        settings.max_cached_data_bytes_in_spiller,
+        rows,
+        bytes,
+        ctx.getFileProvider());
+    return std::make_shared<Files>(config, FileLimits{.rows = rows, .bytes = bytes}, log);
+}
 
 FlashSpillFiles bridge(const FilesPtr & files)
 {

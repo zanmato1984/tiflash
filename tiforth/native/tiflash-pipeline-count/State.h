@@ -25,6 +25,10 @@ namespace DB::TiForthBound
 {
 class FragmentBoundaryReceipt;
 }
+namespace DB::TiForthSpill
+{
+class AggregateSpill;
+}
 
 extern "C" {
 struct CountFragment;
@@ -118,9 +122,20 @@ struct CountStats
 };
 int scheduled_count_open(const BoundCountPlan *, FlashCountHost, bool (*)(void *), CountFragment **);
 int scheduled_count_offer(CountFragment *, const BoundFlashPage *);
+// Temporary files for the groups of a fragment's lanes. A lane that `requested`
+// tells to writes its groups out, which take `held` bytes. Another lane can ask for
+// it once the input of all lanes has ended.
+struct CountSpill
+{
+    FlashSpillFiles files;
+    void * state;
+    bool (*requested)(void *, size_t lane, size_t held);
+};
+// The files are the fragment's, also when it cannot be opened.
 int scheduled_count_parallel_open(
     const BoundCountPlan *,
     const NativeCountPrefix *,
+    const CountSpill *,
     FlashCountHost,
     size_t lanes,
     bool (*)(void *),
@@ -130,8 +145,11 @@ int scheduled_count_parallel_open(
     size_t * output_count);
 // Without a page, the lane's input ends and it goes on to the merge.
 int scheduled_count_parallel_offer(const ParallelCountFragment *, size_t, const BoundFlashPage *);
-// Run a lane on that returned count_lane_waits, once its barrier has opened.
-int scheduled_count_parallel_finish(const ParallelCountFragment *, size_t);
+// Run a lane on that returned count_lane_waits, once its barrier has opened, or
+// count_lane_reads or count_lane_writes, once run_io has returned.
+int scheduled_count_parallel_resume(const ParallelCountFragment *, size_t);
+// Work for the disk, on a thread that may wait for it.
+int scheduled_count_parallel_run_io(const ParallelCountFragment *, size_t);
 // The native completion event calls this between the build and result workers.
 int scheduled_count_parallel_publish(ParallelCountFragment *);
 int scheduled_count_parallel_read(const ParallelCountFragment *, size_t, CountPage *);
@@ -158,6 +176,8 @@ namespace DB::TiForthCount
 {
 inline constexpr int count_transform_cancelled = 5;
 inline constexpr int count_lane_waits = 6;
+inline constexpr int count_lane_reads = 7;
+inline constexpr int count_lane_writes = 8;
 using Json = Poco::JSON::Object;
 using Array = Poco::JSON::Array;
 using U64 = Poco::UInt64;
@@ -265,8 +285,9 @@ struct Run
     TiForthBound::RowHashes hashed_input;
     CallErrorPtr call_error;
     std::unique_ptr<CountFragment, decltype(&scheduled_count_drop)> fragment{nullptr, scheduled_count_drop};
-    // The barriers outlive the fragment, whose lanes wait there.
+    // Both outlive the fragment, whose lanes use them.
     std::unique_ptr<TiForthBridge::Barriers> barriers;
+    std::shared_ptr<TiForthSpill::AggregateSpill> spill;
     std::unique_ptr<ParallelCountFragment, decltype(&scheduled_count_parallel_drop)> parallel_fragment{
         nullptr,
         scheduled_count_parallel_drop};

@@ -2224,10 +2224,10 @@ TEST_F(TiForthRouteReceiptTest, AutoAggregationFeedsFinalCount)
     EXPECT_EQ(selected.result.front().column->size(), 4U);
 }
 
-// TiDB sends tiflash_query_spill_ratio, 0.7 by default, with every request.
-// Native aggregation spills by that ratio only under a memory limit, which TiDB
-// leaves unset by default. Without the limit GROUP BY runs in TiForth.
-TEST_F(TiForthRouteReceiptTest, SpillRatioWithoutMemoryLimitKeepsAggregationInTiForth)
+// TiDB sends tiflash_query_spill_ratio, 0.7 by default, with every request. By that
+// ratio a GROUP BY spills under a memory limit, which TiDB leaves unset by default.
+// It runs in TiForth with the limit and without.
+TEST_F(TiForthRouteReceiptTest, AggregationsThatMaySpillRunInTiForth)
 try
 {
     enablePipeline(true);
@@ -2254,10 +2254,7 @@ try
             EXPECT_EQ(on.result.front().column->size(), 4U);
             const auto routes = byPlan(on.records);
             ASSERT_TRUE(routes.contains(plan_id));
-            const auto & route = routes.at(plan_id);
-            EXPECT_EQ(route->getValue<String>("engine"), limit ? "native" : "tiforth");
-            if (limit)
-                EXPECT_EQ(route->getValue<String>("reason"), "F21");
+            EXPECT_EQ(routes.at(plan_id)->getValue<String>("engine"), "tiforth");
         }
 }
 CATCH

@@ -13,6 +13,7 @@
 // limitations under the License.
 
 #include <AggregateFunctions/AggregateFunctionUniq.h>
+#include <Common/FailPoint.h>
 #include <DataTypes/DataTypeArray.h>
 #include <DataTypes/DataTypeMyDuration.h>
 #include <DataTypes/DataTypeNullable.h>
@@ -34,6 +35,13 @@
 #include <vector>
 
 #include "../../../../tiforth/native/tiflash-bound/BoundPlan.h"
+
+namespace DB::FailPoints
+{
+extern const char exception_during_spill[];
+extern const char random_marked_for_auto_spill[];
+extern const char random_restore_from_disk_failpoint[];
+} // namespace DB::FailPoints
 
 namespace DB::tests
 {
@@ -330,6 +338,16 @@ public:
 
     void set(const String & name, UInt64 value) { context.context->setSetting(name, Field(value)); }
 
+    // The groups may take `threshold` bytes of memory, or any number at 0.
+    void spillAbove(UInt64 threshold) { set("max_bytes_before_external_group_by", threshold); }
+
+    // The query may use `bytes`, and TiFlash spills when it uses 70% of them.
+    void limitMemory(UInt64 bytes)
+    {
+        set("max_memory_usage", bytes);
+        context.context->setSetting("auto_memory_revoke_trigger_threshold", Field(bytes ? 0.7 : 0.0));
+    }
+
     struct Outcome
     {
         ColumnsWithTypeAndName result;
@@ -337,8 +355,8 @@ public:
     };
 
     // One run on the pipeline model. Every aggregation runs where the switch
-    // says.
-    Outcome run(const Request & request, bool on, size_t lanes)
+    // says. A memory limit holds for a query that is not internal.
+    Outcome run(const Request & request, bool on, size_t lanes, bool internal = true)
     {
         enablePipeline(true);
         set("tiforth_enabled", on);
@@ -347,7 +365,7 @@ public:
         DAGContext dag(*request, "tiforth_aggregation", lanes);
         TiFlashTestEnv::setUpTestContext(*context.context, &dag, context.mockStorage(), TestType::EXECUTOR_TEST);
         Blocks blocks;
-        auto executor = queryExecute(*context.context, /*internal=*/true);
+        auto executor = queryExecute(*context.context, internal);
         executor->execute([&blocks](const Block & block) { blocks.push_back(block); }).verify();
         for (const auto * node : aggregations(request))
         {
@@ -383,7 +401,7 @@ public:
     { return !std::getenv("TIFLASH_TEST_TIFORTH") || ctx.getSettingsRef().tiforth_enabled; }
 
     // TiForth's result, and the native pipeline's, is `expected` on every
-    // number of lanes.
+    // number of lanes, and also when TiForth's go into temporary files.
     void check(const String & shape, const Request & request, const ColumnsWithTypeAndName & expected, bool both = true)
     {
         for (const bool on : {false, true})
@@ -393,6 +411,12 @@ public:
             for (const size_t lanes : {1, 4})
             {
                 SCOPED_TRACE(fmt::format("{} switch {} lanes {}", shape, on, lanes));
+                ASSERT_COLUMNS_EQ_UR(expected, run(request, on, lanes).result);
+                if (!on)
+                    continue;
+                SCOPED_TRACE("spilled");
+                spillAbove(1);
+                SCOPE_EXIT({ spillAbove(0); });
                 ASSERT_COLUMNS_EQ_UR(expected, run(request, on, lanes).result);
             }
         }
@@ -428,15 +452,46 @@ public:
         }
     }
 
+    // What TiForth fails with when no temporary file can be written, if anything.
+    String failureToSpill(const Request & request, size_t lanes, bool internal = true)
+    {
+        FailPointHelper::enableFailPoint(FailPoints::exception_during_spill);
+        SCOPE_EXIT({ FailPointHelper::disableFailPoint(FailPoints::exception_during_spill); });
+        try
+        {
+            run(request, true, lanes, internal);
+        }
+        catch (const Exception & e)
+        {
+            return e.message();
+        }
+        return {};
+    }
+
+    // A partial aggregate between two window functions, whose lanes share no group.
+    Request fineGrained(size_t lanes)
+    {
+        const MockColumnInfoVec schema{{"k", TiDB::TP::TypeLongLong, false}, {"v", TiDB::TP::TypeDouble, true}};
+        context.addExchangeReceiver(
+            "fine_grained",
+            schema,
+            {toVec<Int64>("k", {7, 9, 8, 7, 9, 11, 11, 8}), toNullableVec<Float64>("v", {9, {}, {}, 3, 2, {}, 8, {}})},
+            lanes,
+            {schema.front()});
+        return partial(declare(context.receive("fine_grained", lanes)
+                                   .aggregation({Count(col("v")), Sum(col("v"))}, {col("k")}, lanes)
+                                   .build(context)));
+    }
+
     // With TiForth on, `request` fails with an error that holds `text`.
-    void checkRefused(const Request & request, const String & text)
+    void checkRefused(const Request & request, const String & text, size_t lanes = 1)
     {
         if (!tiforth)
             return;
         SCOPED_TRACE(text);
         try
         {
-            run(request, true, 1);
+            run(request, true, lanes);
             ADD_FAILURE() << "the statement did not fail";
         }
         catch (const Exception & e)
@@ -866,19 +921,134 @@ TEST_F(TiForthAggregationTest, FineGrainedPartial)
 try
 {
     constexpr size_t streams = 4;
-    const MockColumnInfoVec schema{{"k", TiDB::TP::TypeLongLong, false}, {"v", TiDB::TP::TypeDouble, true}};
-    context.addExchangeReceiver(
-        "fine_grained",
-        schema,
-        {toVec<Int64>("k", {7, 9, 8, 7, 9, 11, 11, 8}), toNullableVec<Float64>("v", {9, {}, {}, 3, 2, {}, 8, {}})},
-        streams,
-        {schema.front()});
-    const auto request = partial(declare(context.receive("fine_grained", streams)
-                                             .aggregation({Count(col("v")), Sum(col("v"))}, {col("k")}, streams)
-                                             .build(context)));
+    const auto request = fineGrained(streams);
     const auto expected = run(request, false, streams).result;
-    if (tiforth)
-        ASSERT_COLUMNS_EQ_UR(expected, run(request, true, streams).result);
+    if (!tiforth)
+        return;
+    ASSERT_COLUMNS_EQ_UR(expected, run(request, true, streams).result);
+    spillAbove(1);
+    SCOPE_EXIT({ spillAbove(0); });
+    ASSERT_COLUMNS_EQ_UR(expected, run(request, true, streams).result);
+}
+CATCH
+
+// As in TiFlash, a limit for the groups holds for an aggregate that has keys and
+// passes no rows through.
+TEST_F(TiForthAggregationTest, WhichAggregatesSpill)
+try
+{
+    if (!tiforth)
+        return;
+    const auto aggregate = [&](const MockAstVec & keys, std::optional<tipb::TiFlashPreAggMode> mode) {
+        const auto switcher = mode ? std::make_shared<AutoPassThroughSwitcher>(true, *mode) : nullptr;
+        return partial(declare(scan().aggregation({Count(col("n")), Max(col("s"))}, keys, 0, switcher).build(context)));
+    };
+    struct Case
+    {
+        String name;
+        Request request;
+        bool spills;
+    };
+    const std::vector<Case> cases{
+        {"grouped", aggregate({col("g")}, {}), true},
+        {"pre-aggregated", aggregate({col("g")}, tipb::TiFlashPreAggMode::ForcePreAgg), true},
+        {"fine-grained", fineGrained(4), true},
+        {"scalar", aggregate({}, {}), false},
+        {"automatic", aggregate({col("g")}, tipb::TiFlashPreAggMode::Auto), false},
+        {"streaming", aggregate({col("g")}, tipb::TiFlashPreAggMode::ForceStreaming), false}};
+    for (const auto & [name, request, spills] : cases)
+        for (const size_t lanes : {1, 4})
+        {
+            if (lanes == 1 && name == "fine-grained")
+                continue;
+            SCOPED_TRACE(fmt::format("{} lanes {}", name, lanes));
+            EXPECT_EQ(failureToSpill(request, lanes), "");
+            spillAbove(1);
+            SCOPE_EXIT({ spillAbove(0); });
+            const auto failure = failureToSpill(request, lanes);
+            // The client gets the reason, not that a lane of TiForth failed.
+            if (spills)
+                EXPECT_NE(failure.find(FailPoints::exception_during_spill), String::npos) << failure;
+            else
+                EXPECT_EQ(failure, "");
+        }
+}
+CATCH
+
+TEST_F(TiForthAggregationTest, AFileThatCannotBeRead)
+try
+{
+    if (!tiforth)
+        return;
+    const auto grouped = declare(scan().aggregation({Count(col("n"))}, {col("g")}).build(context));
+    phase(grouped, tipb::AggFunctionMode::CompleteMode);
+    spillAbove(1);
+    FailPointHelper::enableRandomFailPoint(FailPoints::random_restore_from_disk_failpoint, 1);
+    SCOPE_EXIT({
+        spillAbove(0);
+        FailPointHelper::disableFailPoint(FailPoints::random_restore_from_disk_failpoint);
+    });
+    for (const auto & request : {grouped, fineGrained(4)})
+        checkRefused(request, FailPoints::random_restore_from_disk_failpoint, 4);
+    checkRefused(grouped, FailPoints::random_restore_from_disk_failpoint);
+}
+CATCH
+
+// Whenever a lane asks, TiFlash may tell it to write its groups.
+TEST_F(TiForthAggregationTest, TiFlashTakesTheMemoryOfALaneBack)
+try
+{
+    if (!tiforth)
+        return;
+    const auto grouped = declare(scan().aggregation({Count(col("n")), Sum(col("dec"))}, {col("s")}).build(context));
+    phase(grouped, tipb::AggFunctionMode::CompleteMode);
+    limitMemory(1 << 30);
+    SCOPE_EXIT({
+        limitMemory(0);
+        FailPointHelper::disableFailPoint(FailPoints::random_marked_for_auto_spill);
+    });
+    for (const auto & [request, all_lanes] :
+         std::vector<std::pair<Request, Lanes>>{{grouped, {1, 4}}, {fineGrained(4), {4}}})
+        for (const size_t lanes : all_lanes)
+        {
+            SCOPED_TRACE(fmt::format("{} lanes {}", request->root_executor().executor_id(), lanes));
+            const auto expected = run(request, false, lanes).result;
+            EXPECT_EQ(failureToSpill(request, lanes, false), "");
+            for (const double rate : {0.5, 1.0})
+            {
+                FailPointHelper::enableRandomFailPoint(FailPoints::random_marked_for_auto_spill, rate);
+                ASSERT_COLUMNS_EQ_UR(expected, run(request, true, lanes, false).result);
+            }
+            EXPECT_NE(failureToSpill(request, lanes, false).find(FailPoints::exception_during_spill), String::npos);
+            FailPointHelper::disableFailPoint(FailPoints::random_marked_for_auto_spill);
+        }
+}
+CATCH
+
+TEST_F(TiForthAggregationTest, AQueryNearItsMemoryLimitSpills)
+try
+{
+    if (!tiforth)
+        return;
+    constexpr size_t count = 1'000'000;
+    std::vector<std::optional<Int64>> keys(count);
+    for (size_t row = 0; row < count; ++row)
+        keys[row] = row;
+    context.addMockTable({"test_db", "large"}, {{"a", TiDB::TP::TypeLongLong}}, {toNullableVec<Int64>("a", keys)});
+    const auto request = scan("large").aggregation({Count(col("a")), Sum(col("a"))}, {col("a")}).build(context);
+    set("max_block_size", 8192);
+    const auto expected = run(request, false, 1).result;
+    SCOPE_EXIT({ limitMemory(0); });
+    for (const size_t lanes : {1, 4})
+    {
+        SCOPED_TRACE(lanes);
+        limitMemory(4UL << 30);
+        ASSERT_COLUMNS_EQ_UR(expected, run(request, true, lanes, false).result);
+        EXPECT_EQ(failureToSpill(request, lanes, false), "");
+        limitMemory(96 << 20);
+        ASSERT_COLUMNS_EQ_UR(expected, run(request, true, lanes, false).result);
+        EXPECT_NE(failureToSpill(request, lanes, false).find(FailPoints::exception_during_spill), String::npos);
+    }
 }
 CATCH
 

@@ -2,6 +2,10 @@
 //! BP task and then takes tasks of the merge. Once all of them are through, the
 //! native Event of the build publishes the sole implicit source, which the
 //! output lanes drive.
+//!
+//! A lane that reads or writes a temporary file hands the work to TiFlash's I/O
+//! pool: its call returns `READS` or `WRITES`, and once
+//! `scheduled_count_parallel_run_io` has done the work, the lane goes on.
 
 use std::ffi::c_void;
 use std::num::NonZeroUsize;
@@ -14,10 +18,11 @@ use tiforth_pipeline::types::Batch;
 use super::driver;
 use super::prefix::NativeCountPrefix;
 use super::{
-    BoundCount, CountOperator, EOF, Error, Fragment, NativeInput, Page, ResultCode, Slot,
-    Terminals, Types, WAITS, arrays, construct, export_page, ffi,
+    BoundCount, CountOperator, EOF, Error, Fragment, NativeCountSpill, NativeInput, Page, READS,
+    ResultCode, Slot, Terminals, Types, WAITS, WRITES, arrays, construct, export_page, ffi,
 };
 use crate::native_host::FlashCountHost;
+use crate::spill::job::{self, Direction, Job};
 use crate::stages::{HostBarriers, Stages, Turn};
 
 pub struct ParallelFragment {
@@ -25,6 +30,8 @@ pub struct ParallelFragment {
     terminals: Arc<Terminals>,
     build: Option<Build>,
     output: Option<Stages<Types>>,
+    /// What each lane of the build or of the output waits for.
+    jobs: Box<[Mutex<Option<Job>>]>,
 }
 
 struct Build {
@@ -58,6 +65,7 @@ impl ParallelFragment {
                 outputs,
             }),
             output: None,
+            jobs: (0..lanes.max(outputs)).map(|_| Mutex::default()).collect(),
         })
     }
 
@@ -79,17 +87,27 @@ impl ParallelFragment {
         self.feed(lane, batch)
     }
 
-    fn feed(&self, lane: usize, batch: Option<Batch>) -> ResultCode {
-        let (build, terminal) = self.building(lane)?;
-        let eof = batch.is_none();
+    #[cfg(test)]
+    pub(super) fn input_schema(&self) -> arrow_schema::SchemaRef {
+        self.input.schema.clone()
+    }
+
+    pub(super) fn feed(&self, lane: usize, batch: Option<Batch>) -> ResultCode {
+        let (_, terminal) = self.building(lane)?;
         Fragment::supply_input(terminal, batch)?;
-        if eof {
-            return self.finish(lane);
-        }
+        self.resume(lane)
+    }
+
+    /// Run the lane until it needs input or, from the end of its input, through
+    /// the merge. It can stop earlier to wait for the others or for a file.
+    pub(super) fn resume(&self, lane: usize) -> ResultCode {
+        let (build, terminal) = self.building(lane)?;
+        let eof = terminal.lock().unwrap().eof;
         loop {
-            match build.stages.step(lane)? {
-                Turn::Ran => (),
-                Turn::Blocked => {
+            match self.step(&build.stages, lane)? {
+                (Turn::Ran, None) => (),
+                (Turn::Blocked, Some(io)) => return Ok(io),
+                (Turn::Blocked, None) if !eof => {
                     let terminal = terminal.lock().unwrap();
                     if terminal.page.is_none() && terminal.wait.is_some() {
                         return Ok(0);
@@ -98,31 +116,40 @@ impl ParallelFragment {
                         "COUNT build parked outside native input",
                     ));
                 }
-                Turn::Cancelled => return Err(Error::Cancelled),
-                _ => return Err(Error::InvalidState("unexpected COUNT build boundary")),
+                (Turn::Waits, None) if eof => return Ok(WAITS),
+                (Turn::Finished, None) if eof => return Ok(0),
+                (Turn::Cancelled, _) => return Err(Error::Cancelled),
+                (turn, _) => return Err(unexpected("build", &turn)),
             }
         }
     }
 
-    /// Run the lane from the end of its input through the merge, or until it
-    /// waits for the others.
-    fn finish(&self, lane: usize) -> ResultCode {
-        let (build, terminal) = self.building(lane)?;
-        if !terminal.lock().unwrap().eof {
-            return Err(Error::InvalidState("COUNT merge before the input ended"));
-        }
-        loop {
-            match build.stages.step(lane)? {
-                Turn::Ran => (),
-                Turn::Waits => return Ok(WAITS),
-                Turn::Finished => return Ok(0),
-                Turn::Cancelled => return Err(Error::Cancelled),
-                Turn::Blocked => return Err(Error::InvalidState("COUNT merge parked")),
-            }
-        }
+    /// One step of a lane, and the status of the storage job that it now waits
+    /// for.
+    fn step(&self, stages: &Stages<Types>, lane: usize) -> Result<(Turn, Option<i32>), Error> {
+        let (turn, job) = job::step(|| stages.step(lane));
+        let turn = turn?;
+        let status = job.as_ref().map(|job| match job.direction {
+            Direction::Reads => READS,
+            Direction::Writes => WRITES,
+        });
+        *self.jobs[lane].lock().unwrap() = job;
+        Ok((turn, status))
     }
 
-    fn publish(&mut self) -> ResultCode {
+    /// Do the work of a lane after `READS` or `WRITES`, on a thread that may wait
+    /// for the disk. What became of it, the lane finds when it goes on.
+    pub(super) fn run_io(&self, lane: usize) -> ResultCode {
+        let job = self
+            .jobs
+            .get(lane)
+            .and_then(|job| job.lock().unwrap().take());
+        job.ok_or(Error::InvalidState("a COUNT lane without a storage job"))?
+            .run();
+        Ok(0)
+    }
+
+    pub(super) fn publish(&mut self) -> ResultCode {
         if !(self.build.as_ref()).is_some_and(|build| build.stages.is_finished()) {
             return Err(Error::InvalidState("COUNT publish outside the merge's end"));
         }
@@ -138,7 +165,7 @@ impl ParallelFragment {
         Ok(0)
     }
 
-    fn read(&self, lane: usize, page: &mut Page) -> ResultCode {
+    pub(super) fn read(&self, lane: usize, page: &mut Page) -> ResultCode {
         let stages = self
             .output
             .as_ref()
@@ -153,11 +180,12 @@ impl ParallelFragment {
             wait.resume();
         }
         loop {
-            match stages.step(lane)? {
-                Turn::Ran => (),
-                Turn::Cancelled => return Err(Error::Cancelled),
-                Turn::Finished => return Ok(EOF),
-                Turn::Blocked => {
+            match self.step(stages, lane)? {
+                (Turn::Ran, None) => (),
+                (Turn::Blocked, Some(io)) => return Ok(io),
+                (Turn::Cancelled, _) => return Err(Error::Cancelled),
+                (Turn::Finished, None) => return Ok(EOF),
+                (Turn::Blocked, None) => {
                     let (batch, eof_after) = {
                         let mut terminal = terminal.lock().unwrap();
                         let batch = terminal
@@ -169,18 +197,24 @@ impl ParallelFragment {
                     export_page(page, batch, eof_after, &self.input)?;
                     return Ok(0);
                 }
-                Turn::Waits => return Err(Error::InvalidState("COUNT output lanes wait")),
+                (turn, _) => return Err(unexpected("output", &turn)),
             }
         }
     }
 }
 
+fn unexpected(phase: &str, turn: &Turn) -> Error {
+    Error::Protocol(format!("unexpected COUNT {phase} transition {turn:?}"))
+}
+
 /// Open a previously bound plan at the actual native lane count. `stage_count`
-/// tells the host how many stages its barriers see, before a lane runs.
+/// tells the host how many stages its barriers see, before a lane runs. The
+/// plan of a transform needs `spill`: its lane is then a fragment of its own.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn scheduled_count_parallel_open(
     plan: &BoundCount,
     prefix: *const NativeCountPrefix,
+    spill: *const NativeCountSpill,
     host: FlashCountHost,
     lanes: usize,
     cancelled: unsafe extern "C" fn(*mut c_void) -> bool,
@@ -189,10 +223,12 @@ pub unsafe extern "C" fn scheduled_count_parallel_open(
     stage_count: &mut usize,
     output_count: &mut usize,
 ) -> i32 {
+    // The host hands the files over, also when opening fails.
+    let spill = (!spill.is_null()).then(|| unsafe { spill.read() });
     construct(|| {
         let lanes = NonZeroUsize::new(lanes)
             .ok_or(Error::InvalidInput("COUNT requires a native build lane"))?;
-        let (mut input, aggregate, outputs) = plan.open(host, cancelled, lanes, lanes)?;
+        let (mut input, aggregate, outputs) = plan.open(host, cancelled, lanes, lanes, spill)?;
         let CountOperator::Breaker(aggregate) = aggregate else {
             return Err(Error::InvalidState("COUNT requires a blocking sink"));
         };
@@ -230,14 +266,21 @@ pub unsafe extern "C" fn scheduled_count_parallel_offer(
     ffi(|| fragment.offer(lane, NonNull::new(page.cast_mut())))
 }
 
-/// Run a lane on after `WAITS`, once its barrier has opened.
+/// Run a lane on after `WAITS`, once its barrier has opened, or after the work of
+/// `READS` or `WRITES`.
 #[unsafe(no_mangle)]
-pub extern "C" fn scheduled_count_parallel_finish(fragment: &ParallelFragment, lane: usize) -> i32 {
-    ffi(|| fragment.finish(lane))
+pub extern "C" fn scheduled_count_parallel_resume(fragment: &ParallelFragment, lane: usize) -> i32 {
+    ffi(|| fragment.resume(lane))
 }
 
-/// Called once by the native completion event after it joins all build lanes,
-/// before the result lanes can borrow the fragment.
+#[unsafe(no_mangle)]
+pub extern "C" fn scheduled_count_parallel_run_io(fragment: &ParallelFragment, lane: usize) -> i32 {
+    ffi(|| fragment.run_io(lane))
+}
+
+/// Called once after all build lanes have finished, by the native completion
+/// event or the transform of a lone lane, before the result lanes can borrow the
+/// fragment.
 #[unsafe(no_mangle)]
 pub extern "C" fn scheduled_count_parallel_publish(fragment: &mut ParallelFragment) -> i32 {
     ffi(|| fragment.publish())
@@ -266,7 +309,7 @@ pub(super) fn end_build(fragment: &ParallelFragment, lanes: usize) {
         assert!(matches!(status, 0 | WAITS), "{:?}", crate::failure::take());
     }
     for lane in 0..lanes {
-        assert_eq!(scheduled_count_parallel_finish(fragment, lane), 0);
+        assert_eq!(scheduled_count_parallel_resume(fragment, lane), 0);
     }
 }
 
@@ -380,8 +423,8 @@ mod tests {
         )
         .unwrap();
         let build_sink = Arc::downgrade(&fragment.build.as_ref().unwrap().aggregate);
-        assert!(fragment.finish(0).is_err());
         assert!(fragment.publish().is_err());
+        assert!(fragment.run_io(0).is_err());
         thread::scope(|scope| {
             for (lane, keys) in lanes.iter().enumerate() {
                 let fragment = &fragment;
@@ -402,7 +445,7 @@ mod tests {
                     }
                     let mut status = fragment.feed(lane, None).unwrap();
                     while status == WAITS {
-                        status = fragment.finish(lane).unwrap();
+                        status = fragment.resume(lane).unwrap();
                     }
                     assert_eq!(status, 0);
                 });
@@ -456,9 +499,7 @@ mod tests {
             },
             concat: std::ptr::null(),
         }];
-        let mut fragment = std::ptr::null_mut();
-        let mut outputs = 0;
-        let status = unsafe {
+        let opened = unsafe {
             NativeCountPlan {
                 result_page_rows: 1,
                 input: std::ptr::null(),
@@ -477,12 +518,10 @@ mod tests {
                 0,
                 running,
                 HostBarriers::for_one_thread(),
-                &mut fragment,
-                &mut outputs,
+                None,
             )
         };
-        assert_eq!(status, crate::count::FAILED);
-        assert!(fragment.is_null());
+        assert_eq!(opened.err(), Some(crate::count::FAILED));
         assert_failed("scheduled COUNT: COUNT requires a native build lane");
     }
 

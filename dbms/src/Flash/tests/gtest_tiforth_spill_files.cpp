@@ -29,6 +29,7 @@
 #include <iterator>
 #include <thread>
 
+#include "../../../../tiforth/native/tiflash-spill/AggregateSpill.h"
 #include "../../../../tiforth/native/tiflash-spill/Files.h"
 #include "../../../../tiforth/native/tiflash-spill/JoinSpillContext.h"
 
@@ -320,6 +321,45 @@ try
     ASSERT_TRUE(paths().empty());
 }
 CATCH
+
+// `threshold` is what the groups of all lanes may take.
+TEST_F(TiForthSpillFilesTest, ALaneOfAnAggregateWritesItsGroupsAboveItsShare)
+{
+    constexpr size_t MB = 1 << 20;
+    TiForthSpill::AggregateSpill spill(openFiles(), 2, 40 * MB, Logger::get());
+    EXPECT_FALSE(spill.requested(&spill, 0, 20 * MB));
+    EXPECT_FALSE(spill.context->isSpilled());
+    EXPECT_TRUE(spill.requested(&spill, 1, 20 * MB + 1));
+    EXPECT_TRUE(spill.context->isSpilled());
+    EXPECT_FALSE(spill.requested(&spill, 1, 0));
+    EXPECT_FALSE(spill.requested(&spill, 0, 20 * MB));
+    spill.endInput();
+    EXPECT_FALSE(spill.requested(&spill, 1, 30 * MB));
+}
+
+TEST_F(TiForthSpillFilesTest, AnAggregateGivesBackWhatTiFlashAsksFor)
+{
+    constexpr size_t MB = 1 << 20;
+    TiForthSpill::AggregateSpill spill(openFiles(), 2, 0, Logger::get());
+    TaskOperatorSpillContexts task;
+    task.registerOperatorSpillContext(spill.context);
+    EXPECT_FALSE(spill.requested(&spill, 0, 30 * MB));
+    EXPECT_FALSE(spill.requested(&spill, 1, 12 * MB));
+    EXPECT_EQ(task.totalRevocableMemories(), 42 * MB);
+
+    // One lane has enough.
+    EXPECT_EQ(task.triggerAutoSpill(30 * MB), 0);
+    EXPECT_FALSE(spill.requested(&spill, 1, 12 * MB));
+    EXPECT_TRUE(spill.requested(&spill, 0, 31 * MB));
+    // Its groups count until they are written, when it asks again.
+    EXPECT_EQ(task.totalRevocableMemories(), 43 * MB);
+    EXPECT_FALSE(spill.requested(&spill, 0, 1 * MB));
+    EXPECT_EQ(task.totalRevocableMemories(), 13 * MB);
+
+    spill.endInput();
+    EXPECT_EQ(task.triggerAutoSpill(10 * MB), 10 * MB);
+    EXPECT_FALSE(spill.requested(&spill, 0, 30 * MB));
+}
 
 TEST(TiForthJoinSpillContextTest, AJoinGivesBackWhatTiFlashAsksFor)
 {
