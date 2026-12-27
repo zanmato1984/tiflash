@@ -17,6 +17,7 @@ mod native_type;
 mod projection;
 mod retained_count;
 mod selection;
+mod stages;
 
 fn invalid(message: impl std::fmt::Display) -> arrow_schema::ArrowError {
     arrow_schema::ArrowError::ComputeError(message.to_string())

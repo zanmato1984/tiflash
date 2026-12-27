@@ -27,7 +27,7 @@ use arrow_array::RecordBatch;
 use arrow_schema::Schema;
 use broken_pipeline::{
     CompileError, OpOutput, PipelineTypes, SharedPipeOp, SharedResumer, SharedSinkOp, SinkOperator,
-    SourceOperator, TaskContext, TaskStatus,
+    SourceOperator, TaskContext,
 };
 use concat::ConcatCall;
 use failure::FailureKind;
@@ -56,12 +56,15 @@ use tiforth_types::{
     DecimalIntermediateLayout, LogicalField, LogicalSchema, PhysicalLayout, SqlKind,
 };
 
+use crate::stages::{Stages, Turn};
 use driver::Stage;
 type ResultCode = Result<i32, Error>;
 const FAILED: i32 = 2;
 const EOF: i32 = 3;
 const NEED_INPUT: i32 = 4;
 const CANCELLED: i32 = 5;
+/// The lane waits for the others at the host's barrier.
+const WAITS: i32 = 6;
 
 #[derive(Debug)]
 pub(crate) enum Error {
@@ -581,7 +584,7 @@ impl BoundCount {
             }
         }?;
         let terminals = Arc::new(Terminals::new(lanes, lanes));
-        let tasks = Stage::compile_pipe(pipe, terminals.clone())?;
+        let tasks = Arc::new(driver::transform(pipe, terminals.clone())?);
         Ok(memories
             .into_iter()
             .enumerate()
@@ -873,8 +876,8 @@ impl NativeCountPlan {
         self,
         host: FlashCountHost,
         lanes: usize,
-        partitions: usize,
         cancelled: unsafe extern "C" fn(*mut c_void) -> bool,
+        barriers: crate::stages::HostBarriers,
         out: &mut *mut parallel::ParallelFragment,
         output_count: &mut usize,
     ) -> i32 {
@@ -885,9 +888,10 @@ impl NativeCountPlan {
                     std::ptr::null(),
                     host,
                     lanes,
-                    partitions,
                     cancelled,
+                    barriers,
                     out,
+                    &mut 0,
                     output_count,
                 )
             })
@@ -1005,19 +1009,19 @@ impl Fragment {
 
     fn offer(&mut self, page: Option<Batch>) -> ResultCode {
         let eof = page.is_none();
-        let Stage::Building { data, .. } = &mut self.stage else {
+        let Stage::Building(build) = &self.stage else {
             return Err(Error::InvalidState("build closed"));
         };
         Self::supply_input(&self.terminals.input[0], page)?;
         loop {
-            match data.step(0)? {
-                TaskStatus::Continue | TaskStatus::Yield => {
+            match build.stages.step(0)? {
+                Turn::Ran => {
                     if !eof && self.terminals.input[0].lock().unwrap().page.is_none() {
                         self.runnable_inputs += 1;
                         return Ok(0);
                     }
                 }
-                TaskStatus::Blocked(_) if !eof => {
+                Turn::Blocked if !eof => {
                     let slot = self.terminals.input[0].lock().unwrap();
                     if slot.page.is_none() && slot.wait.is_some() {
                         return Ok(0);
@@ -1026,11 +1030,11 @@ impl Fragment {
                         "COUNT build parked outside native input",
                     ));
                 }
-                TaskStatus::Finished if eof => {
+                Turn::Finished if eof => {
                     self.stage.seal()?;
                     return Ok(0);
                 }
-                TaskStatus::Cancelled => return Err(Error::Cancelled),
+                Turn::Cancelled => return Err(Error::Cancelled),
                 _ => return Err(Error::InvalidState("unexpected COUNT build boundary")),
             }
         }
@@ -1083,7 +1087,7 @@ pub extern "C" fn scheduled_count_seal(fragment: &mut Fragment) -> i32 {
 #[unsafe(no_mangle)]
 pub extern "C" fn scheduled_count_merge(fragment: &mut Fragment) -> i32 {
     ffi(|| {
-        fragment.stage.merge(fragment.terminals.clone())?;
+        fragment.stage.publish(fragment.terminals.clone())?;
         fragment.merges += 1;
         Ok(0)
     })
@@ -1103,9 +1107,9 @@ pub unsafe extern "C" fn scheduled_count_read(fragment: &mut Fragment, page: &mu
         {
             return Ok(NEED_INPUT);
         }
-        let data: &driver::DataTasks = match &fragment.stage {
-            Stage::Reading(data) => data,
-            Stage::Piping(data) => data,
+        let stages: &Stages<Types> = match &fragment.stage {
+            Stage::Reading(stages) => stages,
+            Stage::Piping(stages) => stages,
             Stage::Done => return Ok(EOF),
             _ => return Err(Error::InvalidState("output unavailable")),
         };
@@ -1114,15 +1118,16 @@ pub unsafe extern "C" fn scheduled_count_read(fragment: &mut Fragment, page: &mu
             waiter.resume();
         }
         loop {
-            match data.step(lane)? {
-                TaskStatus::Continue | TaskStatus::Yield => continue,
-                TaskStatus::Cancelled if transform => return Ok(CANCELLED),
-                TaskStatus::Cancelled => return Err(Error::Cancelled),
-                TaskStatus::Finished => {
+            match stages.step(lane)? {
+                Turn::Ran => continue,
+                Turn::Cancelled if transform => return Ok(CANCELLED),
+                Turn::Cancelled => return Err(Error::Cancelled),
+                Turn::Waits => return Err(Error::InvalidState("COUNT output lanes wait")),
+                Turn::Finished => {
                     fragment.stage = Stage::Done;
                     return Ok(EOF);
                 }
-                TaskStatus::Blocked(_)
+                Turn::Blocked
                     if transform
                         && fragment.terminals.input[lane]
                             .lock()
@@ -1132,7 +1137,7 @@ pub unsafe extern "C" fn scheduled_count_read(fragment: &mut Fragment, page: &mu
                 {
                     return Ok(NEED_INPUT);
                 }
-                TaskStatus::Blocked(_) => {
+                Turn::Blocked => {
                     let (batch, eof_after) = {
                         let mut output = fragment.terminals.output[lane].lock().unwrap();
                         output.calls += usize::from(transform);
@@ -1428,9 +1433,9 @@ mod tests {
         assert!(Arc::ptr_eq(tasks, other_tasks));
         let terminals = &first.terminals;
         let step_to_terminal = |lane| loop {
-            let status = tasks.step(lane).unwrap();
-            if !matches!(status, TaskStatus::Continue | TaskStatus::Yield) {
-                break status;
+            let turn = tasks.step(lane).unwrap();
+            if turn != Turn::Ran {
+                break turn;
             }
         };
         for (lane, values) in [(0, vec![7, 7]), (1, vec![9, 9, 9])] {
@@ -1441,13 +1446,13 @@ mod tests {
             .unwrap();
             Fragment::supply_input(&terminals.input[lane], Some(Batch::all(Arc::new(batch))))
                 .unwrap();
-            assert!(matches!(step_to_terminal(lane), TaskStatus::Blocked(_)));
+            assert_eq!(step_to_terminal(lane), Turn::Blocked);
             assert!(terminals.output[lane].lock().unwrap().page.is_none());
         }
         // End one lane while the other remains parked waiting for input.
         for (lane, key, count) in [(1, 9, 3), (0, 7, 2)] {
             Fragment::supply_input(&terminals.input[lane], None).unwrap();
-            assert!(matches!(step_to_terminal(lane), TaskStatus::Blocked(_)));
+            assert_eq!(step_to_terminal(lane), Turn::Blocked);
             let mut output = terminals.output[lane].lock().unwrap();
             let batch = output.page.take().unwrap();
             assert_eq!(batch.len(), 1);
@@ -1459,7 +1464,7 @@ mod tests {
             }
             output.wait.take().unwrap().resume();
             drop(output);
-            assert!(matches!(step_to_terminal(lane), TaskStatus::Finished));
+            assert_eq!(step_to_terminal(lane), Turn::Finished);
             assert!(terminals.output[1 - lane].lock().unwrap().page.is_none());
         }
     }

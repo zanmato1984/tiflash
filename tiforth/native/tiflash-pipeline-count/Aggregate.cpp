@@ -10,7 +10,6 @@
 #include <Flash/Coprocessor/DAGUtils.h>
 #include <Flash/Coprocessor/InterpreterUtils.h>
 #include <Flash/Executor/PipelineExecutorContext.h>
-#include <Flash/Pipeline/Schedule/Tasks/Impls/EventTask.h>
 #include <Interpreters/Context.h>
 #include <Interpreters/ExpressionActions.h>
 #include <Interpreters/ProcessList.h>
@@ -507,13 +506,21 @@ public:
             origin.expressions[lane].excludeFrom(profile_info);
     }
 
+    OperatorStatus prepareImpl() override
+    {
+        if (!ended)
+            return OperatorStatus::NEED_INPUT;
+        const TiForthBound::BoundaryLane::Call call(boundary.get());
+        return merged(scheduled_count_parallel_finish(run.parallel_fragment.get(), lane));
+    }
+
     OperatorStatus writeImpl(Block && block) override
     {
         const TiForthBound::BoundaryLane::Call call(boundary.get());
         if (!block)
         {
-            checkParallel(run, scheduled_count_parallel_offer(run.parallel_fragment.get(), lane, nullptr), "build EOF");
-            return OperatorStatus::FINISHED;
+            ended = true;
+            return merged(scheduled_count_parallel_offer(run.parallel_fragment.get(), lane, nullptr));
         }
         auto * metered = boundary.get();
         const UInt64 arrived = metered ? metered->arrival() : 0;
@@ -531,67 +538,19 @@ public:
     }
 
 private:
+    // After its input, a lane takes part in the merge, which begins when all
+    // lanes are there.
+    OperatorStatus merged(int status)
+    {
+        if (status == count_lane_waits)
+            return OperatorStatus::WAIT_FOR_NOTIFY;
+        checkParallel(run, status, "merge");
+        return OperatorStatus::FINISHED;
+    }
+
     Run & run;
     const size_t lane;
-};
-
-class ParallelMergeTask final : public EventTask
-{
-public:
-    ParallelMergeTask(
-        PipelineExecutorContext & exec,
-        const String & req,
-        const EventPtr & event,
-        Run & run_,
-        size_t partition_)
-        : EventTask(exec, req, event)
-        , run(run_)
-        , partition(partition_)
-    {}
-
-protected:
-    ExecTaskStatus executeImpl() override
-    {
-        // Build and convergence record the original aggregation's route.
-        // The merge task is a phase of that same fragment.
-        checkParallel(run, scheduled_count_parallel_merge(run.parallel_fragment.get(), partition), "merge");
-        return ExecTaskStatus::FINISHED;
-    }
-
-private:
-    Run & run;
-    const size_t partition;
-};
-
-class ParallelMergeEvent final : public Event
-{
-public:
-    ParallelMergeEvent(PipelineExecutorContext & exec, const String & req, Run & run_)
-        : Event(exec, req)
-        , run(run_)
-    {}
-
-protected:
-    void scheduleImpl() override
-    {
-        for (size_t partition = 0; partition < run.parallel_outputs; ++partition)
-            addTask(
-                std::make_unique<ParallelMergeTask>(
-                    exec_context,
-                    log->identifier(),
-                    shared_from_this(),
-                    run,
-                    partition));
-    }
-
-    void finishImpl() override
-    {
-        if (!exec_context.isCancelled())
-            checkParallel(run, scheduled_count_parallel_publish(run.parallel_fragment.get()), "publish");
-    }
-
-private:
-    Run & run;
+    bool ended = false;
 };
 #endif
 
@@ -1352,6 +1311,7 @@ bool installBuild(
     FragmentPtr fragment{nullptr, scheduled_count_drop};
 #ifdef TIFORTH_SERVER_ADAPTER
     std::shared_ptr<ParallelCountOrigin> parallel_origin;
+    auto barriers = std::make_unique<TiForthBridge::Barriers>();
     std::unique_ptr<ParallelCountFragment, decltype(&scheduled_count_parallel_drop)> parallel_fragment{
         nullptr,
         scheduled_count_parallel_drop};
@@ -1385,16 +1345,19 @@ bool installBuild(
                 parallel_origin->expressions.emplace_back(members.size());
         }
         ParallelCountFragment * started = nullptr;
+        size_t stages = 0;
         status = scheduled_count_parallel_open(
             bound,
             prefix ? &*prefix : nullptr,
             {owner, allocateParallel, releaseParallel, dropParallelHandle},
             build_lanes,
-            build_lanes,
             cancelledParallel,
+            barriers->exports(),
             &started,
+            &stages,
             &parallel_outputs);
         parallel_fragment.reset(started);
+        barriers->expect(exec, stages);
         failure = takeOpenFailure(status, static_cast<bool>(parallelError(*parallel_origin)), "initialization");
     }
     else
@@ -1430,8 +1393,8 @@ bool installBuild(
 #ifdef TIFORTH_SERVER_ADAPTER
     if (parallel)
     {
-        run->parallel_inputs = build_lanes;
         run->parallel_origin = parallel_origin.get();
+        run->barriers = std::move(barriers);
         run->parallel_fragment = std::move(parallel_fragment);
         run->parallel_outputs = parallel_outputs;
         if (status != 0)
@@ -1647,7 +1610,7 @@ bool bindTransform(
     return true;
 }
 
-bool finishBuild(PipelineExecutorContext & exec, const AggregateContext * aggregate, EventPtr * event)
+bool finishBuild(PipelineExecutorContext & exec, const AggregateContext * aggregate)
 {
     auto * run = bound(exec, aggregate);
     if (!run)
@@ -1657,12 +1620,9 @@ bool finishBuild(PipelineExecutorContext & exec, const AggregateContext * aggreg
 #ifdef TIFORTH_SERVER_ADAPTER
     if (run->parallel_fragment)
     {
-        require(event, "multi-lane COUNT needs a native merge event");
-        *event = std::make_shared<ParallelMergeEvent>(exec, run->ctx.getDAGContext()->log->identifier(), *run);
+        checkParallel(*run, scheduled_count_parallel_publish(run->parallel_fragment.get()), "publish");
         return true;
     }
-#else
-    static_cast<void>(event);
 #endif
     require(run->seals == 1 && run->fragment, "build-complete event before native EOF");
     checkBridge(*run, scheduled_count_merge(run->fragment.get()), "frontend");
