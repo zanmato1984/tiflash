@@ -5,6 +5,7 @@
 
 #include <optional>
 #include <span>
+#include <variant>
 
 #include "../projection/tiflash/NativeBlocks.h"
 #include "BoundBridge.h"
@@ -174,6 +175,36 @@ std::optional<std::vector<BoundFlashType>> resolveInputFields(
     std::vector<std::optional<BoundFlashType>>,
     const google::protobuf::RepeatedPtrField<tipb::Expr> &,
     std::span<const size_t> slots);
+// The columns of a schema that a program reads, ascending, and how it declares
+// them. The program sees these columns alone, in this order.
+struct ColumnReads
+{
+    std::vector<size_t> slots;
+    std::vector<BoundFlashType> fields;
+};
+// Those that `roots` read, or nothing when TiForth cannot read one as it is
+// declared. `declared` has what the caller knows of each column of the schema.
+std::optional<ColumnReads> resolveReads(
+    const NamesAndTypes &,
+    std::vector<std::optional<BoundFlashType>> declared,
+    const google::protobuf::RepeatedPtrField<tipb::Expr> & roots);
+// Why TiForth does not take an expression: the check that refused it, its text
+// and the inventory code (tests/host-parity/routes.md).
+struct ProgramDecline
+{
+    String source, reason;
+    const char * inventory;
+};
+using PlanPtr = std::shared_ptr<BoundFlashPlan>;
+// Bind `roots` over the columns `reads`, of which `below` says what the fragment
+// computes. Throws when a plan that TiForth takes cannot be prepared.
+std::variant<PlanPtr, ProgramDecline> bindProgram(
+    const Context &,
+    const ColumnReads & reads,
+    std::span<const BoundFlashResult> below,
+    const google::protobuf::RepeatedPtrField<tipb::Expr> & roots,
+    bool filter,
+    Observation &);
 void nativeCompute(const Context &, const String & executor_id);
 PhysicalPlanNodePtr planProjection(
     const Context &,
@@ -218,7 +249,6 @@ PhysicalPlanNodePtr planExpand(
     const String &,
     const tipb::Expand2 &,
     const PhysicalPlanNodePtr &);
-using PlanPtr = std::shared_ptr<BoundFlashPlan>;
 // Which columns of the host's block a fragment takes, and where each of its
 // pipes finds the columns of its page. A column that no expression reads stays
 // with the host, which applies the rows the fragment kept to it.

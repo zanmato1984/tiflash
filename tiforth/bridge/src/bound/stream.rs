@@ -497,6 +497,11 @@ impl Prepared {
         matches!(self.operator, Operator::Selection(_))
     }
 
+    /// The types and layouts of the columns the program reads.
+    pub(super) fn input(&self) -> &RecordBatchLayout {
+        &self.input
+    }
+
     /// The declarations of the columns the program reads.
     pub(super) fn host_fields(&self) -> impl ExactSizeIterator<Item = HostField> + '_ {
         self.schema
