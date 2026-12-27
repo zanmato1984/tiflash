@@ -4,6 +4,7 @@
 #include <Operators/OperatorProfileInfo.h>
 
 #include <algorithm>
+#include <numeric>
 #include <span>
 #include <utility>
 #include <vector>
@@ -19,21 +20,31 @@ namespace DB::TiForthBound
 class FoldedProfile
 {
 public:
+    // Each member has a pipe.
     explicit FoldedProfile(size_t members)
+        : FoldedProfile(members, std::vector<size_t>(members))
+    { std::iota(executors.begin(), executors.end(), 0); }
+    // `executors_` has the member of each pipe, or `members` for one of the owner.
+    // TiFlash counts the owner's rows itself.
+    FoldedProfile(size_t members, std::vector<size_t> executors_)
+        : executors(std::move(executors_))
     {
         infos.reserve(members);
         for (size_t member = 0; member < members; ++member)
             infos.push_back(std::make_shared<OperatorProfileInfo>());
     }
-    // The owner is the last member, or an aggregation above them all. TiFlash
-    // counts its rows itself.
     void add(const BoundFlashPipeCall & call)
     {
-        if (call.member >= infos.size())
+        const size_t pipe = call.member;
+        if (pipe >= executors.size() || executors[pipe] >= infos.size())
             return;
-        auto & info = *infos[call.member];
-        info.rows += call.rows;
-        info.blocks += call.rows != 0;
+        auto & info = *infos[executors[pipe]];
+        // The last pipe of an executor hands on its rows.
+        if (pipe + 1 == executors.size() || executors[pipe + 1] != executors[pipe])
+        {
+            info.rows += call.rows;
+            info.blocks += call.rows != 0;
+        }
         info.execution_time += call.nanoseconds;
         time += call.nanoseconds;
     }
@@ -54,6 +65,7 @@ public:
     }
 
 private:
+    std::vector<size_t> executors;
     OperatorProfileInfos infos;
     UInt64 time = 0;
 };

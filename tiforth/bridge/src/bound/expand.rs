@@ -96,7 +96,7 @@ impl<'a> Levels<'a> {
             .iter()
             .map(|column| match column.slot() {
                 Some(input) => slot(page, input),
-                None => Ok(ColumnSource::Number.into()),
+                None => Ok(ColumnSource::Added { nullable: false }.into()),
             })
             .collect::<Result<Vec<Placed<'_>>, _>>()?;
         for level in self.of(self.columns) {

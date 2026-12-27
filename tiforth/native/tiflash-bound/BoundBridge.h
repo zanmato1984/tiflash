@@ -1,6 +1,7 @@
 #pragma once
 
 #include "../projection/tiflash/ProjectionBridge.h"
+#include "../tiflash/Barriers.h"
 
 #include <cstddef>
 #include <limits>
@@ -14,13 +15,11 @@ struct BoundFlashType
     int32_t tp, flags, width, decimal, collate, array;
 };
 // A node's tipb FieldType on the bound path only: BoundFlashType, whose
-// layout COUNT shares, plus the declared charset (borrowed, "" when absent)
-// and the ENUM/SET member count.
+// layout COUNT shares, plus the declared charset (borrowed, "" when absent).
 struct BoundFlashField
 {
     BoundFlashType type;
     const char * charset;
-    size_t elems;
 };
 // tag: 0 ColumnRef, 1 Int64, 2 Uint64, 3 Float64, 4 String/Bytes, 5 MysqlTime,
 // 6 Null, 7 ScalarFunc, 8 MysqlBit, 9 MysqlDuration, 10 MysqlDecimal,
@@ -37,15 +36,15 @@ struct BoundFlashExpr
     const size_t * children;
     size_t arity;
 };
-static_assert(sizeof(BoundFlashExpr) == 88 && alignof(BoundFlashExpr) == 8);
+static_assert(sizeof(BoundFlashExpr) == 80 && alignof(BoundFlashExpr) == 8);
 static_assert(offsetof(BoundFlashExpr, field) == 0);
-static_assert(offsetof(BoundFlashExpr, tag) == 40);
-static_assert(offsetof(BoundFlashExpr, signature) == 44);
-static_assert(offsetof(BoundFlashExpr, number) == 48);
-static_assert(offsetof(BoundFlashExpr, bytes) == 56);
-static_assert(offsetof(BoundFlashExpr, size) == 64);
-static_assert(offsetof(BoundFlashExpr, children) == 72);
-static_assert(offsetof(BoundFlashExpr, arity) == 80);
+static_assert(offsetof(BoundFlashExpr, tag) == 32);
+static_assert(offsetof(BoundFlashExpr, signature) == 36);
+static_assert(offsetof(BoundFlashExpr, number) == 40);
+static_assert(offsetof(BoundFlashExpr, bytes) == 48);
+static_assert(offsetof(BoundFlashExpr, size) == 56);
+static_assert(offsetof(BoundFlashExpr, children) == 64);
+static_assert(offsetof(BoundFlashExpr, arity) == 72);
 // The statement fields of the tipb DAGRequest, as the request carries them,
 // and the clock TiFlash read for it.
 struct BoundFlashDagSettings
@@ -67,14 +66,21 @@ struct BoundFlashMessage
     void (*write)(void *, uint16_t code, const char * sqlstate, const char * origin, const char * text, size_t bytes);
 };
 struct BoundFlashPlan;
-// An input column that the expression below computes in the same fragment.
-// Without a plan it is a column of the host.
+// An input column that a member below computes in the same fragment.
 struct BoundFlashResult
 {
+    // Null for a column of the host, and for one that no expression computes.
     const BoundFlashPlan * plan;
     size_t index;
+    // A member between can make the result NULL.
+    bool nulled;
+    // Without a plan: whether the row passed a Filter. TiForth has a Boolean
+    // there, whatever the plan declares.
+    bool truth;
+    // Without a plan: whether the row has a partner in a join, a TINYINT.
+    bool mark;
 };
-static_assert(sizeof(BoundFlashResult) == 16);
+static_assert(sizeof(BoundFlashResult) == 24 && offsetof(BoundFlashResult, mark) == 18);
 // A null plan with origin "tiforth_catalog_decline" or "unknown_scalar"
 // leaves the operator native. Other failures must reach the caller.
 BoundFlashPlan * tiflash_bind_plan(
@@ -181,11 +187,11 @@ struct BoundFlashPipeCall
     uint64_t nanoseconds;
 };
 // The columns of a result that no expression computes stay with the host. Those
-// that always take the same rows are one source: here the block a scan or a
-// native operator hands in, later also each build side of a join. The columns
-// that an Expand makes NULL on the same levels are a source of their own. A
-// chunk is one block's part of a source. TiForth names the rows of a source and
-// never looks into a chunk (tiforth-types/src/host_rows.rs).
+// that always take the same rows are one source: the blocks a scan or a native
+// operator hands in, on the probe side or on the build side of a join. The
+// columns that an Expand makes NULL on the same levels are a source of their
+// own. A chunk is one block's part of a source. TiForth names the rows of a
+// source and never looks into a chunk (tiforth-types/src/host_rows.rs).
 //
 // Consecutive rows of one chunk, or as many that are NULL in every column.
 struct BoundFlashHostRun
@@ -225,6 +231,11 @@ struct BoundFlashSource
     int (*list)(const void * columns, const void * const * parts, size_t count, BoundFlashChunks *, BoundFlashMessage);
     int (*gather)(const void * columns, BoundFlashHostRows, BoundFlashChunks *, BoundFlashMessage);
 };
+// A source for every run and join that has its columns. The host keeps it until
+// the last of them started. The columns live as long as any of them.
+struct BoundFlashColumns;
+BoundFlashColumns * tiflash_share_source(BoundFlashSource);
+void tiflash_drop_source(BoundFlashColumns *);
 struct BoundFlashSink
 {
     void * state;
@@ -263,6 +274,7 @@ struct BoundFlashLevels
     const uint8_t * absent;
     size_t sources;
 };
+struct BoundFlashJoinRun;
 struct BoundFlashFragmentPipe
 {
     const BoundFlashPlan * plan;
@@ -278,17 +290,25 @@ struct BoundFlashFragmentPipe
     const uint64_t * limit;
     // An Expand in place of a plan.
     BoundFlashLevels levels;
+    // The probe of a join in place of a plan.
+    const BoundFlashJoinRun * join;
+    // A Filter that keeps every row and adds a column to its page: whether the
+    // row passed.
+    bool flags;
 };
 // The width of the host's pages, every column of which some pipe reads, the
-// columns of the last pipe's page that the host receives, and the sources of
-// the columns that it keeps.
+// columns of the last pipe's page that the host or `build` receives, and the
+// sources of the columns that the host keeps of its own pages.
 struct BoundFlashFragmentColumns
 {
     size_t input_width;
     const size_t * exports;
     size_t export_count;
-    const BoundFlashSource * sources;
+    const BoundFlashColumns * const * sources;
     size_t source_count;
+    // The join that takes the pages as its build input. Without one the host
+    // takes them.
+    const BoundFlashJoinRun * build;
 };
 // Which rows a join returns (tiforth's JoinMode). The probe side's pages stream,
 // the other input is built first. A mark join returns each row of its side with
@@ -344,14 +364,39 @@ struct BoundFlashJoin
     size_t output_count;
 };
 static_assert(sizeof(BoundFlashJoin) == 88);
+// The pages of one input of a join: their columns as tiflash_bind_plan takes
+// them, and the sources of those that stay with the host.
+struct BoundFlashJoinPage
+{
+    const BoundFlashType * types;
+    const BoundFlashResult * results;
+    size_t width;
+    const BoundFlashColumns * const * sources;
+    size_t source_count;
+};
+// One join of a query. A run builds it, and then another one probes it. All of
+// the description is borrowed for the call. A page that the join hands on has the
+// sources of the probe side and then those of the build side, or those of the one
+// side that it returns, and up to `page_rows` rows. Null with origin
+// "tiforth_catalog_decline" for a join that TiForth does not run.
+BoundFlashJoinRun * tiflash_make_join(
+    const BoundFlashJoin *,
+    const BoundFlashJoinPage * left,
+    const BoundFlashJoinPage * right,
+    size_t page_rows,
+    BoundFlashMessage);
+void tiflash_drop_join(BoundFlashJoinRun *);
 struct BoundFlashRun;
-// The pipe descriptors are borrowed for compilation. Lane memory leases and the
-// sources transfer regardless of outcome; the host keeps each sink live while it
-// drives its lane.
+// The pipe descriptors are borrowed for compilation, the sources and the joins
+// for the call. Lane memory leases transfer regardless of outcome; the host keeps
+// each sink live while it drives its lane. The barriers outlive the run. The host
+// prepares them for `stages` stages before a lane runs.
 BoundFlashRun * tiflash_start_expression_fragment(
     const BoundFlashFragmentPipe *,
     size_t pipe_count,
     BoundFlashFragmentColumns,
+    FlashBarriers,
+    size_t * stages,
     const BoundFlashLane *,
     size_t lane_count,
     BoundFlashMessage);
@@ -360,20 +405,28 @@ BoundFlashRun * tiflash_start_expression_fragment(
 // A fragment that reads no column takes pages of none.
 // A call writes at most one page of output. Returns 0 when the lane is ready for
 // the next page of input, 1 for a new error, 2 when a sibling has already failed,
-// 3 when the call wrote a page and the lane must be resumed before the next push.
+// 3 when the call wrote a page and the lane must be resumed before the next push,
+// 4 when it must be resumed once a barrier has let it go on.
 inline constexpr int bound_flash_cancelled = 2;
 inline constexpr int bound_flash_more = 3;
+inline constexpr int bound_flash_waiting = 4;
 int tiflash_push_plan(
     const BoundFlashRun *,
     size_t task,
     const BoundFlashPage *,
     const BoundFlashChunks *,
     BoundFlashMessage);
-// Continue after bound_flash_more, with the same results as a push. The last call
-// may write no page.
+// Continue after bound_flash_more or bound_flash_waiting, with the same results as
+// a push. The last call may write no page.
 int tiflash_resume_plan(const BoundFlashRun *, size_t task, BoundFlashMessage);
 // A LIMIT of the run has all its rows. Signal EOF on each lane without
 // offering another page.
 bool tiflash_limit_satisfied(const BoundFlashRun *);
+// A join that the run probes has no row, whatever the lanes push. Known when the
+// run that builds the join has ended.
+bool tiflash_join_settled(const BoundFlashRun *);
+// The host leaves a lane that has not ended. No lane of the run waits for it: each
+// ends at its next step.
+void tiflash_stop_run(const BoundFlashRun *);
 void tiflash_drop_plan_run(BoundFlashRun *);
 }

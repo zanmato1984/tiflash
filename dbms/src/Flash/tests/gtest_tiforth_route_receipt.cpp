@@ -27,6 +27,7 @@
 #include <Flash/Coprocessor/DAGCodec.h>
 #include <Flash/Executor/PipelineExecutorContext.h>
 #include <Flash/Pipeline/Exec/PipelineExecBuilder.h>
+#include <Flash/Pipeline/PipelineBuilder.h>
 #include <Flash/Planner/PhysicalPlan.h>
 #include <Flash/Planner/PhysicalPlanVisitor.h>
 #include <IO/Buffer/WriteBufferFromString.h>
@@ -98,6 +99,8 @@ public:
         PhysicalPlan plan(ctx, "stepped_lanes");
         plan.build(&request);
         const auto root = plan.outputAndOptimize();
+        PipelineBuilder pipeline("stepped_lanes");
+        root->buildPipeline(pipeline, ctx, exec);
         PipelineExecGroupBuilder group;
         PhysicalPlanVisitor::visitPostOrder(root, [&](const PhysicalPlanNodePtr & node) {
             node->buildPipelineExecGroup(exec, group, ctx, concurrency);

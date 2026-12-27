@@ -1,0 +1,387 @@
+// Copyright 2026 PingCAP, Inc.
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+// TiForthExecutorTest.h must precede the `eq` macro of TestUtils/mockExecutor.h.
+#include "TiForthExecutorTest.h"
+
+#include <random>
+
+namespace DB::tests
+{
+namespace
+{
+using tipb::JoinType;
+
+ASTPtr number(Int64 value)
+{
+    return lit(Field(value));
+}
+
+struct Conditions
+{
+    String name;
+    // On the columns of the left side, of the right side, and of a pair.
+    MockAstVec left, right, pair;
+};
+} // namespace
+
+class TiForthJoinExecutorTest : public TiForthExecutorTest
+{
+public:
+    void initializeContext() override
+    {
+        ExecutorTest::initializeContext();
+        addTable("l", "b", "s", 60, 1);
+        addTable("r", "c", "t", 40, 2);
+        addTable("m", "d", "u", 30, 3);
+        addTable("none_l", "b", "s", 0, 4);
+        addTable("none_r", "c", "t", 0, 5);
+        for (const auto & [name, value, text] :
+             {std::tuple{"received_l", "b", "s"}, std::tuple{"received_none_r", "c", "t"}})
+            context.addExchangeReceiver(
+                name,
+                columns(value, text),
+                rows(value, text, String(name) == "received_l" ? 60 : 0, 6));
+    }
+
+    static MockColumnInfoVec columns(const String & value, const String & text)
+    {
+        return {{"a", TiDB::TP::TypeLongLong}, {value, TiDB::TP::TypeLongLong}, {text, TiDB::TP::TypeString, false}};
+    }
+    // Keys that some rows of a table share, that some have alone, and NULLs.
+    static ColumnsWithTypeAndName rows(const String & value, const String & text, size_t count, UInt32 seed)
+    {
+        std::mt19937 random(seed);
+        std::vector<std::optional<Int64>> keys, values;
+        std::vector<String> texts;
+        for (size_t row = 0; row < count; ++row)
+        {
+            keys.push_back(random() % 8 ? std::optional<Int64>(random() % 25) : std::nullopt);
+            values.push_back(random() % 8 ? std::optional<Int64>(random() % 10) : std::nullopt);
+            texts.push_back(fmt::format("{}{}", text, String(random() % 4, 'x') + std::to_string(row)));
+        }
+        return {toNullableVec<Int64>("a", keys), toNullableVec<Int64>(value, values), toVec<String>(text, texts)};
+    }
+    void addTable(const String & name, const String & value, const String & text, size_t count, UInt32 seed)
+    { context.addMockTable({"test_db", name}, columns(value, text), rows(value, text, count, seed)); }
+
+    auto table(const String & name) { return context.scan("test_db", name); }
+
+    struct Kind
+    {
+        JoinType type;
+        Int64 build;
+        bool keyless;
+    };
+    // Every join that TiFlash takes, with a key or without one.
+    static std::vector<Kind> kinds()
+    {
+        std::vector<Kind> all;
+        for (const auto type :
+             {JoinType::TypeInnerJoin,
+              JoinType::TypeLeftOuterJoin,
+              JoinType::TypeRightOuterJoin,
+              JoinType::TypeFullOuterJoin,
+              JoinType::TypeSemiJoin,
+              JoinType::TypeAntiSemiJoin})
+            for (const Int64 build : {0, 1})
+                all.push_back({type, build, false});
+        for (const auto type : {JoinType::TypeLeftOuterSemiJoin, JoinType::TypeAntiLeftOuterSemiJoin})
+            all.push_back({type, 1, false});
+        for (const auto type :
+             {JoinType::TypeInnerJoin,
+              JoinType::TypeLeftOuterJoin,
+              JoinType::TypeRightOuterJoin,
+              JoinType::TypeSemiJoin,
+              JoinType::TypeAntiSemiJoin,
+              JoinType::TypeLeftOuterSemiJoin,
+              JoinType::TypeAntiLeftOuterSemiJoin})
+            all.push_back({type, 1, true});
+        return all;
+    }
+    static String nameOf(const Kind & kind)
+    { return fmt::format("{} builds child {}{}", tipb::JoinType_Name(kind.type), kind.build, kind.keyless ? " without a key" : ""); }
+
+    // The conditions TiDB leaves in a join of this type, not below it.
+    static std::vector<Conditions> conditionsOf(JoinType type)
+    {
+        const auto left = MockAstVec{gt(col("b"), number(3))};
+        const auto right = MockAstVec{lt(col("c"), number(7))};
+        const auto pair = MockAstVec{lt(col("b"), col("c"))};
+        std::vector<Conditions> all{{"no condition", {}, {}, {}}, {"on a pair", {}, {}, pair}};
+        // TiFlash takes one on a child alone only if an outer join keeps its rows.
+        const bool keeps_right = type == JoinType::TypeRightOuterJoin || type == JoinType::TypeFullOuterJoin;
+        const bool keeps_left = type == JoinType::TypeLeftOuterJoin || type == JoinType::TypeFullOuterJoin;
+        if (keeps_left)
+            all.push_back({"on the left", left, {}, {}});
+        if (keeps_right)
+            all.push_back({"on the right", {}, right, {}});
+        if (keeps_left || keeps_right)
+            all.push_back({"on each", keeps_left ? left : MockAstVec{}, keeps_right ? right : MockAstVec{}, pair});
+        return all;
+    }
+
+    static DAGRequestBuilder join(
+        DAGRequestBuilder left,
+        const DAGRequestBuilder & right,
+        const Kind & kind,
+        const Conditions & conditions = {},
+        size_t fine_grained_streams = 0)
+    {
+        return left.join(
+            right,
+            kind.type,
+            kind.keyless ? MockAstVec{} : MockAstVec{col("a")},
+            conditions.left,
+            conditions.right,
+            conditions.pair,
+            {},
+            fine_grained_streams,
+            false,
+            kind.build);
+    }
+    static bool returnsRight(JoinType type)
+    {
+        return type == JoinType::TypeInnerJoin || type == JoinType::TypeLeftOuterJoin
+            || type == JoinType::TypeRightOuterJoin || type == JoinType::TypeFullOuterJoin;
+    }
+
+    // Few requests of a loop need every size of a block.
+    void expectSame(const DAGRequestBuilder & request, const std::vector<size_t> & block_sizes = {3, WHOLE_BLOCK})
+    { expectSameRows(likeTiDB(DAGRequestBuilder(request).build(context)), block_sizes); }
+
+    // The rows alone: how many of a side TiFlash reads can differ once a build side
+    // without a row has decided the join.
+    void expectSameResult(const DAGRequestBuilder & request, size_t lanes, size_t block_size)
+    {
+        const auto plan = likeTiDB(DAGRequestBuilder(request).build(context));
+        const auto off = runArm(plan, false, lanes, block_size);
+        const auto on = runArm(plan, true, lanes, block_size);
+        ASSERT_COLUMNS_EQ_UR(off.result(), on.result());
+        expectTiForth(on);
+    }
+};
+
+TEST_F(TiForthJoinExecutorTest, EveryKindReturnsTheRowsOfTheNativeJoin)
+try
+{
+    for (const auto & kind : kinds())
+        for (const auto & conditions : conditionsOf(kind.type))
+        {
+            SCOPED_TRACE(nameOf(kind) + ", " + conditions.name);
+            expectSame(join(table("l"), table("r"), kind, conditions));
+        }
+}
+CATCH
+
+// NULL in a key of an IN makes the outcome unknown.
+TEST_F(TiForthJoinExecutorTest, AnInThatCannotTellReturnsWhatTheNativeJoinDoes)
+try
+{
+    for (const auto type :
+         {JoinType::TypeAntiSemiJoin, JoinType::TypeLeftOuterSemiJoin, JoinType::TypeAntiLeftOuterSemiJoin})
+        for (const bool condition : {false, true})
+            for (const auto * right : {"r", "none_r"})
+            {
+                SCOPED_TRACE(fmt::format("{} condition={} {}", tipb::JoinType_Name(type), condition, right));
+                const auto pair = condition ? MockAstVec{lt(col("b"), col("c"))} : MockAstVec{};
+                expectSame(table("l").join(table(right), type, {col("a")}, {}, {}, pair, {}, 0, true));
+            }
+}
+CATCH
+
+TEST_F(TiForthJoinExecutorTest, ASideWithoutARow)
+try
+{
+    const std::vector<std::pair<String, std::function<DAGRequestBuilder()>>> lefts{
+        {"l", [&] { return table("l"); }},
+        {"none_l", [&] { return table("none_l"); }},
+        {"received_l", [&] { return context.receive("received_l"); }}};
+    const std::vector<std::pair<String, std::function<DAGRequestBuilder()>>> rights{
+        {"r", [&] { return table("r"); }},
+        {"none_r", [&] { return table("none_r"); }},
+        {"received_none_r", [&] { return context.receive("received_none_r"); }}};
+    for (const auto & kind : kinds())
+        for (const auto & [left, left_side] : lefts)
+            for (const auto & [right, right_side] : rights)
+                for (const size_t lanes : {1, 10})
+                {
+                    SCOPED_TRACE(fmt::format("{}: {} and {}, lanes={}", nameOf(kind), left, right, lanes));
+                    expectSameResult(join(left_side(), right_side(), kind), lanes, 7);
+                }
+}
+CATCH
+
+// Executors on both sides of a join and above it, which read columns that stay
+// with TiFlash, that an expression computes, and that the join makes NULL.
+TEST_F(TiForthJoinExecutorTest, SharesAFragmentWithItsNeighbours)
+try
+{
+    const auto sum = plusInt(col("b"), number(1));
+    const auto difference = plusInt(col("c"), number(2));
+    const auto below_left = [&] {
+        return table("l").filter(gt(col("b"), number(0))).project({col("l.a"), col("s"), sum});
+    };
+    const auto below_right = [&] {
+        return table("r").project({col("a"), difference, col("t")}).filter(gt(col("a"), number(2)));
+    };
+    for (const auto & kind : kinds())
+    {
+        SCOPED_TRACE(nameOf(kind));
+        const auto whole = [&] {
+            return join(below_left(), below_right(), kind);
+        };
+        expectSame(whole());
+        expectSame(whole().filter(gt(col("l.a"), number(5))));
+        expectSame(whole().project({col("s")}));
+        expectSame(whole().project({plusInt(col(sum->getColumnName()), number(1)), col("s")}));
+        expectSame(whole().aggregation({Count(col("s"))}, {}));
+        if (returnsRight(kind.type))
+        {
+            expectSame(whole().filter(gt(col(difference->getColumnName()), number(4))));
+            expectSame(whole().project({plusInt(col(difference->getColumnName()), col("l.a")), col("t")}));
+        }
+    }
+}
+CATCH
+
+// Joins as the probe side and as the build side of another one.
+TEST_F(TiForthJoinExecutorTest, JoinsStandOnEachOther)
+try
+{
+    const std::vector<Kind> outer{
+        {JoinType::TypeInnerJoin, 0, false},
+        {JoinType::TypeInnerJoin, 1, false},
+        {JoinType::TypeLeftOuterJoin, 0, false},
+        {JoinType::TypeLeftOuterJoin, 1, false},
+        {JoinType::TypeRightOuterJoin, 1, false},
+        {JoinType::TypeSemiJoin, 0, false},
+        {JoinType::TypeAntiLeftOuterSemiJoin, 1, false}};
+    for (const auto & lower : kinds())
+        for (const auto & upper : outer)
+        {
+            SCOPED_TRACE(nameOf(lower) + " below " + nameOf(upper));
+            const auto two = [&] {
+                return join(table("l"), table("r"), lower).project({col("l.a"), col("b"), col("s")});
+            };
+            const auto on_a_pair = Conditions{"", {}, {}, {lt(col("b"), col("d"))}};
+            for (const size_t lanes : {1, 10})
+            {
+                expectSameResult(join(two(), table("m"), upper, on_a_pair), lanes, WHOLE_BLOCK);
+                expectSameResult(join(table("m"), two(), upper, on_a_pair), lanes, WHOLE_BLOCK);
+            }
+        }
+}
+CATCH
+
+// A lane that has its rows leaves the others, which may wait for it.
+TEST_F(TiForthJoinExecutorTest, ALimitEndsEveryLane)
+try
+{
+    for (const auto & kind : kinds())
+    {
+        const auto all = runArm(likeTiDB(join(table("l"), table("r"), kind).build(context)), false).count();
+        for (const size_t rows : {size_t(0), size_t(1), size_t(9), all + 1})
+            for (const size_t lanes : {1, 10})
+                for (const size_t block_size : {size_t(2), WHOLE_BLOCK})
+                {
+                    SCOPED_TRACE(
+                        fmt::format("{} rows={} lanes={} block_size={}", nameOf(kind), rows, lanes, block_size));
+                    const auto request = likeTiDB(join(table("l"), table("r"), kind).limit(rows).build(context));
+                    EXPECT_EQ(runArm(request, true, lanes, block_size).count(), std::min(rows, all));
+                }
+    }
+}
+CATCH
+
+// The lanes of a fine-grained build run wait for each other.
+TEST_F(TiForthJoinExecutorTest, AFineGrainedBuildSide)
+try
+{
+    constexpr size_t streams = 8;
+    context.addExchangeReceiver(
+        "fine_r",
+        columns("c", "t"),
+        rows("c", "t", 40, 2),
+        streams,
+        {{"a", TiDB::TP::TypeLongLong}});
+    for (const auto & kind : kinds())
+    {
+        if (kind.keyless || !kind.build)
+            continue;
+        SCOPED_TRACE(nameOf(kind));
+        const auto fine
+            = likeTiDB(join(table("l"), context.receive("fine_r", streams), kind, {}, streams).build(context));
+        for (const size_t lanes : {1, 10})
+        {
+            const auto off = runArm(fine, false, lanes, 7);
+            const auto on = runArm(fine, true, lanes, 7);
+            ASSERT_COLUMNS_EQ_UR(off.result(), on.result());
+            expectTiForth(on);
+        }
+    }
+}
+CATCH
+
+// The join opens a record for each executor of its build side, and what runs
+// above it one for the join.
+TEST_F(TiForthJoinExecutorTest, TheReceiptNamesWhoRunsEachExecutor)
+try
+{
+    const auto request = likeTiDB(join(
+                                      table("l"),
+                                      table("r").filter(gt(col("c"), number(1))).project({col("a"), col("c")}),
+                                      {JoinType::TypeInnerJoin, 1, false})
+                                      .filter(lt(col("b"), col("c")))
+                                      .build(context));
+    const auto & filter = request->root_executor();
+    const auto & join = filter.selection().child();
+    const auto & project = join.join().children(1);
+    const auto on = runArm(request, true);
+    expectTiForth(on);
+    const std::map<String, String> folded{
+        {join.executor_id(), filter.executor_id()},
+        {project.executor_id(), join.executor_id()},
+        {project.projection().child().executor_id(), join.executor_id()}};
+    EXPECT_EQ(on.folded_into, folded);
+}
+CATCH
+
+// An error of the condition on a pair is the client's, with its code.
+TEST_F(TiForthJoinExecutorTest, AnErrorInAConditionReachesTheClient)
+try
+{
+    const auto large = number(std::numeric_limits<Int64>::max());
+    for (const Int64 build : {0, 1})
+    {
+        const auto request = likeTiDB(join(
+                                          table("l"),
+                                          table("r"),
+                                          {JoinType::TypeLeftOuterJoin, build, false},
+                                          {"", {}, {}, {gt(plusInt(col("b"), large), col("c"))}})
+                                          .build(context));
+        for (const size_t lanes : {1, 10})
+            try
+            {
+                runArm(request, true, lanes);
+                ADD_FAILURE() << "the sum is out of range";
+            }
+            catch (const Exception & e)
+            {
+                EXPECT_EQ(e.code(), 1690) << e.message();
+            }
+    }
+}
+CATCH
+} // namespace DB::tests

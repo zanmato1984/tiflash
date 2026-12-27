@@ -34,9 +34,8 @@ impl FieldType {
     pub(super) fn collation(self) -> Result<ByteSemantics, NativeError> {
         collation(self.collate)
     }
-    /// The wire declaration as Go TiDB serializes it. This FFI field has no
-    /// ENUM/SET member count; the bound path's `bound::plan::Field` adds it.
-    /// No member names reach the bridge, so '' is never known to be a member.
+    /// The wire declaration as Go TiDB serializes it, without the members of an
+    /// ENUM or SET.
     pub(crate) fn wire(self) -> WireFieldType {
         WireFieldType {
             code: self.tp,

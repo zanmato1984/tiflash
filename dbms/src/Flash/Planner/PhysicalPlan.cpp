@@ -228,6 +228,26 @@ void PhysicalPlan::build(const tipb::Executor * executor)
     case tipb::ExecType::TypeJoin:
     {
         GET_METRIC(tiflash_coprocessor_executor_count, type_join).Increment();
+        auto fine_grained_shuffle = FineGrainedShuffle(executor);
+        {
+            auto right = popBack();
+            auto left = popBack();
+            auto bound = TiForthBound::planJoin(
+                context,
+                executor_id,
+                log->identifier(),
+                executor->join(),
+                fine_grained_shuffle,
+                left,
+                right);
+            if (bound)
+            {
+                pushBack(bound);
+                break;
+            }
+            pushBack(left);
+            pushBack(right);
+        }
         /// Both sides of the join need to have non-root-final-projection to ensure that
         /// there are no duplicate columns in the blocks on the build and probe sides.
         buildFinalProjection(fmt::format("{}_r_", executor_id), false, &executor_id, 1);
@@ -236,7 +256,6 @@ void PhysicalPlan::build(const tipb::Executor * executor)
         buildFinalProjection(fmt::format("{}_l_", executor_id), false, &executor_id);
         auto left = popBack();
 
-        auto fine_grained_shuffle = FineGrainedShuffle(executor);
         auto & settings = context.getSettingsRef();
         if (settings.enable_hash_join_v2 && context.getDAGContext()->getExecutionMode() == ExecutionMode::Pipeline
             && !fine_grained_shuffle.enabled() && PhysicalJoinV2::isSupported(executor->join())

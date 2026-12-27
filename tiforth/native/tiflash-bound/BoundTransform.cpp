@@ -12,108 +12,88 @@
 #include <algorithm>
 #include <limits>
 
+#include "../tiflash/Barriers.h"
 #include "BoundDiagnostic.h"
-#include "BoundPlan.h"
 #include "FoldedProfile.h"
-#include "Gather.h"
+#include "FragmentRun.h"
 #include "NativeBlock.h"
 
 namespace DB::TiForthBound
 {
+HostColumns::HostColumns(
+    const Block & result,
+    const std::vector<ResultColumn> & origins,
+    const Fragment::Kept & source,
+    const Names & read)
+{
+    auto types = std::make_shared<DataTypes>();
+    for (size_t slot = 0; slot < origins.size(); ++slot)
+    {
+        const auto & origin = origins[slot];
+        if (origin.kind != ResultColumn::Kind::Host || origin.leaf != source.leaf || origin.source != source.source)
+            continue;
+        const auto known = std::find(names.begin(), names.end(), origin.host);
+        places.emplace_back(slot, known - names.begin());
+        if (known != names.end())
+            continue;
+        const auto & type = result.getByPosition(slot).type;
+        names.push_back(origin.host);
+        types->push_back(type);
+        lent.push_back(
+            std::find(read.begin(), read.end(), origin.host) != read.end()
+            && lendsValues(removeNullable(type)->getTypeId()));
+    }
+    column_types = std::move(types);
+    // Above an Expand or an outer join, rows of the source can be left out.
+    shared.reset(tiflash_share_source(makeSource(column_types, source.source != 0)), tiflash_drop_source);
+}
+
+BoundFlashChunks HostColumns::share(const Block & block) const
+{
+    Columns columns;
+    columns.reserve(names.size());
+    size_t bytes = 0;
+    for (size_t i = 0; i < names.size(); ++i)
+    {
+        const auto & column = columns.emplace_back(block.getByName(names[i]).column);
+        if (!lent[i])
+            bytes += column->allocatedBytes();
+        else if (const auto * nullable = typeid_cast<const ColumnNullable *>(column.get()))
+            bytes += nullable->getNullMapColumn().allocatedBytes();
+    }
+    return shareChunks(std::make_unique<HostChunks>(column_types, std::move(columns), block.rows()), bytes);
+}
+
+void HostColumns::place(const Columns & page, ColumnsWithTypeAndName & into) const
+{
+    for (const auto & [slot, position] : places)
+        into[slot].column = page[position];
+}
+
 namespace
 {
-using RunPtr = std::shared_ptr<BoundFlashRun>;
-
-// The columns of a fragment's result that stay with the host and are of one
-// source: they take the same rows of the input blocks. Only an Expand makes more
-// than one source, and a column of the blocks can then be in several.
-class HostColumns
+std::vector<const BoundFlashColumns *> handles(const HostSources & host, const std::vector<size_t> & sources)
 {
-public:
-    HostColumns(const Block & result, const std::vector<ResultColumn> & sources, size_t source, const Names & read)
-        : nulled(source != 0)
-    {
-        auto types = std::make_shared<DataTypes>();
-        for (size_t slot = 0; slot < sources.size(); ++slot)
-        {
-            if (sources[slot].kind != ResultColumn::Kind::Host || sources[slot].source != source)
-                continue;
-            const auto & name = sources[slot].host;
-            const auto known = std::find(names.begin(), names.end(), name);
-            places.emplace_back(slot, known - names.begin());
-            if (known != names.end())
-                continue;
-            const auto & field = result.getByPosition(slot);
-            names.push_back(name);
-            types->push_back(field.type);
-            no_rows.push_back(field.column ? field.column->cloneEmpty() : field.type->createColumn());
-            lent.push_back(
-                std::find(read.begin(), read.end(), name) != read.end()
-                && lendsValues(removeNullable(field.type)->getTypeId()));
-        }
-        column_types = std::move(types);
-    }
-    const HostTypes & types() const { return column_types; }
-    // The source as TiForth takes it.
-    BoundFlashSource make() const { return makeSource(column_types, nulled); }
-
-    // Those of `block`, for TiForth.
-    BoundFlashChunks share(const Block & block) const
-    {
-        Columns columns;
-        columns.reserve(names.size());
-        size_t bytes = 0;
-        for (size_t i = 0; i < names.size(); ++i)
-        {
-            const auto & column = columns.emplace_back(block.getByName(names[i]).column);
-            if (!lent[i])
-                bytes += column->allocatedBytes();
-            else if (const auto * nullable = typeid_cast<const ColumnNullable *>(column.get()))
-                bytes += nullable->getNullMapColumn().allocatedBytes();
-        }
-        return shareChunks(std::make_unique<HostChunks>(column_types, std::move(columns), block.rows()), bytes);
-    }
-    // Put the columns that a page named, if there is one, into their places in a
-    // result.
-    void place(const Columns & page, ColumnsWithTypeAndName & into) const
-    {
-        const auto & from = page.empty() ? no_rows : page;
-        for (const auto & [slot, position] : places)
-            into[slot].column = from[position];
-    }
-
-private:
-    bool nulled; // an Expand leaves rows out
-    Names names; // of the input block
-    HostTypes column_types; // of the result
-    Columns no_rows;
-    // TiForth reads the values of this column where the block has them.
-    std::vector<bool> lent;
-    // Each result column that is one of them, and which.
-    std::vector<std::pair<size_t, size_t>> places;
-};
-using HostSources = std::vector<HostColumns>;
-
-// What `make` gives for each source, for TiForth to own. If it throws for one,
-// `drop` takes back the others.
-template <typename T, typename Make, typename Drop>
-std::vector<T> forEachSource(const HostSources & sources, Make && make, Drop && drop)
-{
-    std::vector<T> made;
-    made.reserve(sources.size());
-    try
-    {
-        for (const auto & source : sources)
-            made.push_back(make(source));
-    }
-    catch (...)
-    {
-        for (const auto & one : made)
-            drop(one);
-        throw;
-    }
-    return made;
+    std::vector<const BoundFlashColumns *> all;
+    all.reserve(sources.size());
+    for (const auto source : sources)
+        all.push_back(host[source].handle());
+    return all;
 }
+
+// The run that the lanes of one pipeline share.
+struct SharedRun
+{
+    FragmentColumnsPtr columns;
+    std::shared_ptr<const HostSources> host;
+    bool split_oversized_input;
+    // Nobody waits for the blocks of the source.
+    bool local_source;
+    size_t stages = 0;
+    // They outlive the run.
+    TiForthBridge::Barriers barriers;
+    std::unique_ptr<BoundFlashRun, decltype(&tiflash_drop_plan_run)> run{nullptr, tiflash_drop_plan_run};
+};
 
 #ifndef TIFORTH_SERVER_ADAPTER
 // Keep a named capture point for the classic fixture's binary inventory.
@@ -130,191 +110,127 @@ std::vector<T> forEachSource(const HostSources & sources, Make && make, Drop && 
 }
 #endif
 
-class Transform final
-    : public TransformOp
-    , public Metered
+// One lane of a run: hands the blocks of the source to TiForth, and calls it until
+// it wants the next one.
+class Lane
 {
 public:
-    Transform(
+    // Why the calls of a lane stopped.
+    enum class Turn
+    {
+        Page, // `receive` has got a page
+        NeedsInput,
+        Waits, // at a barrier, for other lanes
+        Ended, // TiForth has the end of the input and owes no page
+        Cancelled,
+    };
+
+    Lane(
         PipelineExecutorContext & exec,
-        const String & req,
         Context & ctx_,
-        const FragmentColumnsPtr & columns_,
-        const Block & result_,
-        const std::vector<ResultColumn> & sources_,
-        const std::shared_ptr<const HostSources> & host_,
-        bool split_oversized_input_,
+        const std::shared_ptr<SharedRun> & shared_,
+        FoldedProfile folded_,
         Observation & audit_,
-        const String & executor_id,
-        size_t lane,
-        size_t folded_members,
-        const std::shared_ptr<FragmentBoundaryReceipt> & receipt)
-        : TransformOp(exec, req)
+        size_t number_)
+        : shared(shared_)
         , ctx(ctx_)
-        , columns(columns_)
-        , result(result_)
-        , sources(sources_)
-        , host(host_)
-        , split_oversized_input(split_oversized_input_)
         , audit(audit_)
-        , task_id(lane)
-        , folded(folded_members)
+        , number(number_)
+        , folded(std::move(folded_))
         , account(
               std::make_shared<TiForthBlocks::Account>(
                   TiForthBlocks::Account{exec.getMemoryTracker(), audit.memory, {}}))
-        , gathered(host->size())
-    {
-        boundary = boundaryLane(ctx, executor_id, getName(), lane, log);
-        if (boundary)
-            boundary->attachFragment(receipt);
-        for (size_t slot = 0; slot < sources.size(); ++slot)
-            if (sources[slot].kind == ResultColumn::Kind::Computed)
-                computed.push_back(slot);
-    }
-    BoundFlashLane exportLane()
-    {
-        return {
-            TiForthBlocks::exportMemory(account),
-            {this, write, called, condition}};
-    }
-    void attach(RunPtr shared_run)
-    {
-        run = std::move(shared_run);
-        ++audit.started;
-    }
-    String getName() const override { return "TiForthBoundExpressionTransformOp"; }
+    {}
+    virtual ~Lane() = default;
+    Lane(const Lane &) = delete;
+    Lane & operator=(const Lane &) = delete;
+
+    BoundFlashLane exported() { return {TiForthBlocks::exportMemory(account), {this, write, called, condition}}; }
     const FoldedProfile & foldedProfile() const { return folded; }
-    void operatePrefixImpl() override { recordOpen(log); }
-    void operateSuffixImpl() override { folded.excludeFrom(profile_info); }
-    void transformHeaderImpl(Block & b) override { b = result; }
-    OperatorStatus tryOutputImpl(Block & block) override
+
+protected:
+    // Before the first call, with the lane of the receipt if there is one.
+    void begin(BoundaryLane * receipt_, const LoggerPtr & log)
     {
-        const BoundaryLane::Call call(boundary.get());
-        // The other pages of the last block, which a LIMIT below them does not
-        // end.
-        if (more)
-        {
-            const auto status = resume(block);
-            if (status != OperatorStatus::HAS_OUTPUT || block.rows())
-                return status;
-            block = {};
-        }
-        // An empty Block ends the stream, after the lane's last page.
-        if (ended)
-            return OperatorStatus::HAS_OUTPUT;
-        // Stop before the source reads another block.
-        if (tiflash_limit_satisfied(run.get()))
-            return finish(block);
-        return pending ? nextRange(block) : OperatorStatus::NEED_INPUT;
+        receipt = receipt_;
+        input_id = log->identifier();
+        settled = tiflash_join_settled(shared->run.get());
     }
-    OperatorStatus transformImpl(Block & block) override
+    // The host is done with the lane, whose operator has `profile`.
+    void leave(OperatorProfileInfo & profile)
     {
-        const BoundaryLane::Call call(boundary.get());
-        audit.eof += !block;
-        if (!block || tiflash_limit_satisfied(run.get()))
-            return finish(block);
-        if (block.rows() && split_oversized_input && exceedsArrowOffsets(block, 0, block.rows()))
-        {
-            pending = std::move(block);
-            next_row = 0;
-            return nextRange(block);
-        }
-        return transformBlock(block);
+        folded.excludeFrom(profile);
+        if (shared->stages > 1 && (owed || !end_pushed))
+            tiflash_stop_run(shared->run.get());
     }
 
+    // The lane has no use for a block of the source, and nobody waits for one.
+    bool skipsSource() const { return settled && shared->local_source; }
+
+    // A block of the source, or its end.
+    void take(Block && block)
+    {
+        audit.eof += !block;
+        if (!block)
+            end();
+        else if (!settled)
+            pending = std::move(block);
+    }
+
+    // Go on until there is a page or something to wait for.
+    Turn advance()
+    {
+        while (true)
+        {
+            auto * run = shared->run.get();
+            written = false;
+            int rc = 0;
+            if (owed)
+                rc = tiflash_resume_plan(run, number, failure.receiver());
+            else if (ended && end_pushed)
+                return Turn::Ended;
+            // Stop before the source reads another block.
+            else if (ended || skipsSource() || tiflash_limit_satisfied(run))
+            {
+                end();
+                end_pushed = true;
+                rc = tiflash_push_plan(run, number, nullptr, nullptr, failure.receiver());
+            }
+            else if (pending)
+                rc = push(nextRange());
+            else
+                return Turn::NeedsInput;
+            if (!succeeded(rc))
+                return Turn::Cancelled;
+            owed = rc == bound_flash_more || rc == bound_flash_waiting;
+            if (written)
+                return Turn::Page;
+            if (rc == bound_flash_waiting)
+                return Turn::Waits;
+        }
+    }
+
+    // A page of output.
+    virtual void receive(const BoundFlashOutput *, size_t width, size_t rows, const BoundFlashHostRows * sources) = 0;
+
+    const std::shared_ptr<SharedRun> shared;
+    Context & ctx;
+    Observation & audit;
+    BoundaryLane * receipt = nullptr;
+
 private:
-    // End this lane's input. It raises an error the lane still holds, unless
-    // a LIMIT has its rows without the failing one.
-    OperatorStatus finish(Block & block)
+    // It raises an error the lane still holds, unless a LIMIT has its rows
+    // without the failing one.
+    void end()
     {
         pending = {};
         ended = true;
-        expectPage();
-        return takePage(tiflash_push_plan(run.get(), task_id, nullptr, nullptr, failure.receiver()), block);
-    }
-
-    OperatorStatus transformBlock(Block & block)
-    {
-        expectPage();
-        return takePage(push(std::move(block)), block);
-    }
-
-    OperatorStatus resume(Block & block)
-    {
-        expectPage();
-        return takePage(tiflash_resume_plan(run.get(), task_id, failure.receiver()), block);
-    }
-
-    // Each call of the bridge writes at most one page, which becomes one Block.
-    void expectPage()
-    {
-        page_rows = 0;
-        for (auto & page : gathered)
-            page.clear();
-        output.clear();
-        for (const auto slot : computed)
-            output.push_back(result.getByPosition(slot).type->createColumn());
-    }
-
-    // The page a call of the bridge wrote. Without one, `block` has no rows,
-    // and no columns either once the lane has ended.
-    OperatorStatus takePage(int rc, Block & block)
-    {
-        if (!checkPush(rc))
-            return OperatorStatus::CANCELLED;
-        more = rc == bound_flash_more;
-        block = ended && !page_rows ? Block{} : finishOutput();
-        return OperatorStatus::HAS_OUTPUT;
-    }
-
-    // The page a call wrote, or no row: the host's own columns, which TiForth
-    // never saw or only read, and the results it computed.
-    Block finishOutput()
-    {
-        const UInt64 since = boundary ? boundary->now() : 0;
-        ColumnsWithTypeAndName placed;
-        placed.reserve(sources.size());
-        for (const auto & column : result)
-            placed.emplace_back(nullptr, column.type, column.name);
-        for (size_t source = 0; source < host->size(); ++source)
-        {
-            (*host)[source].place(gathered[source], placed);
-            // Whoever takes the block may write to a column that nobody else holds.
-            gathered[source].clear();
-        }
-        size_t written = 0;
-        for (size_t slot = 0; slot < sources.size(); ++slot)
-        {
-            const auto & sample = result.getByPosition(slot).column;
-            auto & column = placed[slot].column;
-            if (sources[slot].kind == ResultColumn::Kind::RowCount)
-            {
-                auto rows = placed[slot].type->createColumn();
-                rows->insertManyDefaults(page_rows);
-                column = std::move(rows);
-            }
-            else if (sources[slot].kind == ResultColumn::Kind::Computed)
-            {
-                column = std::move(output[written++]);
-                // The bridge writes Arrow values. Restore TiFlash's constant
-                // column from an emitted value, never the planner's value.
-                if (!sample || !sample->isColumnConst())
-                    continue;
-                if (page_rows)
-                    column = ColumnConst::create(std::move(column), page_rows);
-                else
-                    column = sample->cloneEmpty();
-            }
-        }
-        if (boundary)
-            boundary->placed(since);
-        return Block(std::move(placed));
     }
 
     bool exceedsArrowOffsets(const Block & block, size_t first, size_t rows) const
     {
         constexpr size_t bound = std::numeric_limits<Int32>::max();
-        for (const auto & name : columns->input_names)
+        for (const auto & name : shared->columns->input_names)
         {
             const auto & field = block.getByName(name);
             const auto kind = removeNullable(field.type)->getTypeId();
@@ -329,115 +245,95 @@ private:
         return false;
     }
 
-    // Feed a block whose column bytes would overflow Arrow's 32-bit offsets
-    // in ranges of rows that fit. PipelineExec drains the downstream
-    // transforms and the sink before asking for the next range.
-    OperatorStatus nextRange(Block & block)
+    // The next rows of the last block, as many as fit Arrow's offsets. The host
+    // drains the operators above before it asks for others.
+    Block nextRange()
     {
-        while (next_row < pending.rows())
+        size_t rows = pending.rows() - next_row;
+        while (shared->split_oversized_input && rows > 1 && exceedsArrowOffsets(pending, next_row, rows))
+            rows = (rows + 1) / 2;
+        if (rows == pending.rows())
+            return std::exchange(pending, {});
+        auto range = pending.cloneEmpty();
+        for (size_t slot = 0; slot < pending.columns(); ++slot)
+            range.getByPosition(slot).column = pending.getByPosition(slot).column->cut(next_row, rows);
+        next_row += rows;
+        if (next_row == pending.rows())
         {
-            size_t rows = pending.rows() - next_row;
-            while (rows > 1 && exceedsArrowOffsets(pending, next_row, rows))
-                rows = (rows + 1) / 2;
-            block = pending.cloneEmpty();
-            for (size_t slot = 0; slot < pending.columns(); ++slot)
-                block.getByPosition(slot).column = pending.getByPosition(slot).column->cut(next_row, rows);
-            next_row += rows;
-            const auto status = transformBlock(block);
-            if (status != OperatorStatus::HAS_OUTPUT || block.rows())
-                return status;
-            if (tiflash_limit_satisfied(run.get()))
-                return finish(block);
+            pending = {};
+            next_row = 0;
         }
-        pending = {};
-        block = {};
-        return OperatorStatus::NEED_INPUT;
+        return range;
     }
 
     // The bridge holds the block until it has read the columns and has handed on
     // the last page of it.
     int push(Block block)
     {
-        auto * lane = boundary.get();
-        const UInt64 arrived = lane ? lane->arrival() : 0;
+        const UInt64 arrived = receipt ? receipt->arrival() : 0;
         if (audit.on_input)
-            audit.on_input(log->identifier(), block, block.getNames());
+            audit.on_input(input_id, block, block.getNames());
+        const auto & columns = *shared->columns;
+        std::vector<BoundFlashChunks> chunks;
+        chunks.reserve(columns.sources.size());
         auto owner = std::make_unique<NativePage>();
         owner->block = std::move(block);
-        const auto page = owner->describe(columns->input_names, {}, lane);
-        const auto chunks = forEachSource<BoundFlashChunks>(
-            *host,
-            [&](const auto & source) { return source.share(owner->block); },
-            [](const auto & chunk) { chunk.release(chunk.chunks); });
+        const auto page = owner->describe(columns.input_names, {}, receipt);
+        try
+        {
+            for (const auto source : columns.sources)
+                chunks.push_back((*shared->host)[source].share(owner->block));
+        }
+        catch (...)
+        {
+            for (const auto & chunk : chunks)
+                chunk.release(chunk.chunks);
+            throw;
+        }
         owner.release();
         audit.source_rows += page.rows;
-        if (lane)
-            lane->beforeImport();
-        const int rc = tiflash_push_plan(run.get(), task_id, &page, chunks.data(), failure.receiver());
-        if (lane)
-            lane->imported(arrived);
+        if (receipt)
+            receipt->beforeImport();
+        const int rc
+            = tiflash_push_plan(shared->run.get(), number, &page, chunks.data(), failure.receiver());
+        if (receipt)
+            receipt->imported(arrived);
         return rc;
     }
-    bool checkPush(int rc)
+
+    bool succeeded(int rc)
     {
         if (account->failure)
             std::rethrow_exception(account->failure);
         if (callback_error)
             std::rethrow_exception(callback_error);
-        if (rc == bound_flash_cancelled)
-            return false;
-        if (rc && rc != bound_flash_more)
+        if (rc == 1)
         {
             audit.recordFailure(failure);
             failure.check(false);
         }
-        return true;
+        return rc != bound_flash_cancelled;
     }
 
     static void called(void * raw, BoundFlashPipeCall call) noexcept
     {
-        auto & self = *static_cast<Transform *>(raw);
+        auto & self = *static_cast<Lane *>(raw);
         ++self.audit.pipe_calls;
         self.folded.add(call);
     }
     static int write(
         void * raw,
-        const BoundFlashOutput * cols,
+        const BoundFlashOutput * columns,
         size_t width,
         size_t rows,
-        const BoundFlashHostRows * host_rows) noexcept
+        const BoundFlashHostRows * sources) noexcept
     {
-        auto & self = *static_cast<Transform *>(raw);
+        auto & self = *static_cast<Lane *>(raw);
         try
         {
-            const auto native_bytes = [&self] {
-                size_t bytes = 0;
-                for (const auto & column : self.output)
-                    bytes += column->byteSize();
-                return bytes;
-            };
-            const size_t before = self.boundary ? native_bytes() : 0;
-            TiForthBlocks::require(width == self.output.size(), "bound output width changed");
-            TiForthBlocks::require(!self.page_rows, "a second page in one call of the bridge");
-            for (size_t j = 0; j < width; ++j)
-            {
-                const auto & c = cols[j];
-                auto & dest = *self.output[j];
-                const auto & type = self.result.getByPosition(self.computed[j]).type;
-                // One value of a constant result makes the whole native column.
-                const auto & sample = self.result.getByPosition(self.computed[j]).column;
-                const size_t written = sample && sample->isColumnConst() ? 1 : rows;
-                appendResult(c, type, dest, written);
-            }
-            self.page_rows = rows;
-            self.audit.result_rows += rows;
-            if (self.boundary)
-                self.boundary->written(native_bytes() - before, rows);
-            const UInt64 since = self.boundary ? self.boundary->now() : 0;
-            for (size_t source = 0; source < self.host->size(); ++source)
-                self.gathered[source] = gather((*self.host)[source].types(), host_rows[source]);
-            if (self.boundary)
-                self.boundary->filtered(since);
+            TiForthBlocks::require(!self.written, "a second page in one call of the bridge");
+            self.receive(columns, width, rows, sources);
+            self.written = rows != 0;
             return 0;
         }
         catch (...)
@@ -454,7 +350,7 @@ private:
         const char * msg,
         size_t n) noexcept
     {
-        auto & self = *static_cast<Transform *>(raw);
+        auto & self = *static_cast<Lane *>(raw);
         try
         {
 #ifndef TIFORTH_SERVER_ADAPTER
@@ -483,84 +379,269 @@ private:
             self.callback_error = std::current_exception();
         }
     }
-    Context & ctx;
-    FragmentColumnsPtr columns;
-    Block result;
-    std::vector<ResultColumn> sources; // of `result`
-    ColumnNumbers computed; // the columns of `result` that TiForth writes
-    std::shared_ptr<const HostSources> host; // the ones it only names the rows of
-    bool split_oversized_input;
-    Block pending;
-    size_t next_row = 0;
-    bool more = false; // the bridge owes a page
-    bool ended = false; // the bridge has the end of the lane's input
-    Observation & audit;
-    size_t task_id;
+
+    const size_t number;
     FoldedProfile folded;
     std::shared_ptr<TiForthBlocks::Account> account;
-    RunPtr run;
-    // The page of the current call.
-    size_t page_rows = 0;
-    MutableColumns output; // of `computed`
-    std::vector<Columns> gathered; // of each source of `host`
+    String input_id;
+    // The build of a join left it without a row.
+    bool settled = false;
+    Block pending;
+    size_t next_row = 0;
+    bool owed = false; // a page, or what the lane does after a barrier
+    bool written = false; // in the current call
+    bool ended = false, end_pushed = false;
     std::exception_ptr callback_error;
     Failure failure;
 };
-} // namespace
-void install(
+
+class Transform final
+    : public TransformOp
+    , public Metered
+    , public Lane
+{
+public:
+    // The pages become blocks of the columns `result_`, which come from `origins_`.
+    Transform(
+        PipelineExecutorContext & exec,
+        const String & req,
+        Context & ctx_,
+        const std::shared_ptr<SharedRun> & shared_,
+        FoldedProfile folded_,
+        Observation & audit_,
+        size_t lane,
+        const Block & result_,
+        const std::vector<ResultColumn> & origins_)
+        : TransformOp(exec, req)
+        , Lane(exec, ctx_, shared_, std::move(folded_), audit_, lane)
+        , result(result_)
+        , origins(origins_)
+    {
+        for (size_t slot = 0; slot < origins.size(); ++slot)
+            if (origins[slot].kind == ResultColumn::Kind::Computed)
+                computed.push_back(slot);
+    }
+
+    String getName() const override { return "TiForthBoundExpressionTransformOp"; }
+    void operatePrefixImpl() override
+    {
+        recordOpen(log);
+        begin(boundary.get(), log);
+    }
+    void operateSuffixImpl() override { leave(profile_info); }
+    void transformHeaderImpl(Block & b) override { b = result; }
+    bool shouldSkipSource() const override { return skipsSource(); }
+
+    OperatorStatus tryOutputImpl(Block & block) override
+    {
+        const BoundaryLane::Call call(boundary.get());
+        return output(block);
+    }
+    OperatorStatus transformImpl(Block & block) override
+    {
+        const BoundaryLane::Call call(boundary.get());
+        take(std::move(block));
+        block = {};
+        return output(block);
+    }
+
+private:
+    OperatorStatus output(Block & block)
+    {
+        switch (advance())
+        {
+        case Turn::Page:
+            block = finishOutput();
+            return OperatorStatus::HAS_OUTPUT;
+        case Turn::Ended: // An empty Block ends the stream.
+            return OperatorStatus::HAS_OUTPUT;
+        case Turn::NeedsInput:
+            return OperatorStatus::NEED_INPUT;
+        case Turn::Waits:
+            return OperatorStatus::WAIT_FOR_NOTIFY;
+        case Turn::Cancelled:
+            return OperatorStatus::CANCELLED;
+        }
+    }
+
+    void receive(const BoundFlashOutput * columns, size_t width, size_t rows, const BoundFlashHostRows * sources)
+        override
+    {
+        auto * lane = boundary.get();
+        TiForthBlocks::require(width == computed.size(), "bound output width changed");
+        page_rows = rows;
+        written_columns.clear();
+        size_t bytes = 0;
+        for (size_t i = 0; i < width; ++i)
+        {
+            const auto & field = result.getByPosition(computed[i]);
+            auto & column = *written_columns.emplace_back(field.type->createColumn());
+            // One value of a constant result makes the whole native column.
+            const bool constant = field.column && field.column->isColumnConst();
+            appendResult(columns[i], field.type, column, constant ? 1 : rows);
+            bytes += column.byteSize();
+        }
+        audit.result_rows += rows;
+        if (lane)
+            lane->written(bytes, rows);
+        const UInt64 since = lane ? lane->now() : 0;
+        const auto & named = shared->columns->named;
+        gathered.clear();
+        for (size_t i = 0; i < named.size(); ++i)
+            gathered.push_back(gather((*shared->host)[named[i]].types(), sources[i]));
+        if (lane)
+            lane->filtered(since);
+    }
+
+    // The page as a Block: the host's own columns, which TiForth never saw or only
+    // read, and the results it computed. Whoever takes the block may write to a
+    // column that nobody else holds, so nothing of it stays here.
+    Block finishOutput()
+    {
+        auto * lane = boundary.get();
+        const UInt64 since = lane ? lane->now() : 0;
+        ColumnsWithTypeAndName placed;
+        placed.reserve(origins.size());
+        for (const auto & column : result)
+            placed.emplace_back(nullptr, column.type, column.name);
+        const auto & named = shared->columns->named;
+        for (size_t i = 0; i < named.size(); ++i)
+            (*shared->host)[named[i]].place(gathered[i], placed);
+        gathered.clear();
+        for (size_t i = 0; i < computed.size(); ++i)
+        {
+            const auto & sample = result.getByPosition(computed[i]).column;
+            auto & column = placed[computed[i]].column;
+            column = std::move(written_columns[i]);
+            // The bridge writes Arrow values. Restore TiFlash's constant column
+            // from an emitted value, never the planner's value.
+            if (sample && sample->isColumnConst())
+                column = ColumnConst::create(std::move(column), page_rows);
+        }
+        for (size_t slot = 0; slot < origins.size(); ++slot)
+            if (origins[slot].kind == ResultColumn::Kind::RowCount)
+            {
+                auto rows = placed[slot].type->createColumn();
+                rows->insertManyDefaults(page_rows);
+                placed[slot].column = std::move(rows);
+            }
+        if (lane)
+            lane->placed(since);
+        return Block(std::move(placed));
+    }
+
+    Block result;
+    std::vector<ResultColumn> origins;
+    ColumnNumbers computed; // the columns of `result` that TiForth writes
+    // The page of the last call.
+    size_t page_rows = 0;
+    MutableColumns written_columns; // of `computed`
+    std::vector<Columns> gathered; // of each source that the page names
+};
+
+class JoinBuild final
+    : public SinkOp
+    , public Metered
+    , public Lane
+{
+public:
+    JoinBuild(
+        PipelineExecutorContext & exec,
+        const String & req,
+        Context & ctx_,
+        const std::shared_ptr<SharedRun> & shared_,
+        FoldedProfile folded_,
+        Observation & audit_,
+        size_t lane)
+        : SinkOp(exec, req)
+        , Lane(exec, ctx_, shared_, std::move(folded_), audit_, lane)
+    {}
+
+    String getName() const override { return "TiForthJoinBuildSinkOp"; }
+    void operatePrefixImpl() override
+    {
+        recordOpen(log);
+        begin(boundary.get(), log);
+    }
+    void operateSuffixImpl() override { leave(profile_info); }
+
+    OperatorStatus prepareImpl() override
+    {
+        const BoundaryLane::Call call(boundary.get());
+        return built();
+    }
+    OperatorStatus writeImpl(Block && block) override
+    {
+        const BoundaryLane::Call call(boundary.get());
+        take(std::move(block));
+        return built();
+    }
+
+private:
+    OperatorStatus built()
+    {
+        switch (advance())
+        {
+        case Turn::Page:
+            throw std::logic_error("the build side of a join gave TiFlash a page");
+        case Turn::Ended:
+            return OperatorStatus::FINISHED;
+        case Turn::NeedsInput:
+            return OperatorStatus::NEED_INPUT;
+        case Turn::Waits:
+            return OperatorStatus::WAIT_FOR_NOTIFY;
+        case Turn::Cancelled:
+            return OperatorStatus::CANCELLED;
+        }
+    }
+    void receive(const BoundFlashOutput *, size_t, size_t, const BoundFlashHostRows *) override {}
+};
+
+// Start the run of `plan` on operators that `make` gives for each lane. Its pages
+// go to `build` or, without a join, to the operators. `folded` are the executors
+// other than the one that the operators stand for.
+template <typename Make>
+auto start(
     PipelineExecutorContext & exec,
-    PipelineExecGroupBuilder & group,
     Context & ctx,
     const String & req,
     const String & executor_id,
-    std::span<const String> folded_ids,
-    std::span<const BoundFlashFragmentPipe> pipes,
-    const FragmentColumnsPtr & columns,
-    const Block & result,
-    const std::vector<ResultColumn> & sources,
-    bool split_oversized_input,
-    Observation & audit)
+    const FragmentRun & plan,
+    const JoinRunPtr & build,
+    const Names & folded,
+    size_t concurrency,
+    Observation & audit,
+    Make && make)
 {
-    const auto concurrency = group.concurrency();
-    if (!concurrency)
-        return;
+    const auto & columns = *plan.columns;
+    const auto shared = std::make_shared<SharedRun>();
+    shared->columns = plan.columns;
+    shared->host = plan.host;
+    shared->split_oversized_input = plan.split_oversized_input;
+    shared->local_source = !plan.fragment.source()->subtreeContainsExchangeReceiver();
 
     const auto receipt = fragmentBoundaryReceipt(ctx, executor_id, req);
-    TiForthBlocks::require(sources.size() == result.columns(), "a fragment result column has no source");
-    const auto host = std::make_shared<HostSources>();
-    host->reserve(columns->sources.size());
-    for (const auto source : columns->sources)
-        host->emplace_back(result, sources, source, columns->input_names);
-    std::vector<std::unique_ptr<Transform>> transforms;
-    transforms.reserve(concurrency);
+    std::vector<decltype(make(shared, FoldedProfile(0), size_t(0)))> operators;
+    operators.reserve(concurrency);
     for (size_t lane = 0; lane < concurrency; ++lane)
-        transforms.push_back(
-            std::make_unique<Transform>(
-                exec,
-                req,
-                ctx,
-                columns,
-                result,
-                sources,
-                host,
-                split_oversized_input,
-                audit,
-                executor_id,
-                lane,
-                folded_ids.size(),
-                receipt));
+    {
+        auto & op = *operators.emplace_back(
+            make(shared, FoldedProfile(folded.size(), plan.fragment.executorsOfPipes()), lane));
+        op.boundary = boundaryLane(ctx, executor_id, op.getName(), lane, Logger::get(req));
+        if (op.boundary)
+            op.boundary->attachFragment(receipt);
+    }
 
+    auto pipes = fragmentPipes(plan.fragment, columns);
+    for (size_t pipe = 0; pipe < pipes.size(); ++pipe)
+        pipes[pipe].join = plan.joins[pipe].get();
+    const auto sources = handles(*plan.host, columns.sources);
     std::vector<BoundFlashLane> lanes;
     lanes.reserve(concurrency);
-    std::vector<BoundFlashSource> host_sources;
     try
     {
-        for (const auto & transform : transforms)
-            lanes.push_back(transform->exportLane());
-        host_sources = forEachSource<BoundFlashSource>(
-            *host,
-            [](const auto & source) { return source.make(); },
-            [](const auto & source) { source.drop(source.columns); });
+        for (const auto & op : operators)
+            lanes.push_back(op->exported());
     }
     catch (...)
     {
@@ -568,40 +649,160 @@ void install(
             lane.memory.drop(lane.memory.account);
         throw;
     }
-
     Failure failure;
-    RunPtr run(
-        tiflash_start_expression_fragment(
-            pipes.data(),
-            pipes.size(),
-            {columns->input_names.size(),
-             columns->exports.data(),
-             columns->exports.size(),
-             host_sources.data(),
-             host_sources.size()},
-            lanes.data(),
-            lanes.size(),
-            failure.receiver()),
-        tiflash_drop_plan_run);
-    if (!run)
+    shared->run.reset(tiflash_start_expression_fragment(
+        pipes.data(),
+        pipes.size(),
+        {columns.input_names.size(),
+         columns.exports.data(),
+         columns.exports.size(),
+         sources.data(),
+         sources.size(),
+         build.get()},
+        shared->barriers.exports(),
+        &shared->stages,
+        lanes.data(),
+        lanes.size(),
+        failure.receiver()));
+    if (!shared->run)
     {
         audit.recordFailure(failure);
         failure.check(false);
     }
+    shared->barriers.expect(exec, shared->stages);
     probeExpressionCompilation();
     std::vector<const FoldedProfile *> profiles;
     profiles.reserve(concurrency);
-    for (const auto & transform : transforms)
-        profiles.push_back(&transform->foldedProfile());
-    FoldedProfile::publish(*ctx.getDAGContext(), folded_ids, profiles);
-    for (size_t lane = 0; lane < concurrency; ++lane)
+    for (const auto & op : operators)
+        profiles.push_back(&op->foldedProfile());
+    FoldedProfile::publish(*ctx.getDAGContext(), folded, profiles);
+    audit.started += concurrency;
+    audit.recordStage(executor_id, {.opens = concurrency});
+    return operators;
+}
+
+Names ids(const FoldedRoutes & executors)
+{
+    Names all;
+    for (const auto & [id, type] : executors)
+        all.push_back(id);
+    return all;
+}
+} // namespace
+
+std::variant<JoinRunPtr, ProgramDecline> makeJoin(
+    const Join & join,
+    const JoinColumns & columns,
+    const HostSources & host,
+    size_t page_rows,
+    Observation & audit)
+{
+    std::array<std::vector<const BoundFlashColumns *>, 2> sources;
+    std::array<BoundFlashJoinPage, 2> pages;
+    for (size_t side = 0; side < 2; ++side)
     {
-        auto & builder = group.getCurBuilder(lane);
-        auto & transform = transforms[lane];
-        transform->attach(run);
+        const auto & page = columns.pages[side];
+        sources[side] = handles(host, page.sources);
+        pages[side]
+            = {page.types.data(),
+               page.results.data(),
+               page.types.size(),
+               sources[side].data(),
+               sources[side].size()};
+    }
+    const BoundFlashJoin stated{
+        .mode = join.mode,
+        .build_left = join.build_left,
+        .keys = columns.keys.data(),
+        .key_count = columns.keys.size(),
+        .left_filter = columns.filters[0],
+        .right_filter = columns.filters[1],
+        .conditions = join.conditions.get(),
+        .condition_places = columns.condition_places.data(),
+        .condition_place_count = columns.condition_places.size(),
+        .in_equalities = join.in_equalities,
+        .output = columns.output.data(),
+        .output_count = columns.output.size(),
+    };
+    Failure failure;
+    if (auto * made = tiflash_make_join(&stated, &pages[0], &pages[1], page_rows, failure.receiver()))
+        return JoinRunPtr(made, tiflash_drop_join);
+    if (failure.origin != "tiforth_catalog_decline")
+    {
+        audit.recordFailure(failure);
+        failure.check(false);
+    }
+    return ProgramDecline{failure.origin, failure.message, "F27"};
+}
+
+void install(
+    PipelineExecutorContext & exec,
+    PipelineExecGroupBuilder & group,
+    Context & ctx,
+    const String & req,
+    const String & executor_id,
+    const FragmentRun & run,
+    const Block & result,
+    const std::vector<ResultColumn> & origins,
+    Observation & audit)
+{
+    TiForthBlocks::require(origins.size() == result.columns(), "a fragment result column has no source");
+    if (!group.concurrency())
+        return;
+    auto folded = ids(run.fragment.executors());
+    folded.pop_back(); // the last one owns the transforms
+    auto transforms = start(
+        exec,
+        ctx,
+        req,
+        executor_id,
+        run,
+        /*build=*/nullptr,
+        folded,
+        group.concurrency(),
+        audit,
+        [&](const auto & shared, FoldedProfile profile, size_t lane) {
+            return std::make_unique<
+                Transform>(exec, req, ctx, shared, std::move(profile), audit, lane, result, origins);
+        });
+    size_t lane = 0;
+    group.transform([&](auto & builder) {
+        auto & transform = transforms[lane++];
         linkLane(builder, *transform);
         builder.appendTransformOp(std::move(transform));
-        audit.recordStage(executor_id, {.opens = 1});
-    }
+    });
+}
+
+void installBuild(
+    PipelineExecutorContext & exec,
+    PipelineExecGroupBuilder & group,
+    Context & ctx,
+    const String & req,
+    const String & executor_id,
+    const FragmentRun & run,
+    const JoinRunPtr & join,
+    Observation & audit)
+{
+    if (!group.concurrency())
+        return;
+    auto sinks = start(
+        exec,
+        ctx,
+        req,
+        executor_id,
+        run,
+        join,
+        ids(run.fragment.executors()),
+        group.concurrency(),
+        audit,
+        [&](const auto & shared, FoldedProfile profile, size_t lane) {
+            return std::make_unique<JoinBuild>(exec, req, ctx, shared, std::move(profile), audit, lane);
+        });
+    size_t lane = 0;
+    group.transform([&](auto & builder) {
+        auto & sink = sinks[lane++];
+        linkLane(builder, *sink);
+        builder.setSinkOp(std::move(sink));
+    });
 }
 } // namespace DB::TiForthBound

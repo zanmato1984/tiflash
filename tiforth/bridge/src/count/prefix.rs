@@ -354,7 +354,7 @@ fn prefix_columns(
                     let results = plan.result_schema().map_err(|_| incompatible())?;
                     Carrier::plan(results.field(index), expected)
                 }
-                ColumnSource::Number => None,
+                ColumnSource::Added { .. } => None,
             };
             carrier
                 .map(|carrier| (slot, carrier))

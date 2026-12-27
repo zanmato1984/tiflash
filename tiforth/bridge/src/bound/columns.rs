@@ -7,6 +7,7 @@
 //! results computed so far that a later member or the host still needs.
 use super::{
     Failure,
+    join::Join,
     plan::Plan,
     stream::{Member, PlannedPipe},
 };
@@ -36,15 +37,16 @@ pub(crate) enum ColumnSource<'a> {
     Host(usize),
     /// A result of a Projection.
     Result(&'a Plan, usize),
-    /// A number that an Expand gives each of its levels.
-    Number,
+    /// Another column that a member adds: the number of an Expand's level,
+    /// whether a row passed a Filter, or a column that a join brings in.
+    Added { nullable: bool },
 }
 
 /// A column of a page.
 #[derive(Clone, Copy)]
 pub(crate) struct Placed<'a> {
     pub source: ColumnSource<'a>,
-    /// An Expand makes the column NULL on some level.
+    /// An Expand or an outer join makes the column NULL in some rows.
     pub nulled: bool,
 }
 
@@ -72,45 +74,55 @@ pub(super) fn slot<T: Clone>(page: &[T], slot: usize) -> Result<T, Failure> {
 
 impl<'a> Composition<'a> {
     pub(super) fn new(width: usize, members: &[Member<'a>]) -> Result<Self, Failure> {
-        let mut hosts = vec![None; width];
-        let mut page: Vec<Placed<'_>> = (0..width)
-            .map(|host| ColumnSource::Host(host).into())
-            .collect();
+        let page = (0..width).map(|host| ColumnSource::Host(host).into());
+        let mut fragment = Self {
+            hosts: vec![None; width],
+            page: page.collect(),
+        };
         for member in members {
-            let PlannedPipe {
-                plan,
-                inputs,
-                carried,
-                ..
-            } = match *member {
-                Member::Expression(planned) => planned,
+            fragment.page = match *member {
                 Member::Limit(_) => continue,
-                Member::Expand(levels) => {
-                    page = levels.place(&page)?;
-                    continue;
+                Member::Expand(levels) => levels.place(&fragment.page)?,
+                Member::Join(join) => {
+                    fragment.feed(join, false, 0..fragment.page.len())?;
+                    join.place(&fragment.page)?
+                }
+                Member::Expression(planned) => {
+                    let declared = planned.plan.prepared.host_fields();
+                    fragment.declare(declared, planned.inputs.iter().copied())?;
+                    planned.place(&fragment.page)?
                 }
             };
-            let declared = plan.prepared.host_fields();
-            if declared.len() != inputs.len() {
-                return Err(Failure::protocol("wrong TiFlash expression input width"));
-            }
-            for (field, &input) in declared.zip(inputs) {
-                if let ColumnSource::Host(host) = slot(&page, input)?.source {
-                    hosts[host].get_or_insert(field);
-                }
-            }
-            if !plan.prepared.filters() {
-                page = carried
-                    .iter()
-                    .map(|&kept| slot(&page, kept))
-                    .chain(
-                        (0..plan.outputs.len())
-                            .map(|index| Ok(ColumnSource::Result(plan, index).into())),
-                    )
-                    .collect::<Result<_, _>>()?;
+        }
+        Ok(fragment)
+    }
+
+    /// The columns at `slots` go into `join`, as its build or its probe input.
+    pub(super) fn feed(
+        &mut self,
+        join: &Join,
+        build: bool,
+        slots: impl ExactSizeIterator<Item = usize>,
+    ) -> Result<(), Failure> {
+        self.declare(join.input(build).host_fields(), slots)
+    }
+
+    /// The columns at `slots` are read as `fields` declares them. The first
+    /// reader of a host column says how the fragment takes it.
+    fn declare(
+        &mut self,
+        fields: impl ExactSizeIterator<Item = HostField>,
+        slots: impl ExactSizeIterator<Item = usize>,
+    ) -> Result<(), Failure> {
+        if fields.len() != slots.len() {
+            return Err(Failure::protocol("wrong TiFlash expression input width"));
+        }
+        for (field, input) in fields.zip(slots) {
+            if let ColumnSource::Host(host) = slot(&self.page, input)?.source {
+                self.hosts[host].get_or_insert(field);
             }
         }
-        Ok(Self { hosts, page })
+        Ok(())
     }
 
     /// The host's NOT NULL declaration of the page column at `exported`.
@@ -119,7 +131,7 @@ impl<'a> Composition<'a> {
         let nullable = match source {
             ColumnSource::Host(host) => self.host(host)?.field.is_nullable(),
             ColumnSource::Result(plan, index) => plan.output_nullable[index],
-            ColumnSource::Number => false,
+            ColumnSource::Added { nullable } => nullable,
         };
         Ok(nullable || nulled)
     }
@@ -151,8 +163,12 @@ impl<'a> Composition<'a> {
 enum Handed {
     /// A Selection: its input page.
     Page,
-    /// A Projection: these columns of its input page, then its results.
-    Results(Box<[usize]>),
+    /// These columns of its input page, then its results. Those are all
+    /// columns of the program's page, or the one at `flag`.
+    Results {
+        carried: Box<[usize]>,
+        flag: Option<usize>,
+    },
 }
 
 /// An expression of a fragment over the fragment's page.
@@ -185,14 +201,23 @@ where
         plan,
         inputs,
         carried,
+        flags,
         ..
     } = planned;
-    let handed = if plan.prepared.filters() {
+    let handed = if flags {
+        Handed::Results {
+            carried: (0..width).collect(),
+            flag: Some(inputs.len()),
+        }
+    } else if plan.prepared.filters() {
         Handed::Page
     } else if plan.outputs.is_empty() {
         return Ok(Arc::new(SlotProjection::<T>::select(carried.into())));
     } else {
-        Handed::Results(carried.into())
+        Handed::Results {
+            carried: carried.into(),
+            flag: None,
+        }
     };
     let whole = inputs.len() == width && inputs.iter().copied().eq(0..width);
     Ok(Arc::new(Expression {
@@ -233,9 +258,16 @@ where
         let kept = page.with_rows(rows).map_err(ProgramError::Layout)?;
         let next = match &self.handed {
             Handed::Page => kept,
-            Handed::Results(carried) => {
+            Handed::Results { carried, flag } => {
                 let host = host_rows(&kept, &self.memory)?;
-                let results = materialize(out, &self.memory)?;
+                let results = match flag {
+                    None => materialize(out, &self.memory)?,
+                    Some(flag) => {
+                        let flags = out.page().project(&[*flag])?;
+                        let flags = out.with_page(flags).map_err(ProgramError::Layout)?;
+                        materialize(&flags, &self.memory)?
+                    }
+                };
                 let next = if carried.is_empty() {
                     results.into()
                 } else {
