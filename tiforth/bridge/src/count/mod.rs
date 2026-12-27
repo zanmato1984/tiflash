@@ -109,6 +109,18 @@ impl Error {
             _ => false,
         }
     }
+
+    /// The host cancelled the query: a stage stopped, or [`check_cancelled`]
+    /// told an operator.
+    fn cancelled(&self) -> bool {
+        match self {
+            Self::Cancelled => true,
+            Self::Operator(AggregateError::Arrow(arrow_schema::ArrowError::ExternalError(
+                inner,
+            ))) => inner.is::<QueryCancelled>(),
+            _ => false,
+        }
+    }
 }
 
 fn denied(error: &AggregateError) -> bool {
@@ -385,11 +397,14 @@ struct OutputPage {
 }
 
 /// A quota refusal returns 1 without a reason: the host classifies it from its
-/// own allocator error. Every other error or panic leaves its reason.
+/// own allocator error. A cancelled query returns [`CANCELLED`], also without
+/// one: that is no error of the query. Every other error or panic leaves its
+/// reason.
 fn ffi(f: impl FnOnce() -> ResultCode) -> i32 {
     match catch_unwind(AssertUnwindSafe(f)) {
         Ok(Ok(rc)) => rc,
         Ok(Err(error)) if error.denied() => 1,
+        Ok(Err(error)) if error.cancelled() => CANCELLED,
         Ok(Err(error)) => failure::fail(format_args!("scheduled COUNT: {error}"), FAILED),
         Err(panic) => failure::panicked(&*panic, FAILED),
     }
@@ -607,14 +622,26 @@ impl BoundCount {
     }
 }
 
+/// What [`check_cancelled`] gives an operator of a cancelled query.
+#[derive(Debug)]
+struct QueryCancelled;
+
+impl std::fmt::Display for QueryCancelled {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("native Pipeline cancelled HashAgg")
+    }
+}
+
+impl std::error::Error for QueryCancelled {}
+
 fn check_cancelled(
     host: &FlashCountHost,
     cancelled: unsafe extern "C" fn(*mut c_void) -> bool,
 ) -> Result<(), arrow_schema::ArrowError> {
     if unsafe { cancelled(host.origin) } {
-        return Err(arrow_schema::ArrowError::ComputeError(
-            "native Pipeline cancelled HashAgg".into(),
-        ));
+        return Err(arrow_schema::ArrowError::ExternalError(Box::new(
+            QueryCancelled,
+        )));
     }
     Ok(())
 }
@@ -1209,7 +1236,7 @@ mod tests {
         );
         assert_eq!(
             kind(AggregateError::Arrow(
-                arrow_schema::ArrowError::ComputeError("native Pipeline cancelled HashAgg".into())
+                arrow_schema::ArrowError::ExternalError(Box::new(QueryCancelled))
             )),
             FailureKind::Error
         );
@@ -1386,6 +1413,55 @@ mod tests {
         Fragment::supply_input(&fragment.terminals.input[0], None).unwrap();
         assert_eq!(read(&fragment, EOF), 1);
         assert_eq!(merged, BTreeMap::from([(7, 5), (9, 1), (11, 1)]));
+    }
+
+    /// Like the lanes of a merged aggregate (parallel.rs): the operator that
+    /// sees the cancelled query first reports no failure.
+    #[test]
+    fn a_cancelled_query_stops_a_streaming_lane_without_a_failure() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        static STOP: AtomicBool = AtomicBool::new(false);
+        unsafe extern "C" fn cancelled(_: *mut c_void) -> bool {
+            STOP.load(Ordering::Relaxed)
+        }
+        // Local, ForceStreaming and Auto.
+        for execution in 1..=3 {
+            STOP.store(false, Ordering::Relaxed);
+            let bound = unsafe {
+                bind_count(
+                    CountBinding {
+                        input: &[NOT_NULL_BIGINT],
+                        groups: &[0],
+                        output_groups: &[0],
+                        calls: &[count_test_call(0, &[])],
+                        page_rows: NonZeroUsize::new(2).unwrap(),
+                        final_agg: false,
+                    },
+                    execution,
+                )
+            }
+            .unwrap();
+            let fragment = bound
+                .open_transform_group(vec![FlashCountHost::granting()], cancelled)
+                .unwrap()
+                .pop()
+                .unwrap();
+            let keys = RecordBatch::try_new(
+                fragment.input.schema.clone(),
+                vec![Arc::new(arrow_array::Int64Array::from(vec![7, 9]))],
+            )
+            .unwrap();
+            Fragment::supply_input(
+                &fragment.terminals.input[0],
+                Some(Batch::all(Arc::new(keys))),
+            )
+            .unwrap();
+            crate::failure::take();
+            STOP.store(true, Ordering::Relaxed);
+            let status = unsafe { scheduled_count_read(&fragment, &mut Page::empty()) };
+            assert_eq!(status, CANCELLED, "execution {execution}");
+            assert_eq!(take_through_abi(), None);
+        }
     }
 
     fn count_test_call(kind: u32, arguments: &[usize]) -> CountCall {

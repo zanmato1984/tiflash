@@ -354,13 +354,11 @@ protected:
                 routes->add(record);
         }
         arm->set("routes", routes);
-
-        // What a client of the coprocessor receives for a diagnostic.
-        if (enabled && (failure || !recorded.empty()))
-            arm->set("response_hex", hexBytes(response(plan)));
         return arm;
     }
 
+    // What a client of the coprocessor receives. This is a query of its own, with
+    // its own account: the thread's releases must have reached the last run's.
     String response(const tipb::DAGRequest & plan)
     {
         auto query = queryContext(true);
@@ -400,12 +398,16 @@ TEST_F(TiForthPlanReplayTest, DISABLED_RunsEveryPlan)
         read(request, tables);
         Object result;
         result.set("id", id);
-        for (const auto * arm : {"off", "on"})
+        for (const bool enabled : {false, true})
         {
-            result.set(arm, run(request, arm == std::string_view("on")));
+            const auto * arm = enabled ? "on" : "off";
+            auto ran = run(request, enabled);
             // A request that fails before it runs has no account.
             if (account)
                 EXPECT_EQ(account->get(), 0) << arm;
+            if (enabled && (!ran->isNull("error") || ran->getArray("warnings")->size() > 0))
+                ran->set("response_hex", hexBytes(response(request)));
+            result.set(arm, ran);
         }
         result.stringify(output);
         output << '\n';

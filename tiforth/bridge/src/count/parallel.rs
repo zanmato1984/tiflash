@@ -509,6 +509,78 @@ mod tests {
         assert_failed("scheduled COUNT: COUNT requires a native build lane");
     }
 
+    /// A query can be cancelled while a lane runs. The operator then sees it
+    /// before the pipeline does, and the lane reports no failure.
+    #[test]
+    fn a_cancelled_query_stops_its_lanes_without_a_failure() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        static CANCELLED: AtomicBool = AtomicBool::new(false);
+        unsafe extern "C" fn cancelled(_: *mut c_void) -> bool {
+            CANCELLED.load(Ordering::Relaxed)
+        }
+        let bigint = native_type::FieldType {
+            tp: 8,
+            flags: 1,
+            width: 20,
+            decimal: 0,
+            collate: 63,
+            array: 0,
+        };
+        let count = [CountCall {
+            kind: 0,
+            arguments: std::ptr::null(),
+            width: 0,
+            output_type: bigint,
+            concat: std::ptr::null(),
+        }];
+        for in_build in [true, false] {
+            CANCELLED.store(false, Ordering::Relaxed);
+            let (mut fragment, outputs) = unsafe {
+                NativeCountPlan {
+                    result_page_rows: 1,
+                    input: &bigint,
+                    input_width: 1,
+                    groups: &0,
+                    group_count: 1,
+                    output_groups: &0,
+                    output_group_count: 1,
+                    calls: count.as_ptr(),
+                    call_count: count.len(),
+                    execution: 0,
+                    final_agg: true,
+                }
+                .test_open_parallel(
+                    FlashCountHost::granting(),
+                    1,
+                    cancelled,
+                    HostBarriers::for_one_thread(),
+                    None,
+                )
+            }
+            .unwrap();
+            assert_eq!(outputs, 1);
+            let keys = RecordBatch::try_new(
+                fragment.input().schema.clone(),
+                vec![Arc::new(Int64Array::from(vec![1, 2, 3]))],
+            )
+            .unwrap();
+            let keys = Some(Batch::all(Arc::new(keys)));
+            crate::failure::take();
+            let stopped = if in_build {
+                CANCELLED.store(true, Ordering::Relaxed);
+                crate::count::ffi(|| fragment.feed(0, keys))
+            } else {
+                assert_eq!(fragment.feed(0, keys).unwrap(), 0);
+                assert_eq!(fragment.feed(0, None).unwrap(), 0);
+                assert_eq!(fragment.publish().unwrap(), 0);
+                CANCELLED.store(true, Ordering::Relaxed);
+                scheduled_count_parallel_read(&fragment, 0, &mut Page::empty())
+            };
+            assert_eq!(stopped, crate::count::CANCELLED, "in the build: {in_build}");
+            assert_eq!(crate::failure::tests::take_through_abi(), None);
+        }
+    }
+
     #[test]
     fn combines_shared_keys_across_build_lanes() {
         let batches = evaluate(true, &[&[2, 8, 2], &[], &[8, -1], &[2]]);

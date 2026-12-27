@@ -257,7 +257,7 @@ struct Run
 namespace
 {
 // What the operator of a lane returns when the lane has not finished its call: it
-// waits for the other lanes, or for a temporary file.
+// waits for the other lanes, or for a temporary file, or its query was cancelled.
 std::optional<OperatorStatus> parkedOn(int status)
 {
     switch (status)
@@ -268,6 +268,8 @@ std::optional<OperatorStatus> parkedOn(int status)
         return OperatorStatus::IO_IN;
     case count_lane_writes:
         return OperatorStatus::IO_OUT;
+    case count_lane_cancelled:
+        return OperatorStatus::CANCELLED;
     default:
         return {};
     }
