@@ -416,6 +416,7 @@ struct BoundFlashFragmentPipe
     // row passed.
     bool flags;
 };
+struct ParallelCountFragment; // CountBridge.h
 // The width of the host's pages, every column of which some pipe reads, the
 // columns of the last pipe's page that the host receives, and the sources of the
 // columns that it keeps of its own pages.
@@ -426,10 +427,11 @@ struct BoundFlashFragmentColumns
     size_t export_count;
     const BoundFlashColumns * const * sources;
     size_t source_count;
-    // The join that takes the pages as its build input, and which columns. The
-    // host then receives its columns of each page before the join does, and none
-    // of its sources.
-    const BoundFlashJoinRun * build;
+    // The join or the aggregate that takes the pages as its build input, if any,
+    // and which columns. The host then receives its columns of each page before
+    // that does, and none of its sources.
+    const BoundFlashJoinRun * join;
+    const ParallelCountFragment * aggregate;
     const size_t * built;
     size_t built_count;
 };

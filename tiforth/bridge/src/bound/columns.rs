@@ -65,7 +65,7 @@ pub(crate) struct HostField {
 }
 
 #[derive(Clone, Copy)]
-pub(crate) enum ColumnSource<'a> {
+pub(super) enum ColumnSource<'a> {
     /// A column of the host's page, by its position there.
     Host(usize),
     /// A result of a Projection.
@@ -77,7 +77,7 @@ pub(crate) enum ColumnSource<'a> {
 
 /// A column of a page.
 #[derive(Clone, Copy)]
-pub(crate) struct Placed<'a> {
+pub(super) struct Placed<'a> {
     pub source: ColumnSource<'a>,
     /// An Expand or an outer join makes the column NULL in some rows.
     pub nulled: bool,
@@ -93,7 +93,7 @@ impl<'a> From<ColumnSource<'a>> for Placed<'a> {
 }
 
 /// The page the last member hands on, and the host columns the fragment takes.
-pub(crate) struct Composition<'a> {
+pub(super) struct Composition<'a> {
     /// The declaration of each host column; `None` when no expression reads it.
     pub hosts: Vec<Option<HostField>>,
     pub page: Vec<Placed<'a>>,
@@ -152,7 +152,7 @@ impl<'a> Composition<'a> {
 
     /// The columns at `slots` are read as `fields` declares them. The first
     /// reader of a host column says how the fragment takes it.
-    fn declare(
+    pub(super) fn declare(
         &mut self,
         fields: impl ExactSizeIterator<Item = HostField>,
         slots: impl ExactSizeIterator<Item = usize>,
@@ -186,7 +186,7 @@ impl<'a> Composition<'a> {
     }
 
     /// The import declaration of the host's page.
-    pub(crate) fn import(&self) -> Result<(SchemaRef, Vec<u8>), Failure> {
+    pub(super) fn import(&self) -> Result<(SchemaRef, Vec<u8>), Failure> {
         let hosts = (0..self.hosts.len())
             .map(|host| self.host(host))
             .collect::<Result<Vec<_>, _>>()?;

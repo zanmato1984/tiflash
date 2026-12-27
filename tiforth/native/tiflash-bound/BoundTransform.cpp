@@ -98,6 +98,8 @@ struct SharedRun
     // The joins that the lanes probe, and then the one that they build.
     std::vector<JoinRunPtr> joins;
     size_t probed = 0;
+    // Or the aggregate that they build.
+    AggregateBuildPtr aggregate;
     // Of the orders that can write rows to files.
     std::vector<TiForthSpill::OrderSpillPtr> orders;
     // The lanes that the host is not done with.
@@ -292,7 +294,9 @@ private:
         chunks.reserve(columns.sources.size());
         auto owner = std::make_unique<NativePage>();
         owner->block = std::move(block);
-        const auto page = owner->describe(columns.input_names, {}, receipt);
+        static const RowHashes none;
+        const auto & hashes = shared->aggregate ? shared->aggregate->hashes() : none;
+        const auto page = owner->describe(columns.input_names, hashes, receipt);
         try
         {
             for (const auto source : columns.sources)
@@ -318,7 +322,7 @@ private:
     {
         if (callback_error)
             std::rethrow_exception(callback_error);
-        // A join that is refused memory can go on with temporary files.
+        // An operator that is refused memory can go on with temporary files.
         const auto refused = std::exchange(memory->failure, nullptr);
         if (rc == 1)
         {
@@ -329,6 +333,8 @@ private:
                 order->files->rethrowFailure();
             if (refused)
                 std::rethrow_exception(refused);
+            if (shared->aggregate)
+                shared->aggregate->rethrowFailure(failure.origin == "tiforth_memory");
             audit.recordFailure(failure);
             failure.check(false);
         }
@@ -611,13 +617,15 @@ private:
     std::atomic_bool finished = false;
 };
 
-class JoinBuild final
+// The build side of a join or of an aggregate.
+class BuildSink final
     : public SinkOp
     , public Metered
     , public Lane
 {
 public:
-    JoinBuild(
+    // `filters_` may be null.
+    BuildSink(
         PipelineExecutorContext & exec,
         const String & req,
         Context & ctx_,
@@ -631,7 +639,7 @@ public:
         , filters(filters_)
     {}
 
-    String getName() const override { return "TiForthJoinBuildSinkOp"; }
+    String getName() const override { return shared->aggregate ? "TiForthCountBuildSinkOp" : "TiForthJoinBuildSinkOp"; }
     void operatePrefixImpl() override
     {
         recordOpen(log);
@@ -640,7 +648,8 @@ public:
     void operateSuffixImpl() override
     {
         leave(profile_info);
-        filters->leave(log);
+        if (filters)
+            filters->leave(log);
     }
 
     OperatorStatus prepareImpl() override
@@ -667,9 +676,10 @@ private:
         switch (advance())
         {
         case Turn::Page:
-            throw std::logic_error("the build side of a join gave TiFlash a page");
+            throw std::logic_error("the build of a join or an aggregate gave TiFlash a page");
         case Turn::Ended:
-            filters->finish(log);
+            if (filters)
+                filters->finish(log);
             return OperatorStatus::FINISHED;
         case Turn::NeedsInput:
             return OperatorStatus::NEED_INPUT;
@@ -684,15 +694,20 @@ private:
         }
     }
     Took receive(const BoundFlashOutput * keys, size_t width, size_t rows, const BoundFlashHostRows *) override
-    { return filters->add(keys, width, rows, log) ? Took::Keys : Took::LastKeys; }
+    {
+        require(filters != nullptr, "a build without runtime filters gave TiFlash keys");
+        return filters->add(keys, width, rows, log) ? Took::Keys : Took::LastKeys;
+    }
 
     const std::shared_ptr<KeyFilters> filters;
 };
 
-// The join that takes the pages of a run, and the keys that its operators read.
+// The join or the aggregate that takes the pages of a run, and the keys that the
+// operators of a join read.
 struct BuildTarget
 {
     JoinRunPtr join;
+    AggregateBuildPtr aggregate;
     std::vector<size_t> keys;
 };
 
@@ -739,7 +754,7 @@ void gather(
 }
 
 // Start the run of `plan` on operators that `make` gives for each lane. Its pages
-// go to `build` or, without a join, to the operators. `folded` are the executors
+// go to `build` or, without one, to the operators. `folded` are the executors
 // other than the one that the operators stand for.
 template <typename Make>
 auto start(
@@ -765,10 +780,13 @@ auto start(
             shared->joins.push_back(join);
     shared->probed = shared->joins.size();
     shared->running = concurrency;
-    if (build)
+    if (build && build->join)
         shared->joins.push_back(build->join);
+    if (build)
+        shared->aggregate = build->aggregate;
 
-    const auto receipt = fragmentBoundaryReceipt(ctx, executor_id, req);
+    const auto receipt
+        = shared->aggregate ? shared->aggregate->receipt() : fragmentBoundaryReceipt(ctx, executor_id, req);
     std::vector<decltype(make(shared, FoldedProfile(0), size_t(0)))> operators;
     operators.reserve(concurrency);
     for (size_t lane = 0; lane < concurrency; ++lane)
@@ -828,7 +846,8 @@ auto start(
          exports.size(),
          sources.data(),
          sources.size(),
-         build ? build->join->run.get() : nullptr,
+         build && build->join ? build->join->run.get() : nullptr,
+         shared->aggregate ? shared->aggregate->handle() : nullptr,
          build ? columns.exports.data() : nullptr,
          build ? columns.exports.size() : 0},
         shared->barriers.exports(),
@@ -838,6 +857,8 @@ auto start(
         failure.receiver()));
     if (!shared->run)
     {
+        if (shared->aggregate)
+            shared->aggregate->rethrowFailure(failure.origin == "tiforth_memory");
         audit.recordFailure(failure);
         failure.check(false);
     }
@@ -858,6 +879,39 @@ Names ids(const FoldedRoutes & executors)
     for (const auto & [id, type] : executors)
         all.push_back(id);
     return all;
+}
+
+// Start the run of `plan` that ends in `build`, on the lanes of `group`.
+void startBuild(
+    PipelineExecutorContext & exec,
+    PipelineExecGroupBuilder & group,
+    Context & ctx,
+    const String & req,
+    const String & executor_id,
+    const FragmentRun & plan,
+    const BuildTarget & build,
+    const std::shared_ptr<KeyFilters> & filters,
+    Observation & audit)
+{
+    auto sinks = start(
+        exec,
+        ctx,
+        req,
+        executor_id,
+        plan,
+        build,
+        ids(plan.fragment.executors()),
+        group.concurrency(),
+        audit,
+        [&](const auto & shared, FoldedProfile profile, size_t lane) {
+            return std::make_unique<BuildSink>(exec, req, ctx, shared, std::move(profile), audit, lane, filters);
+        });
+    size_t lane = 0;
+    group.transform([&](auto & builder) {
+        auto & sink = sinks[lane++];
+        linkLane(builder, *sink);
+        builder.setSinkOp(std::move(sink));
+    });
 }
 } // namespace
 
@@ -1004,31 +1058,28 @@ void installBuild(
     if (!group.concurrency())
         return;
     gather(exec, group, ctx, req, run.fragment);
-    BuildTarget build{.join = target, .keys = {}};
+    BuildTarget build{.join = target, .aggregate = {}, .keys = {}};
     for (const auto & filter : join.key_filters)
     {
         const auto & key = placed.keys[filter.key];
         build.keys.push_back(run.columns->exports[join.build_left ? key.left : key.right]);
     }
     const auto filters = std::make_shared<KeyFilters>(join.key_filters);
-    auto sinks = start(
-        exec,
-        ctx,
-        req,
-        executor_id,
-        run,
-        std::move(build),
-        ids(run.fragment.executors()),
-        group.concurrency(),
-        audit,
-        [&](const auto & shared, FoldedProfile profile, size_t lane) {
-            return std::make_unique<JoinBuild>(exec, req, ctx, shared, std::move(profile), audit, lane, filters);
-        });
-    size_t lane = 0;
-    group.transform([&](auto & builder) {
-        auto & sink = sinks[lane++];
-        linkLane(builder, *sink);
-        builder.setSinkOp(std::move(sink));
-    });
+    startBuild(exec, group, ctx, req, executor_id, run, build, filters, audit);
+}
+
+void installAggregate(
+    PipelineExecutorContext & exec,
+    PipelineExecGroupBuilder & group,
+    Context & ctx,
+    const String & req,
+    const String & executor_id,
+    const FragmentRun & run,
+    const std::function<AggregateBuildPtr(size_t lanes)> & open,
+    Observation & audit)
+{
+    gather(exec, group, ctx, req, run.fragment);
+    const BuildTarget build{.join = {}, .aggregate = open(group.concurrency()), .keys = {}};
+    startBuild(exec, group, ctx, req, executor_id, run, build, /*filters=*/{}, audit);
 }
 } // namespace DB::TiForthBound

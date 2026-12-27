@@ -1175,10 +1175,10 @@ try
 }
 CATCH
 
-// The build tasks of an aggregation reach a LIMIT in no order, so it runs in
-// a fragment of its own, and the aggregation's record says so. The rows of a
-// TopN come after their input has ended, with the same effect.
-TEST_F(TiForthRouteReceiptTest, AggregationEndsTheFragmentAtALimit)
+// An aggregation is the end of the fragment below it, which a LIMIT and a TopN are
+// members of like any other. Only the many rows of a TopN, which all come on one
+// lane, are spread over the lanes first. The aggregation's record says so.
+TEST_F(TiForthRouteReceiptTest, AnAggregationEndsTheFragmentBelowIt)
 try
 {
     enablePipeline(true);
@@ -1188,31 +1188,39 @@ try
         context.context->setSetting("tiforth_enabled", Field(was_enabled));
         context.context->setSetting("tiforth_route_receipt", Field(was_receipt));
     });
-    enum Cut
+    enum Below
     {
-        NoCut,
-        AtLimit,
-        AtTopN,
+        Nothing,
+        Limit,
+        TopN,
+        LargeTopN,
     };
-    for (const auto & [filtered, cut] :
-         {std::pair{true, NoCut}, {true, AtLimit}, {false, AtLimit}, {true, AtTopN}, {false, AtTopN}})
+    for (const auto & [filtered, below] :
+         {std::pair{true, Nothing},
+          {true, Limit},
+          {false, Limit},
+          {true, TopN},
+          {false, TopN},
+          {true, LargeTopN},
+          {false, LargeTopN}})
     {
         for (const size_t lanes : {1, 4})
         {
-            SCOPED_TRACE(fmt::format("filtered={} cut={} lanes={}", filtered, static_cast<int>(cut), lanes));
+            SCOPED_TRACE(fmt::format("filtered={} below={} lanes={}", filtered, static_cast<int>(below), lanes));
+            const bool cut = below == LargeTopN && lanes > 1;
             auto input = context.scan("test_db", "receipt");
             if (filtered)
                 input.filter(gt(col("b"), lit(Field(Int64{4}))));
-            if (cut == AtLimit)
+            if (below == Limit)
                 input.limit(2);
-            else if (cut == AtTopN)
-                input.topN("b", true, 2);
+            else if (below != Nothing)
+                input.topN("b", true, below == TopN ? 2 : 10000);
             const auto request = likeTiDB(input.aggregation({Count(col("b"))}, {}).build(context));
             const auto off = runArm(request, false, true, lanes);
             const auto on = runArm(request, true, true, lanes);
             // Each lane of a small native TopN hands on its own first rows, for the
             // TopN of TiDB above it. TiForth hands on the first ones of all lanes.
-            if (cut == AtTopN && lanes > 1)
+            if (below == TopN && lanes > 1)
                 ASSERT_COLUMNS_EQ_R(ColumnsWithTypeAndName{toVec<UInt64>({2})}, on.result);
             else
                 ASSERT_COLUMNS_EQ_R(off.result, on.result);
@@ -1226,9 +1234,13 @@ try
             EXPECT_EQ(
                 routes.at(child.executor_id())->optValue<String>("folded_into", ""),
                 cut ? "" : aggregate.executor_id());
-            const auto & below = cut == AtTopN ? child.topn().child() : child.limit().child();
-            if (filtered && cut)
-                EXPECT_EQ(routes.at(below.executor_id())->getValue<String>("folded_into"), child.executor_id());
+            if (filtered && below != Nothing)
+            {
+                const auto & filter = below == Limit ? child.limit().child() : child.topn().child();
+                EXPECT_EQ(
+                    routes.at(filter.executor_id())->getValue<String>("folded_into"),
+                    cut ? child.executor_id() : aggregate.executor_id());
+            }
         }
     }
 }
@@ -1683,9 +1695,8 @@ try
                 {tipb::WindowBoundType::Preceding, false, 1},
                 {tipb::WindowBoundType::CurrentRow, false, 0}));
     };
-    // How many fragments there are on one lane and on several. An aggregation ends
-    // the one below it. A join works on all lanes, and the window hands on its rows
-    // on one.
+    // How many fragments there are on one lane and on several. An aggregation and a
+    // join work on all lanes, and the window hands on its rows on one.
     struct Case
     {
         String name;
@@ -1699,7 +1710,7 @@ try
         {"a TopN", likeTiDB(numbered(scan()).topN("o", true, rows + 1).build(context)), 1, 1},
         {"a window of the same order", likeTiDB(counted(numbered(scan()), "o").build(context)), 1, 1},
         {"a window of another order", likeTiDB(counted(sorted(numbered(scan()), "o"), "o").build(context)), 1, 1},
-        {"an aggregation", likeTiDB(numbered(scan()).aggregation({Count(number)}, {col("p")}).build(context)), 2, 2},
+        {"an aggregation", likeTiDB(numbered(scan()).aggregation({Count(number)}, {col("p")}).build(context)), 1, 2},
         {"a join",
          numbered(scan())
              .join(context.scan("test_db", "side"), tipb::JoinType::TypeInnerJoin, {col("p")})

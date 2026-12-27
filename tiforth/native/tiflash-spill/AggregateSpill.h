@@ -27,7 +27,7 @@ public:
     static bool requested(void * spill, size_t lane, size_t held) noexcept
     {
         auto & self = *static_cast<AggregateSpill *>(spill);
-        self.written(lane);
+        written(spill, lane);
         if (!self.context->updatePerThreadRevocableMemory(held, lane))
             return false;
         self.writing[lane].now = true;
@@ -37,15 +37,17 @@ public:
 
     // `lane` is not writing any more. Until TiFlash knows, it counts on the memory
     // that the lane has already given back.
-    void written(size_t lane) noexcept
+    static void written(void * spill, size_t lane) noexcept
     {
-        if (std::exchange(writing[lane].now, false))
-            context->finishOneSpill(lane);
+        auto & self = *static_cast<AggregateSpill *>(spill);
+        if (std::exchange(self.writing[lane].now, false))
+            self.context->finishOneSpill(lane);
     }
 
     // The input of all lanes has ended, and what it leaves in memory stays there.
-    void endInput()
+    static void ended(void * spill) noexcept
     {
+        const auto & context = static_cast<AggregateSpill *>(spill)->context;
         if (context->supportFurtherSpill())
             context->finishSpillableStage();
     }

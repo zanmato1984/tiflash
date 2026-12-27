@@ -1,193 +1,108 @@
-//! Expression pipes and the column view feeding a scheduled aggregate.
+//! What a run of `bound` hands to the aggregate at its end.
 
-use std::{convert::Infallible, ffi::c_void, sync::Arc};
+use std::{convert::Infallible, sync::Arc};
 
 use arrow_array::{
     Array, ArrayRef, BooleanArray, Decimal128Array, Decimal256Array, PrimitiveArray, StructArray,
     UInt64Array,
 };
 use arrow_buffer::i256;
-use arrow_schema::{DataType, Field, Schema, SchemaRef};
-use broken_pipeline::{OpOutput, PipeOperator, SharedPipeOp, TaskContext};
-use tiforth_functions::scalar::{ConditionLevel, KernelError};
+use arrow_schema::{ArrowError, DataType, Field, FieldRef, Schema, SchemaRef};
+use broken_pipeline::{OpOutput, SharedSinkOp, SinkOperator, TaskContext, TaskGroup};
 use tiforth_memory::{HostMemory, ScalarLayout, SiteId};
-use tiforth_operator::{
-    aggregate::AggregateError, batch_rows::materialized, expression_program::ProgramError,
-};
+use tiforth_operator::{batch_rows::materialized, expression_program::ProgramError};
+use tiforth_pipeline::types::TiForthTypes;
 use tiforth_types::{
     BatchPage, DecimalIntermediateLayout, IntegerStorage, IntegerWord, PageColumn, SqlKind,
-    SqlType, statement::RenderedCondition, with_integer_storage,
+    SqlType, with_integer_storage,
 };
 
-use super::{Batch, BoundCount, Error, NativeInput, Types};
+use super::{Batch, BoundCount, Error, NativeInput, ParallelFragment};
 use crate::{
     arrays::pack_decimal_intermediate,
-    bound::{self, ColumnSource, Composition, HostField},
+    bound::{self, Below, HostField},
     native_error::slice,
+    native_type::FieldType,
 };
 
-#[repr(C)]
-#[derive(Clone, Copy)]
-struct Observer {
-    state: *mut c_void,
-    report: unsafe extern "C" fn(*mut c_void, bool, u16, *const u8, *const u8, usize) -> i32,
-    /// Receives what each call of an expression's pipe did on a lane.
-    pipe: unsafe extern "C" fn(*mut c_void, usize, bound::PipeCall),
-}
-
-// The host owns these callbacks through execution of every task and provides
-// an origin that accepts simultaneous reports from multiple lanes.
-unsafe impl Send for Observer {}
-unsafe impl Sync for Observer {}
-
-impl Observer {
-    fn called(self, lane: usize, call: bound::PipeCall) {
-        unsafe { (self.pipe)(self.state, lane, call) }
-    }
-
-    fn report(
-        self,
-        level: ConditionLevel,
-        condition: RenderedCondition<'_>,
-    ) -> Result<(), KernelError> {
-        let message = bound::display(condition)?;
-        self.send(
-            level == ConditionLevel::Warning,
-            condition.template.mysql_code,
-            condition.template.sqlstate,
-            &message,
-        )
-    }
-
-    fn send(
-        self,
-        warning: bool,
-        code: u16,
-        sqlstate: [u8; 5],
-        text: &[u8],
-    ) -> Result<(), KernelError> {
-        let status = unsafe {
-            (self.report)(
-                self.state,
-                warning,
-                code,
-                sqlstate.as_ptr(),
-                text.as_ptr(),
-                text.len(),
-            )
-        };
-        if status == 0 {
-            Ok(())
-        } else {
-            Err(KernelError::DiagnosticSink)
-        }
-    }
-}
-
-/// The physical planner keeps these expressions and positions alive until
-/// the bridge has compiled the aggregate's input channel.
-#[repr(C)]
-pub struct NativeCountPrefix {
-    pipes: *const bound::FragmentPipe,
-    pipe_count: usize,
-    /// The columns of the host's pages, which the expressions or the
-    /// aggregate read.
-    input_width: usize,
-    /// The column of the last expression's page for each aggregate input.
-    slots: *const usize,
-    width: usize,
-    observer: Observer,
-}
-
-/// Check the input carriers before the planner replaces the native edge.
+/// Whether an aggregate can read what the members below it compute. `types` are
+/// its inputs as it was bound to them, each with an entry in `below`.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn scheduled_count_prefix_matches(
+pub unsafe extern "C" fn scheduled_count_takes(
     count: &BoundCount,
-    pipes: *const bound::FragmentPipe,
-    pipe_count: usize,
-    input_width: usize,
-    slots: *const usize,
+    types: *const FieldType,
+    below: *const Below<'_>,
     width: usize,
 ) -> bool {
     std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        let Ok(slots) = (unsafe { slice(slots, width) }) else {
+        let (Ok(types), Ok(below)) = (unsafe { (slice(types, width), slice(below, width)) }) else {
             return false;
         };
-        let Ok(pipes) = (unsafe { slice(pipes, pipe_count) }) else {
-            return false;
-        };
-        let Ok(mut prefix) = (unsafe { bound::prefix(pipes, input_width) }) else {
-            return false;
-        };
-        prefix_columns(&mut prefix.composition, &count.schema, &count.fsp, slots).is_ok()
+        bound::fields_over(types, below)
+            .is_ok_and(|page| carriers(&page, &count.schema, 0..width).is_ok())
     }))
     .unwrap_or(false)
 }
 
-impl NativeCountPrefix {
-    pub(super) unsafe fn compile(
-        &self,
-        input: &mut NativeInput,
-        lanes: usize,
-    ) -> Result<Vec<SharedPipeOp<Types>>, Error> {
-        let pipes = unsafe { slice(self.pipes, self.pipe_count)? };
-        let slots = unsafe { slice(self.slots, self.width)? };
-        let transport = |failure: bound::Failure| Error::Transport(failure.to_string());
-        let mut prefix = unsafe { bound::prefix(pipes, self.input_width) }.map_err(transport)?;
-        let columns = prefix_columns(&mut prefix.composition, &input.schema, &input.fsp, slots)?;
-        let (schema, fsp) = prefix.composition.import().map_err(transport)?;
-        let observer = self.observer;
-        let pipes = bound::input_prefix::<Types>(
-            &prefix,
-            input.memory.clone(),
-            lanes,
-            move |level, condition| observer.report(level, condition),
-            move |lane, call| observer.called(lane, call),
-        )
-        .map_err(transport)?;
-        let mut pipes: Vec<SharedPipeOp<Types>> = pipes
-            .into_iter()
-            .map(|inner| Arc::new(Reported { inner, observer }) as _)
-            .collect();
-        pipes.push(Arc::new(AggregateInput {
-            schema: std::mem::replace(&mut input.schema, schema),
-            columns,
-            memory: input.memory.clone(),
-        }));
-        input.fsp = fsp.into();
-        Ok(pipes)
-    }
+/// The end of a run that builds an aggregate from the pages of its last member.
+struct Build {
+    input: AggregateInput,
+    aggregate: SharedSinkOp<TiForthTypes>,
 }
 
-/// An expression pipe before the aggregate. It gives the host the text of an
-/// error without a MySQL code, as a separate expression stage does.
-struct Reported {
-    inner: SharedPipeOp<Types>,
-    observer: Observer,
-}
-
-impl PipeOperator<Types> for Reported {
-    fn name(&self) -> &str {
-        self.inner.name()
-    }
-
-    fn pipe(
-        &self,
-        ctx: &TaskContext<Types>,
-        lane: usize,
-        input: Option<Batch>,
-    ) -> Result<OpOutput<Batch>, Error> {
-        self.inner.pipe(ctx, lane, input).inspect_err(|error| {
-            if let Error::Operator(AggregateError::Arrow(error)) = error
-                && let Some(text) = bound::client_text(error)
-            {
-                // The run fails either way; the host raises the first error it
-                // was given.
-                let _ = self
-                    .observer
-                    .send(false, bound::UNCODED, *b"HY000", text.as_bytes());
-            }
+impl ParallelFragment {
+    /// How the aggregate declares its inputs. A host column that only the
+    /// aggregate reads is imported that way.
+    pub(crate) fn host_fields(&self) -> impl ExactSizeIterator<Item = HostField> + '_ {
+        let NativeInput { schema, fsp, .. } = self.input();
+        (0..fsp.len()).map(|column| HostField {
+            field: schema.fields()[column].clone(),
+            fsp: fsp[column],
         })
+    }
+
+    /// The sink of the run on `lanes` lanes that builds the aggregate, from the
+    /// columns `slots` of pages of the columns `page`.
+    pub(crate) fn sink(
+        &self,
+        lanes: usize,
+        page: &[FieldRef],
+        slots: &[usize],
+    ) -> Result<SharedSinkOp<TiForthTypes>, ArrowError> {
+        let aggregate = self.fed_by_run(lanes)?;
+        let input = self.input();
+        Ok(Arc::new(Build {
+            input: AggregateInput {
+                columns: carriers(page, &input.schema, slots.iter().copied())?,
+                schema: input.schema.clone(),
+                memory: input.memory.clone(),
+            },
+            aggregate,
+        }))
+    }
+}
+
+impl SinkOperator<TiForthTypes> for Build {
+    fn name(&self) -> &str {
+        self.aggregate.name()
+    }
+
+    fn sink(
+        &self,
+        ctx: &TaskContext<TiForthTypes>,
+        lane: usize,
+        batch: Option<Batch>,
+    ) -> Result<OpOutput<Batch>, ArrowError> {
+        let batch = batch.map(|batch| self.input.of(batch)).transpose()?;
+        self.aggregate.sink(ctx, lane, batch)
+    }
+
+    fn frontend(&self) -> Vec<TaskGroup<TiForthTypes>> {
+        self.aggregate.frontend()
+    }
+
+    fn backend(&self) -> Option<TaskGroup<TiForthTypes>> {
+        self.aggregate.backend()
     }
 }
 
@@ -243,32 +158,27 @@ impl Carrier {
                         .as_any()
                         .downcast_ref::<BooleanArray>()
                         .ok_or(Error::InvalidState(
-                            "expected Boolean aggregate prefix column",
+                            "expected Boolean aggregate input column",
                         ))?;
                 with_integer_storage!(*storage, T => widen_boolean::<T>(bits, memory))
             }
             Self::PackedCivil => {
-                let civil =
-                    source
-                        .as_any()
-                        .downcast_ref::<StructArray>()
-                        .ok_or(Error::InvalidState(
-                            "expected civil aggregate prefix column",
-                        ))?;
+                let civil = source
+                    .as_any()
+                    .downcast_ref::<StructArray>()
+                    .ok_or(Error::InvalidState("expected civil aggregate input column"))?;
                 let packed = civil
                     .column(0)
                     .as_any()
                     .downcast_ref::<UInt64Array>()
-                    .ok_or(Error::InvalidState(
-                        "expected packed aggregate prefix child",
-                    ))?;
+                    .ok_or(Error::InvalidState("expected packed aggregate input child"))?;
                 Ok(Arc::new(UInt64Array::new(
                     packed.values().clone(),
                     civil.nulls().cloned(),
                 )))
             }
             Self::DecimalIntermediate { scale, layout } => {
-                const DECIMAL_PREFIX_SITE: SiteId = SiteId::host(0x5188);
+                const DECIMAL_INPUT_SITE: SiteId = SiteId::host(0x5188);
                 let nulls = source.nulls().cloned();
                 let packed = if let Some(values) = source.as_any().downcast_ref::<Decimal128Array>()
                 {
@@ -278,7 +188,7 @@ impl Carrier {
                         *scale,
                         *layout,
                         memory,
-                        DECIMAL_PREFIX_SITE,
+                        DECIMAL_INPUT_SITE,
                     )
                 } else if let Some(values) = source.as_any().downcast_ref::<Decimal256Array>() {
                     pack_decimal_intermediate(
@@ -287,11 +197,11 @@ impl Carrier {
                         *scale,
                         *layout,
                         memory,
-                        DECIMAL_PREFIX_SITE,
+                        DECIMAL_INPUT_SITE,
                     )
                 } else {
                     return Err(Error::InvalidState(
-                        "expected fitted DECIMAL aggregate prefix column",
+                        "expected fitted DECIMAL aggregate input column",
                     ));
                 }?;
                 Ok(Arc::new(packed))
@@ -306,14 +216,14 @@ fn widen_boolean<T: IntegerWord>(
     source: &BooleanArray,
     memory: &HostMemory,
 ) -> Result<ArrayRef, Error> {
-    const BOOLEAN_PREFIX_SITE: SiteId = SiteId::host(0x5187);
+    const BOOLEAN_INPUT_SITE: SiteId = SiteId::host(0x5187);
     let words = (0..source.len()).map(|row| {
         Ok::<_, Infallible>(T::store(i64::from(
             source.is_valid(row) && source.value(row),
         )))
     });
     let (values, _) = ScalarLayout::<T::Native>::try_new(source.len(), 0)
-        .and_then(|layout| layout.try_collect(memory, BOOLEAN_PREFIX_SITE, words))
+        .and_then(|layout| layout.try_collect(memory, BOOLEAN_INPUT_SITE, words))
         .map_err(Error::memory)?;
     Ok(Arc::new(PrimitiveArray::<T>::new(
         values.freeze(),
@@ -321,44 +231,23 @@ fn widen_boolean<T: IntegerWord>(
     )))
 }
 
-/// How each aggregate input is read from the expressions' last page. A host
-/// column that only the aggregate reads is imported as the aggregate declares
-/// it, as without the expressions.
-fn prefix_columns(
-    composition: &mut Composition<'_>,
+/// How the aggregate reads each of its inputs, the columns `slots` of a page of
+/// the columns `page`.
+fn carriers(
+    page: &[FieldRef],
     aggregate: &Schema,
-    fsp: &[u8],
-    slots: &[usize],
+    slots: impl ExactSizeIterator<Item = usize>,
 ) -> Result<Box<[(usize, Carrier)]>, Error> {
-    if slots.len() != aggregate.fields().len() || slots.len() != fsp.len() {
-        return Err(Error::InvalidInput("wrong aggregate prefix width"));
+    if slots.len() != aggregate.fields().len() {
+        return Err(Error::InvalidInput("wrong aggregate input width"));
     }
-    let incompatible = || Error::InvalidInput("incompatible aggregate prefix carrier");
     slots
-        .iter()
-        .zip(aggregate.fields().iter().zip(fsp))
-        .map(|(&slot, (expected, &fsp))| {
-            let placed = composition.page.get(slot).ok_or_else(incompatible)?;
-            let carrier = match placed.source {
-                ColumnSource::Host(host) => match &composition.hosts[host] {
-                    Some(read) => Carrier::plan(&read.field, expected),
-                    None => {
-                        composition.hosts[host] = Some(HostField {
-                            field: expected.clone(),
-                            fsp,
-                        });
-                        Some(Carrier::Shared)
-                    }
-                },
-                ColumnSource::Result(plan, index) => {
-                    let results = plan.result_schema().map_err(|_| incompatible())?;
-                    Carrier::plan(results.field(index), expected)
-                }
-                ColumnSource::Added { .. } => None,
-            };
-            carrier
+        .zip(aggregate.fields())
+        .map(|(slot, expected)| {
+            page.get(slot)
+                .and_then(|field| Carrier::plan(field, expected))
                 .map(|carrier| (slot, carrier))
-                .ok_or_else(incompatible)
+                .ok_or(Error::InvalidInput("incompatible aggregate input carrier"))
         })
         .collect()
 }
@@ -371,18 +260,12 @@ struct AggregateInput {
     memory: HostMemory,
 }
 
-impl PipeOperator<Types> for AggregateInput {
-    fn name(&self) -> &str {
-        "TiFlash aggregate input columns"
-    }
-
-    fn pipe(
-        &self,
-        _: &TaskContext<Types>,
-        _: usize,
-        input: Option<Batch>,
-    ) -> Result<OpOutput<Batch>, Error> {
-        let mut input = input.ok_or(Error::InvalidState("missing aggregate prefix page"))?;
+impl AggregateInput {
+    fn of(&self, mut input: Batch) -> Result<Batch, Error> {
+        // The copy of its rows would lose the error that follows them.
+        if let Some(error) = input.unsettled_error() {
+            return Err(error.take().into());
+        }
         // Convert only the rows the aggregate reads.
         if self
             .columns
@@ -397,7 +280,7 @@ impl PipeOperator<Types> for AggregateInput {
             .iter()
             .map(|(slot, carrier)| {
                 if *slot >= page.num_columns() {
-                    return Err(Error::InvalidState("aggregate prefix omitted a column"));
+                    return Err(Error::InvalidState("a page without an aggregate input"));
                 }
                 let source = page.column(*slot);
                 let column = carrier.column(source.into_array(), &self.memory)?;
@@ -409,8 +292,8 @@ impl PipeOperator<Types> for AggregateInput {
             })
             .collect::<Result<Vec<_>, _>>()?;
         let page = BatchPage::with_source_validity(&self.schema, columns, page.num_rows())?;
-        let output = input.with_page(page).map_err(ProgramError::Layout)?;
-        Ok(OpOutput::PipeEven(output))
+        let output = input.with_page(page).map_err(ProgramError::Layout);
+        Ok(output.map_err(ArrowError::from)?)
     }
 }
 
@@ -423,40 +306,8 @@ mod tests {
 
     use super::*;
 
-    /// The aggregate's own declaration imports a host column that no
-    /// expression reads; one that is read keeps the expression's.
     #[test]
-    fn a_column_only_the_aggregate_reads_is_imported_as_it_declares_it() {
-        let read = Arc::new(Field::new("0", DataType::Int64, true));
-        let expected = Arc::new(Field::new("sum", DataType::UInt64, false));
-        let page = vec![ColumnSource::Host(0).into(), ColumnSource::Host(1).into()];
-        let compose = || Composition {
-            hosts: vec![
-                Some(HostField {
-                    field: read.clone(),
-                    fsp: 0,
-                }),
-                None,
-            ],
-            page: page.clone(),
-        };
-        let aggregate = Schema::new(vec![expected.clone(), read.clone()]);
-        let mut composition = compose();
-        let columns = prefix_columns(&mut composition, &aggregate, &[3, 0], &[1, 0]).unwrap();
-        assert!(matches!(
-            &columns[..],
-            [(1, Carrier::Shared), (0, Carrier::Shared)]
-        ));
-        let (schema, fsp) = composition.import().ok().unwrap();
-        assert_eq!(schema.fields()[..], [read.clone(), expected]);
-        assert_eq!(fsp, [0, 3]);
-        // The expression reads it with another layout.
-        assert!(prefix_columns(&mut compose(), &aggregate, &[3, 0], &[0, 1]).is_err());
-        assert!(prefix_columns(&mut compose(), &aggregate, &[3, 0], &[1, 2]).is_err());
-    }
-
-    #[test]
-    fn boolean_prefix_keeps_the_visible_validity_bits() {
+    fn boolean_input_keeps_the_visible_validity_bits() {
         let source: ArrayRef = Arc::new(BooleanArray::from(vec![
             Some(false),
             Some(true),
@@ -477,7 +328,7 @@ mod tests {
     }
 
     #[test]
-    fn civil_prefix_borrows_the_packed_child_of_the_visible_slice() {
+    fn civil_input_borrows_the_packed_child_of_the_visible_slice() {
         let date = SqlType::new(SqlKind::Date).unwrap();
         let input = date.arrow_field("date", true).unwrap();
         let DataType::Struct(fields) = input.data_type() else {
@@ -516,7 +367,7 @@ mod tests {
     }
 
     #[test]
-    fn fitted_decimal_prefix_packs_visible_values_without_changing_scale() {
+    fn fitted_decimal_input_packs_visible_values_without_changing_scale() {
         let wide = i256::from_i128(i128::MAX) * i256::from_i128(10);
         let cases: [(u8, ArrayRef, i256); 2] = [
             (

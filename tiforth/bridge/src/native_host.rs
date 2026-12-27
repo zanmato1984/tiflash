@@ -64,12 +64,18 @@ impl FlashCountHost {
     /// A host that grants every request from the system allocator, for
     /// entry points that allocate while binding.
     pub(crate) fn granting() -> Self {
+        Self::granting_up_to(ptr::null())
+    }
+
+    /// The same as long as `left`, which lives as long as the host, is not zero.
+    /// Every grant takes one.
+    pub(crate) fn granting_up_to(left: *const AtomicUsize) -> Self {
         // Release does not carry the alignment, so every grant uses one.
         fn layout(size: usize) -> std::alloc::Layout {
             std::alloc::Layout::from_size_align(size.max(1), 64).unwrap()
         }
         unsafe extern "C" fn grant(
-            _: *mut c_void,
+            left: *mut c_void,
             size: usize,
             align: usize,
             _: usize,
@@ -78,6 +84,15 @@ impl FlashCountHost {
             out: *mut *mut c_void,
         ) -> i32 {
             assert!(align <= 64);
+            // SAFETY: the origin is `left` of the host.
+            if let Some(left) = unsafe { left.cast::<AtomicUsize>().as_ref() }
+                && (left.fetch_update(Ordering::SeqCst, Ordering::SeqCst, |left| {
+                    left.checked_sub(1)
+                }))
+                .is_err()
+            {
+                return DENIED;
+            }
             // SAFETY: the layout has a nonzero size.
             let raw = unsafe { std::alloc::alloc(layout(size)) };
             if raw.is_null() {
@@ -99,7 +114,7 @@ impl FlashCountHost {
         }
         unsafe extern "C" fn release_origin(_: *mut c_void) {}
         Self {
-            origin: ptr::null_mut(),
+            origin: left.cast_mut().cast(),
             allocate: grant,
             release,
             release_origin,

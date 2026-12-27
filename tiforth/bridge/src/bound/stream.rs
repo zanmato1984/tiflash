@@ -11,6 +11,7 @@ use super::{
     window::{self, PlannedWindow},
 };
 use crate::boundary::Boundary;
+use crate::count::{self, ParallelFragment};
 #[cfg(test)]
 use crate::host_rows::testing;
 use crate::host_rows::{PageRows, Rows, Sources};
@@ -815,6 +816,8 @@ struct Exchange {
     nullable: Vec<bool>,
     /// Those that stay, of the last page.
     named: Sources,
+    /// Of the last page.
+    last: Vec<FieldRef>,
 }
 
 /// A member of a run, which is one pipe or, for a window, one for each function
@@ -938,12 +941,6 @@ impl<'a> PlannedPipe<'a> {
         let flag = Arc::new(Field::new("selected", DataType::Boolean, false));
         self.after(page, flag, results.fields().iter().cloned())
     }
-
-    /// The columns of the page handed on for a page of `width` columns.
-    fn width_after(&self, width: usize) -> Result<usize, Failure> {
-        let results = vec![(); self.plan.outputs.len()];
-        Ok(self.after(&vec![(); width], (), results)?.len())
-    }
 }
 
 /// One TiFlash executor of a streaming fragment, from its source upward.
@@ -960,6 +957,13 @@ pub(super) enum Member<'a> {
     Window(PlannedWindow<'a>),
 }
 
+/// What the pages of a run enter instead of going to the host.
+#[derive(Clone, Copy)]
+pub(super) enum Built<'a> {
+    Join(&'a Arc<Join>),
+    Aggregate(&'a ParallelFragment),
+}
+
 /// A streaming fragment.
 pub(super) struct Fragment<'a> {
     pub members: &'a [Member<'a>],
@@ -971,8 +975,8 @@ pub(super) struct Fragment<'a> {
     pub exports: &'a [usize],
     /// Of the columns of the blocks that stay with the host.
     pub sources: Sources,
-    /// The join that takes the pages as its build input, and which columns.
-    pub build: Option<(&'a Arc<Join>, &'a [usize])>,
+    /// What the fragment builds, from which columns of the last page.
+    pub build: Option<(Built<'a>, &'a [usize])>,
 }
 
 #[cfg(test)]
@@ -987,98 +991,6 @@ impl<'a> Fragment<'a> {
             build: None,
         }
     }
-}
-
-struct PrefixPipe<T: PipelineTypes, O> {
-    index: usize,
-    inner: SharedPipeOp<T>,
-    observe: O,
-}
-
-impl<T, O> PipeOperator<T> for PrefixPipe<T, O>
-where
-    T: PipelineTypes<Batch = Batch>,
-    T::Error: From<ArrowError> + From<ProgramError>,
-    O: Fn(usize, PipeCall) + Send + Sync,
-{
-    fn name(&self) -> &str {
-        self.inner.name()
-    }
-
-    fn pipe(
-        &self,
-        ctx: &TaskContext<T>,
-        lane: usize,
-        input: Option<Batch>,
-    ) -> Result<OpOutput<Batch>, T::Error> {
-        let since = Instant::now();
-        let output = self.inner.pipe(ctx, lane, input);
-        (self.observe)(lane, PipeCall::new(self.index, since, &output));
-        let output = output?;
-        if let OpOutput::PipeEven(batch) | OpOutput::SourcePipeHasMore(batch) = &output
-            && let Some(error) = batch.deferred_error()
-        {
-            // Every expression here is inside a fragment. An operator
-            // must finish the host's block before the next sees its rows.
-            return Err(error.take().into());
-        }
-        Ok(output)
-    }
-}
-
-pub(super) fn input_prefix<T>(
-    members: &[Member<'_>],
-    width: usize,
-    memory: HostMemory,
-    lanes: usize,
-    report: impl Fn(ConditionLevel, RenderedCondition<'_>) -> Result<(), KernelError>
-    + Copy
-    + Send
-    + Sync
-    + 'static,
-    observe: impl Fn(usize, PipeCall) + Copy + Send + Sync + 'static,
-) -> Result<Vec<SharedPipeOp<T>>, Failure>
-where
-    T: PipelineTypes<Batch = Batch> + 'static,
-    T::Error: From<ArrowError> + From<ProgramError>,
-{
-    let mut width = width;
-    members
-        .iter()
-        .enumerate()
-        .map(|(index, member)| {
-            let planned = match *member {
-                Member::Expression(planned) => planned,
-                Member::Limit(_) => {
-                    return Err(Failure::protocol("a LIMIT ahead of a TiFlash aggregation"));
-                }
-                Member::Expand(_) => {
-                    return Err(Failure::protocol(
-                        "an Expand ahead of a TiFlash aggregation",
-                    ));
-                }
-                Member::Join(_) => {
-                    return Err(Failure::protocol("a join ahead of a TiFlash aggregation"));
-                }
-                Member::Order(_) => {
-                    return Err(Failure::protocol("an order ahead of a TiFlash aggregation"));
-                }
-                Member::Window(_) => {
-                    return Err(Failure::protocol("a window ahead of a TiFlash aggregation"));
-                }
-            };
-            let config = ExpressionConfig::default()
-                .context(planned.plan.prepared.statement.clone())
-                .diagnostics(move |_, level, condition| report(level, condition));
-            let inner = expression_pipe(planned, width, memory.clone(), config, lanes)?;
-            width = planned.width_after(width)?;
-            Ok(Arc::new(PrefixPipe {
-                index,
-                inner,
-                observe,
-            }) as SharedPipeOp<T>)
-        })
-        .collect()
 }
 
 impl Run {
@@ -1099,8 +1011,14 @@ impl Run {
             return Err(Failure::protocol("empty TiFlash fragment"));
         }
         let mut composition = Composition::new(width, members)?;
-        if let Some((join, slots)) = build {
-            composition.feed(join, true, slots.iter().copied())?;
+        match build {
+            Some((Built::Join(join), slots)) => {
+                composition.feed(join, true, slots.iter().copied())?;
+            }
+            Some((Built::Aggregate(aggregate), slots)) => {
+                composition.declare(aggregate.host_fields(), slots.iter().copied())?;
+            }
+            None => {}
         }
         let nullable = exports.iter().map(|&column| composition.nullable(column));
         let nullable = nullable.collect::<Result<_, _>>()?;
@@ -1156,6 +1074,7 @@ impl Run {
             exports: exports.into(),
             nullable,
             named,
+            last: page,
         };
         let run = Self::assemble(links, limits, columns, build, memory, barriers, host_lanes);
         lane_memory.check_protocol()?;
@@ -1196,7 +1115,7 @@ impl Run {
         links: Vec<Link>,
         limits: Vec<PlacedLimit>,
         columns: Exchange,
-        build: Option<(&Arc<Join>, &[usize])>,
+        build: Option<(Built<'_>, &[usize])>,
         memory: HostMemory,
         barriers: Option<HostBarriers>,
         host_lanes: Vec<HostLane>,
@@ -1210,21 +1129,25 @@ impl Run {
             declared: arrays::DeclaredOutput::new(columns.nullable),
             memory: memory.clone(),
         };
-        let sink: SharedSinkOp<TiForthTypes> = match build {
-            Some((join, slots)) => {
+        let build = match build {
+            Some((Built::Join(join), slots)) => {
                 let first = lanes.lane(0).map_err(Failure::transport)?;
-                let build = first.enter(|| join.open(lanes.0.len(), slots.into()))?;
-                if received.slots.is_empty() {
-                    build
-                } else {
-                    Arc::new(Shown {
-                        lanes: lanes.clone(),
-                        columns: received,
-                        enough: AtomicBool::new(false),
-                        build,
-                    })
-                }
+                Some(first.enter(|| join.open(lanes.0.len(), slots.into()))?)
             }
+            Some((Built::Aggregate(aggregate), slots)) => {
+                let sink = aggregate.sink(lanes.0.len(), &columns.last, slots);
+                Some(sink.map_err(Failure::run)?)
+            }
+            None => None,
+        };
+        let sink: SharedSinkOp<TiForthTypes> = match build {
+            Some(build) if received.slots.is_empty() => build,
+            Some(build) => Arc::new(Shown {
+                lanes: lanes.clone(),
+                columns: received,
+                enough: AtomicBool::new(false),
+                build,
+            }),
             None => Arc::new(End {
                 lanes: lanes.clone(),
                 columns: received,
@@ -1451,7 +1374,12 @@ impl Run {
             let (turn, job) = job::step(|| stages.step(task));
             let waits = job.is_some();
             *lane.job.lock().unwrap() = job;
-            match turn.map_err(Failure::run)? {
+            let turn = match turn {
+                // The aggregate has seen it before the host's own check.
+                Err(error) if count::is_cancelled(&error) => Turn::Cancelled,
+                turn => turn.map_err(Failure::run)?,
+            };
+            match turn {
                 Turn::Finished if eof => return Ok(PushStatus::Complete),
                 Turn::Ran if !eof && lane.is_done() => {
                     if lane.written.load(Ordering::Relaxed)
@@ -1778,6 +1706,7 @@ mod tests {
             offered: Sources::default(),
             exports: [0].into(),
             named: Sources::default(),
+            last: Vec::new(),
         }
     }
 

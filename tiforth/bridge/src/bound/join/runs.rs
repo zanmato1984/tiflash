@@ -4,11 +4,12 @@ use super::super::plan::tests::{
     bigint, comparison, conditions, next_is_less, plus_one, unmatched,
 };
 use super::super::stream::{
-    Fragment, HostLane, Member, PipeCall, PlannedPipe, PushStatus, Run, Sink,
+    Built, Fragment, HostLane, Member, PipeCall, PlannedPipe, PushStatus, Run, Sink,
 };
 use super::tests::{equal, join as inner};
 use super::*;
 use crate::arrays;
+use crate::count::testing::{Memory, Opening, Totals, read, totals};
 use crate::host_rows::{Rows, testing};
 use crate::memory::FlashMemory;
 use crate::spill::files::mock::Disk;
@@ -364,7 +365,7 @@ fn build(join: &Arc<Join>, sources: &Sources, host: &testing::Host, table: &Tabl
     let (threads, mut lanes) = (Threads::default(), Received::lanes(2, 0));
     let fragment = Fragment {
         sources: sources.clone(),
-        build: Some((join, &[0, 1])),
+        build: Some((Built::Join(join), &[0, 1])),
         ..Fragment::of(&[], 2, &[])
     };
     let run = start(fragment, &threads, &mut lanes);
@@ -481,7 +482,7 @@ fn returns_the_rows_of_a_nested_loop(number: u32, mode: JoinMode) {
         let build_threads = Threads::default();
         let fragment = Fragment {
             sources: sources[build].clone(),
-            build: Some((&join, &slots)),
+            build: Some((Built::Join(&join), &slots)),
             ..Fragment::of(&members, 2, &[])
         };
         let build_run = start(fragment, &build_threads, &mut built);
@@ -543,6 +544,66 @@ fn returns_the_rows_of_a_nested_loop(number: u32, mode: JoinMode) {
         assert_eq!(host.held(), 2, "{context}");
         drop(join);
         assert_eq!(host.held(), 0, "{context}");
+    }
+}
+
+/// The rows that the build side of a join has alone come last, after the probe has
+/// ended on all lanes. An aggregate above reads them with the others, also when
+/// both have files.
+#[test]
+fn an_aggregate_reads_all_that_a_join_returns() {
+    let [left, right] =
+        [(60, 13, 1000), (45, 11, 2000)].map(|(rows, keys, first)| Table::new(rows, keys, first));
+    let case = |mode| Case {
+        mode,
+        build_left: false,
+        filters: [false; 2],
+        pair: false,
+    };
+    for (number, mode) in [(0, JoinMode::Inner), (3, JoinMode::FullOuter)] {
+        // The values of both sides.
+        let rows = case(mode).expected(&left, &right);
+        let expected = totals(rows.iter().map(|row| (row[0], row[1])));
+        for (lanes, spills) in [(1, false), (3, false), (3, true)] {
+            let context = format!("{mode:?}, {lanes} lanes, {spills}");
+            let (disk, memory) = (Arc::new(Disk::default()), Memory::new(2));
+            let host = testing::Host::default();
+            let sources = [host.sources(&[true]), host.sources(&[true])];
+            let keys = [equal(0, 0)];
+            let native = NativeJoin {
+                mode: number,
+                ..inner(&keys, &[1, 3])
+            };
+            let pages = [0, 1].map(|side| Page::new(2, &sources[side]));
+            let files = spills.then(|| spill(&disk, 1, usize::MAX));
+            let join = make_spilling(&native, pages.each_ref(), 7, files);
+            build(&join, &sources[1], &host, &right);
+            let opening = Opening {
+                spill: spills.then(|| memory.spill(&disk)),
+                ..Opening::default()
+            };
+            let (mut aggregate, outputs) = opening.open(lanes).unwrap();
+            let members = [Member::Join(&join)];
+            let fragment = Fragment {
+                sources: sources[0].clone(),
+                build: Some((Built::Aggregate(&aggregate), &[0, 1])),
+                ..Fragment::of(&members, 2, &[])
+            };
+            let (threads, mut received) = (Threads::default(), Received::lanes(lanes, 0));
+            let run = start(fragment, &threads, &mut received);
+            let failure = drive(&run, lanes, &host, &left, 9);
+            assert!(failure.is_none(), "{context}: {failure:?}");
+            drop((run, join));
+            aggregate.publish().unwrap();
+            let mut groups = Totals::new();
+            for lane in 0..outputs {
+                read(&aggregate, lane, &mut groups).unwrap();
+            }
+            assert_eq!(groups, expected, "{context}");
+            assert_eq!(memory.ended.load(Ordering::SeqCst), usize::from(spills));
+            assert_eq!(disk.appends.load(Ordering::SeqCst) > 0, spills, "{context}");
+            assert_eq!(disk.extents(), 0, "{context}");
+        }
     }
 }
 
@@ -740,7 +801,7 @@ fn the_host_reads_the_keys_that_enter_a_build() {
         let members = [Member::Expression(PlannedPipe::new(&less, &[0, 1], &[]))];
         let fragment = Fragment {
             sources: sources.clone(),
-            build: Some((&join, &[0, 1])),
+            build: Some((Built::Join(&join), &[0, 1])),
             ..Fragment::of(&members, 2, &[0])
         };
         let run = start(fragment, &threads, &mut lanes);
@@ -812,7 +873,7 @@ fn a_disk_that_fails_ends_the_lane() {
             Some(spill(disk, usize::MAX, 0)),
         );
         let builds = Fragment {
-            build: Some((&join, &[0, 1])),
+            build: Some((Built::Join(&join), &[0, 1])),
             ..Fragment::of(&[], 2, &[])
         };
         let (threads, mut lanes) = (Threads::default(), Received::lanes(1, 0));
@@ -929,7 +990,7 @@ fn a_join_is_built_once_and_then_probed() {
     assert_eq!(failure.origin, b"tiforth_protocol\0");
     assert_eq!(run.push(1, None).unwrap(), PushStatus::Cancelled);
     let builds = || Fragment {
-        build: Some((&join, &[0, 1])),
+        build: Some((Built::Join(&join), &[0, 1])),
         ..Fragment::of(&[], 2, &[])
     };
     let mut lanes = [(); 2].map(|()| Received::lanes(1, 0));

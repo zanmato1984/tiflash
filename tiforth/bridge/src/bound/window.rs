@@ -672,7 +672,7 @@ impl PipeOperator<TiForthTypes> for FirstLane {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::super::join::runs::{Received, Row, Table, drive, start};
     use super::super::order::{self, Order, PlannedOrder};
     use super::super::plan::{
@@ -726,7 +726,7 @@ mod tests {
         ]
     }
 
-    type Function = (ExprTypeId, FieldType, Vec<usize>);
+    pub(in super::super) type Function = (ExprTypeId, FieldType, Vec<usize>);
 
     fn edge(kind: i32, offset: u64, range: Option<&usize>) -> NativeBound {
         NativeBound {
@@ -742,7 +742,7 @@ mod tests {
 
     /// A window over the columns of a table, on pages of 5 rows. It is ordered by
     /// the key.
-    fn window(
+    pub(in super::super) fn window(
         partitioned: bool,
         descending: bool,
         frame: Option<NativeFrame>,
@@ -794,7 +794,7 @@ mod tests {
         })
     }
 
-    fn windowed(window: &Window) -> Member<'_> {
+    pub(in super::super) fn windowed(window: &Window) -> Member<'_> {
         Member::Window(PlannedWindow {
             window,
             inputs: &[0, 1],

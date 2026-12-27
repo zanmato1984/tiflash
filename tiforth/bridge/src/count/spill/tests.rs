@@ -16,53 +16,150 @@ use crate::failure::tests::{assert_failed, assert_failed_as};
 use crate::failure::{FailureKind, take};
 use crate::native_type::FieldType;
 use crate::spill::files::mock::Disk;
-use crate::stages::testing::Threads;
+use crate::stages::{HostBarriers, testing::Threads};
 
 /// A key and a value.
-type Row = (Option<i64>, Option<i64>);
+pub(crate) type Row = (Option<i64>, Option<i64>);
 /// COUNT(*), COUNT(value), COUNT(DISTINCT value) and MAX(value) of a key.
-type Totals = BTreeMap<Option<i64>, (i64, i64, i64, Option<i64>)>;
+pub(crate) type Totals = BTreeMap<Option<i64>, (i64, i64, i64, Option<i64>)>;
 
 /// A host that tells every `every`-th caller to write.
-struct Memory {
+pub(crate) struct Memory {
     every: usize,
-    asked: AtomicUsize,
+    pub asked: AtomicUsize,
     most: AtomicUsize,
     last: AtomicUsize,
+    /// Pages that a lane has taken, and the ends of all input.
+    pub written: AtomicUsize,
+    pub ended: AtomicUsize,
 }
 
 impl Memory {
-    fn new(every: usize) -> Self {
+    pub fn new(every: usize) -> Self {
         Self {
             every,
             asked: AtomicUsize::new(0),
             most: AtomicUsize::new(0),
             last: AtomicUsize::new(0),
+            written: AtomicUsize::new(0),
+            ended: AtomicUsize::new(0),
         }
     }
 
-    fn spill(&self, disk: &Arc<Disk>) -> NativeCountSpill {
+    pub fn spill(&self, disk: &Arc<Disk>) -> NativeCountSpill {
         unsafe extern "C" fn requested(state: *mut c_void, _: usize, held: usize) -> bool {
             let memory = unsafe { &*state.cast::<Memory>() };
+            assert_eq!(memory.ended.load(SeqCst), 0);
             memory.most.fetch_max(held, SeqCst);
             memory.last.store(held, SeqCst);
             (memory.asked.fetch_add(1, SeqCst) + 1).is_multiple_of(memory.every)
+        }
+        unsafe extern "C" fn written(state: *mut c_void, _: usize) {
+            let memory = unsafe { &*state.cast::<Memory>() };
+            assert_eq!(memory.ended.load(SeqCst), 0);
+            memory.written.fetch_add(1, SeqCst);
+        }
+        unsafe extern "C" fn ended(state: *mut c_void) {
+            let memory = unsafe { &*state.cast::<Memory>() };
+            memory.ended.fetch_add(1, SeqCst);
         }
         NativeCountSpill {
             files: disk.files(0),
             pressure: Pressure {
                 state: std::ptr::from_ref(self).cast_mut().cast(),
                 requested,
+                written,
+                ended,
             },
         }
     }
 }
 
-unsafe extern "C" fn running(_: *mut c_void) -> bool {
+pub(crate) unsafe extern "C" fn running(_: *mut c_void) -> bool {
     false
 }
 
-/// Open the aggregate with result pages of 7 rows.
+pub(crate) const BIGINT: FieldType = FieldType {
+    tp: 8,
+    flags: 0,
+    width: 20,
+    decimal: 0,
+    collate: 63,
+    array: 0,
+};
+/// The counts are NOT NULL.
+const COUNT: FieldType = FieldType { flags: 1, ..BIGINT };
+
+/// An aggregate over a key and a value, with result pages of 7 rows.
+pub(crate) struct Opening<'a> {
+    pub host: FlashCountHost,
+    pub cancelled: unsafe extern "C" fn(*mut c_void) -> bool,
+    pub execution: u32,
+    pub groups: &'a [usize],
+    pub value: FieldType,
+    /// The kind of each function in [`CountCall`], and its result. All but COUNT(*)
+    /// read the value.
+    pub calls: &'a [(u32, FieldType)],
+    /// Without them a run of `bound` feeds the lanes.
+    pub barriers: Option<HostBarriers>,
+    pub spill: Option<NativeCountSpill>,
+}
+
+impl Default for Opening<'_> {
+    /// The aggregate of [`Totals`].
+    fn default() -> Self {
+        Self {
+            host: FlashCountHost::granting(),
+            cancelled: running,
+            execution: 0,
+            groups: &[0],
+            value: BIGINT,
+            calls: &[(0, COUNT), (2, COUNT), (3, COUNT), (6, BIGINT)],
+            barriers: None,
+            spill: None,
+        }
+    }
+}
+
+impl Opening<'_> {
+    /// The aggregate on `lanes` lanes, and the number of its output lanes.
+    pub fn open(self, lanes: usize) -> Result<(Box<ParallelFragment>, usize), i32> {
+        let (value, input) = ([1usize], [BIGINT, self.value]);
+        let call = |&(kind, output_type): &(u32, FieldType)| CountCall {
+            kind,
+            arguments: value.as_ptr(),
+            width: usize::from(kind != 0),
+            output_type,
+            concat: std::ptr::null(),
+        };
+        let calls: Vec<_> = self.calls.iter().map(call).collect();
+        take();
+        unsafe {
+            NativeCountPlan {
+                result_page_rows: 7,
+                input: input.as_ptr(),
+                input_width: input.len(),
+                groups: self.groups.as_ptr(),
+                group_count: self.groups.len(),
+                output_groups: self.groups.as_ptr(),
+                output_group_count: self.groups.len(),
+                calls: calls.as_ptr(),
+                call_count: calls.len(),
+                execution: self.execution,
+                final_agg: self.execution != 3,
+            }
+            .test_open_parallel(
+                self.host,
+                lanes,
+                self.cancelled,
+                self.barriers,
+                self.spill,
+            )
+        }
+    }
+}
+
+/// Open the aggregate for the host to feed.
 fn open(
     execution: u32,
     groups: &[usize],
@@ -70,56 +167,21 @@ fn open(
     threads: &Threads,
     spill: Option<NativeCountSpill>,
 ) -> Result<(Box<ParallelFragment>, usize), i32> {
-    let field = FieldType {
-        tp: 8,
-        flags: 0,
-        width: 20,
-        decimal: 0,
-        collate: 63,
-        array: 0,
-    };
-    let value = [1usize];
-    let mut calls = [0, 2, 3, 6].map(|kind| CountCall {
-        kind,
-        arguments: value.as_ptr(),
-        width: usize::from(kind != 0),
-        output_type: field,
-        concat: std::ptr::null(),
-    });
-    // The counts are NOT NULL.
-    for call in &mut calls[..3] {
-        call.output_type.flags = 1;
+    let all = Opening::default();
+    Opening {
+        execution,
+        groups,
+        // Auto (3) has no COUNT(DISTINCT).
+        calls: if execution == 3 {
+            &all.calls[3..]
+        } else {
+            all.calls
+        },
+        barriers: Some(threads.barriers()),
+        spill,
+        ..all
     }
-    take();
-    let input = [field; 2];
-    // Auto (3) has no COUNT(DISTINCT).
-    let calls = if execution == 3 {
-        &calls[3..]
-    } else {
-        &calls[..]
-    };
-    unsafe {
-        NativeCountPlan {
-            result_page_rows: 7,
-            input: input.as_ptr(),
-            input_width: input.len(),
-            groups: groups.as_ptr(),
-            group_count: groups.len(),
-            output_groups: groups.as_ptr(),
-            output_group_count: groups.len(),
-            calls: calls.as_ptr(),
-            call_count: calls.len(),
-            execution,
-            final_agg: execution != 3,
-        }
-        .test_open_parallel(
-            FlashCountHost::granting(),
-            lanes,
-            running,
-            threads.barriers(),
-            spill,
-        )
-    }
+    .open(lanes)
 }
 
 /// Run a lane on, with its storage jobs on another thread, as long as it waits.
@@ -166,9 +228,10 @@ fn build(fragment: &ParallelFragment, lane: usize, pages: &[Vec<Row>]) -> Result
     Ok(())
 }
 
-/// The rows of one output lane, and how many pages they came in.
-fn read(fragment: &ParallelFragment, lane: usize, totals: &mut Totals) -> Result<usize, Error> {
-    for pages in 0.. {
+/// The pages of one output lane.
+pub(crate) fn pages(fragment: &ParallelFragment, lane: usize) -> Result<Vec<RecordBatch>, Error> {
+    let mut pages = Vec::new();
+    loop {
         let mut page = Page::empty();
         let status = fragment.read(lane, &mut page);
         let status = settle(fragment, lane, status, &mut || {
@@ -180,28 +243,41 @@ fn read(fragment: &ParallelFragment, lane: usize, totals: &mut Totals) -> Result
         assert_eq!(status, 0);
         let owner = unsafe { Box::from_raw(page.handle.cast::<OutputPage>()) };
         assert!((1..=7).contains(&page.rows));
-        let columns: Vec<&Int64Array> = owner
-            .batch
-            .columns()
-            .iter()
+        assert_eq!(owner.batch.num_rows(), page.rows);
+        pages.push(owner.batch.as_ref().clone());
+    }
+}
+
+/// The groups of one output lane.
+pub(crate) fn read(
+    fragment: &ParallelFragment,
+    lane: usize,
+    totals: &mut Totals,
+) -> Result<(), Error> {
+    for page in pages(fragment, lane)? {
+        let columns: Vec<&Int64Array> = (page.columns().iter())
             .map(|column| column.as_any().downcast_ref().unwrap())
             .collect();
         let cell = |column: usize, row| {
             let column = columns[column];
             arrow_array::Array::is_valid(column, row).then(|| column.value(row))
         };
-        for row in 0..page.rows {
+        for row in 0..page.num_rows() {
             let count = |column| cell(column, row).unwrap();
             let total = (count(1), count(2), count(3), cell(4, row));
             assert_eq!(totals.insert(cell(0, row), total), None, "a group twice");
         }
     }
-    unreachable!()
+    Ok(())
 }
 
 fn expected(lanes: &[Vec<Vec<Row>>]) -> Totals {
+    totals(lanes.iter().flatten().flatten().copied())
+}
+
+pub(crate) fn totals(rows: impl IntoIterator<Item = Row>) -> Totals {
     let mut values: BTreeMap<_, Vec<_>> = BTreeMap::new();
-    for &(key, value) in lanes.iter().flatten().flatten() {
+    for (key, value) in rows {
         values.entry(key).or_default().push(value);
     }
     let total = |values: Vec<Option<i64>>| {

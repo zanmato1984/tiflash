@@ -6,8 +6,8 @@ mod concat;
 #[cfg(test)]
 mod decimal_extrema;
 mod driver;
+mod input;
 mod parallel;
-mod prefix;
 mod spill;
 #[cfg(test)]
 mod value_extrema;
@@ -25,9 +25,9 @@ use std::ptr::NonNull;
 use std::sync::{Arc, Mutex};
 
 use arrow_array::RecordBatch;
-use arrow_schema::Schema;
+use arrow_schema::{ArrowError, Schema};
 use broken_pipeline::{
-    CompileError, OpOutput, PipelineTypes, SharedPipeOp, SharedResumer, SharedSinkOp, SinkOperator,
+    CompileError, OpOutput, SharedPipeOp, SharedResumer, SharedSinkOp, SinkOperator,
     SourceOperator, TaskContext,
 };
 use concat::ConcatCall;
@@ -52,13 +52,16 @@ use tiforth_operator::{
     },
     scalar_agg::{BoundScalarAggPlan, ScalarAgg, ScalarAggEmptyInput, ScalarAggPlan},
 };
-use tiforth_pipeline::types::Batch;
+use tiforth_pipeline::types::{Batch, TiForthTypes};
 use tiforth_types::{
     DecimalIntermediateLayout, LogicalField, LogicalSchema, PhysicalLayout, SqlKind,
 };
 
 use crate::stages::{Stages, Turn};
+pub(crate) use parallel::ParallelFragment;
 use spill::NativeCountSpill;
+#[cfg(test)]
+pub(crate) use spill::tests as testing;
 type ResultCode = Result<i32, Error>;
 const FAILED: i32 = 2;
 const EOF: i32 = 3;
@@ -115,12 +118,20 @@ impl Error {
     fn cancelled(&self) -> bool {
         match self {
             Self::Cancelled => true,
-            Self::Operator(AggregateError::Arrow(arrow_schema::ArrowError::ExternalError(
-                inner,
-            ))) => inner.is::<QueryCancelled>(),
+            Self::Operator(AggregateError::Arrow(error)) => is_cancelled(error),
             _ => false,
         }
     }
+}
+
+/// Whether an aggregate stopped because [`check_cancelled`] told it to.
+pub(crate) fn is_cancelled(error: &ArrowError) -> bool {
+    matches!(error, ArrowError::ExternalError(inner) if inner.is::<QueryCancelled>())
+}
+
+/// Whether an aggregate raised `error`, whose text the client can read.
+pub(crate) fn is_own(error: &(dyn std::error::Error + Send + Sync + 'static)) -> bool {
+    error.is::<Error>() || error.is::<AggregateError>()
 }
 
 fn denied(error: &AggregateError) -> bool {
@@ -128,7 +139,7 @@ fn denied(error: &AggregateError) -> bool {
         AggregateError::Memory(MemoryError::Denied)
         | AggregateError::Key(SqlKeyError::Memory(MemoryError::Denied))
         | AggregateError::Distinct(DistinctCountError::Memory(MemoryError::Denied)) => true,
-        AggregateError::Arrow(arrow_schema::ArrowError::ExternalError(inner)) => {
+        AggregateError::Arrow(ArrowError::ExternalError(inner)) => {
             inner.downcast_ref::<MemoryError>() == Some(&MemoryError::Denied)
                 || inner.downcast_ref::<AggregateError>().is_some_and(denied)
         }
@@ -152,32 +163,42 @@ impl From<AggregateError> for Error {
     }
 }
 
-impl From<arrow_schema::ArrowError> for Error {
-    fn from(error: arrow_schema::ArrowError) -> Self {
-        Self::Operator(error.into())
+impl std::error::Error for Error {}
+
+/// What an operator of the pipeline returned: an error of this module or of
+/// the aggregate as it was.
+impl From<ArrowError> for Error {
+    fn from(error: ArrowError) -> Self {
+        let inner = match error {
+            ArrowError::ExternalError(inner) => inner,
+            // An aggregate hands a refusal on as its text.
+            ArrowError::MemoryError(text) if text == MemoryError::Denied.to_string() => {
+                return Self::memory(MemoryError::Denied);
+            }
+            error => return Self::Operator(error.into()),
+        };
+        match inner.downcast::<Self>() {
+            Ok(own) => *own,
+            Err(inner) => match inner.downcast::<AggregateError>() {
+                Ok(error) => Self::Operator(*error),
+                Err(inner) => Self::Operator(ArrowError::ExternalError(inner).into()),
+            },
+        }
     }
 }
 
-impl From<tiforth_operator::expression_program::ProgramError> for Error {
-    fn from(error: tiforth_operator::expression_program::ProgramError) -> Self {
-        Self::from(arrow_schema::ArrowError::from(error))
+impl From<Error> for ArrowError {
+    fn from(error: Error) -> Self {
+        match error {
+            Error::Operator(error) => error.into(),
+            error => Self::ExternalError(Box::new(error)),
+        }
     }
 }
 
 impl From<tiforth_pipeline::SourceStageError> for Error {
     fn from(_: tiforth_pipeline::SourceStageError) -> Self {
         Self::InvalidState("invalid native HashAgg source stage")
-    }
-}
-
-struct Types;
-impl PipelineTypes for Types {
-    type Batch = Batch;
-    type Error = Error;
-    type Context = ();
-
-    fn protocol_error(message: &str) -> Option<Error> {
-        Some(Error::Protocol(message.to_owned()))
     }
 }
 
@@ -287,11 +308,15 @@ impl Terminals {
         }
     }
 }
-impl SourceOperator<Types> for Terminals {
+impl SourceOperator<TiForthTypes> for Terminals {
     fn name(&self) -> &str {
         "scheduled TiFlash build input"
     }
-    fn source(&self, ctx: &TaskContext<Types>, lane: usize) -> Result<OpOutput<Batch>, Error> {
+    fn source(
+        &self,
+        ctx: &TaskContext<TiForthTypes>,
+        lane: usize,
+    ) -> Result<OpOutput<Batch>, ArrowError> {
         let mut slot = self
             .input
             .get(lane)
@@ -310,16 +335,16 @@ impl SourceOperator<Types> for Terminals {
     }
 }
 
-impl SinkOperator<Types> for Terminals {
+impl SinkOperator<TiForthTypes> for Terminals {
     fn name(&self) -> &str {
         "scheduled TiFlash convergent output"
     }
     fn sink(
         &self,
-        ctx: &TaskContext<Types>,
+        ctx: &TaskContext<TiForthTypes>,
         lane: usize,
         page: Option<Batch>,
-    ) -> Result<OpOutput<Batch>, Error> {
+    ) -> Result<OpOutput<Batch>, ArrowError> {
         let Some(page) = page else {
             return Ok(OpOutput::PipeSinkNeedsMore);
         };
@@ -330,7 +355,7 @@ impl SinkOperator<Types> for Terminals {
             .lock()
             .unwrap();
         if slot.page.is_some() || slot.wait.is_some() {
-            return Err(Error::InvalidState("unacknowledged result page"));
+            return Err(Error::InvalidState("unacknowledged result page").into());
         }
         let wait = ctx.make_resumer()?;
         slot.page = Some(page);
@@ -362,7 +387,7 @@ pub struct Fragment {
     input: NativeInput,
     terminals: Arc<Terminals>,
     /// Shared by all lanes.
-    stages: Arc<Stages<Types>>,
+    stages: Arc<Stages<TiForthTypes>>,
 }
 
 #[repr(C)]
@@ -450,6 +475,7 @@ fn construct(f: impl FnOnce() -> ResultCode) -> i32 {
     match catch_unwind(AssertUnwindSafe(f)) {
         Ok(Ok(rc)) => rc,
         Ok(Err(error)) if error.denied() => 1,
+        Ok(Err(error)) if error.cancelled() => CANCELLED,
         Ok(Err(error)) => failure::fail_as(
             construction_kind(&error),
             format_args!("scheduled COUNT: {error}"),
@@ -515,7 +541,7 @@ impl BoundCount {
         input_lanes: NonZeroUsize,
         merge_lanes: NonZeroUsize,
         spill: Option<NativeCountSpill>,
-    ) -> Result<(NativeInput, SharedSinkOp<Types>, NonZeroUsize), Error> {
+    ) -> Result<(NativeInput, SharedSinkOp<TiForthTypes>, NonZeroUsize), Error> {
         let host = Arc::new(host);
         let check_host = host.clone();
         let memory = HostMemory::new(host.clone());
@@ -526,13 +552,9 @@ impl BoundCount {
                 Some(spill),
             ) if self.preaggregate_limit.is_none() => {
                 let bound = shape_hash(plan, HashAggRoute::Spill, input_lanes, merge_lanes)?;
-                let (lanes, spill) = spill.policy(&host, input_lanes, memory.clone());
-                let sink = bound.sink_with_spill_and_task_memory::<Types>(
-                    memory.clone(),
-                    lanes,
-                    spill,
-                    check,
-                )?;
+                let sink = spill.open(&host, input_lanes, memory.clone(), |lanes, spill| {
+                    bound.sink_with_spill_and_task_memory(memory.clone(), lanes, spill, check)
+                })?;
                 (sink, bound.output_tasks())
             }
             (_, Some(_)) => {
@@ -543,12 +565,12 @@ impl BoundCount {
             (BoundCountPlan::Scalar(plan), None) => {
                 let bound = plan.with_input_tasks(input_lanes);
                 let outputs = bound.output_tasks();
-                let sink = bound.sink_with_cancel::<Types>(memory.clone(), check)?;
+                let sink = bound.sink_with_cancel::<TiForthTypes>(memory.clone(), check)?;
                 (sink, outputs)
             }
             (BoundCountPlan::Hash(plan, HashAggRoute::Resident), None) => {
                 let bound = shape_hash(plan, HashAggRoute::Resident, input_lanes, merge_lanes)?;
-                let sink = bound.sink_with_cancel::<Types>(memory.clone(), check)?;
+                let sink = bound.sink_with_cancel::<TiForthTypes>(memory.clone(), check)?;
                 (sink, bound.output_tasks())
             }
             (BoundCountPlan::Hash(..), None) => {
@@ -562,8 +584,8 @@ impl BoundCount {
         &self,
         bound: &HashAgg,
         memories: impl ExactSizeIterator<Item = HostMemory>,
-        check: impl Fn() -> Result<(), arrow_schema::ArrowError> + Send + Sync + 'static,
-    ) -> Result<SharedPipeOp<Types>, AggregateError> {
+        check: impl Fn() -> Result<(), ArrowError> + Send + Sync + 'static,
+    ) -> Result<SharedPipeOp<TiForthTypes>, AggregateError> {
         match self.preaggregate_limit {
             Some(limit) => bound.local_partial_with_task_memory(0, memories, limit, check),
             None => bound.local_partition_with_task_memory(0, memories, check),
@@ -597,7 +619,7 @@ impl BoundCount {
             .collect();
         let pipe = match route {
             HashAggRoute::Local => self.local_pipe(&bound, memories.iter().cloned(), check),
-            HashAggRoute::ForceStreaming => bound.force_streaming_with_task_memory::<Types>(
+            HashAggRoute::ForceStreaming => bound.force_streaming_with_task_memory::<TiForthTypes>(
                 memories.clone().into_boxed_slice(),
                 check,
             ),
@@ -637,11 +659,9 @@ impl std::error::Error for QueryCancelled {}
 fn check_cancelled(
     host: &FlashCountHost,
     cancelled: unsafe extern "C" fn(*mut c_void) -> bool,
-) -> Result<(), arrow_schema::ArrowError> {
+) -> Result<(), ArrowError> {
     if unsafe { cancelled(host.origin) } {
-        return Err(arrow_schema::ArrowError::ExternalError(Box::new(
-            QueryCancelled,
-        )));
+        return Err(ArrowError::ExternalError(Box::new(QueryCancelled)));
     }
     Ok(())
 }
@@ -887,20 +907,22 @@ impl BoundCount {
         host: FlashCountHost,
         lanes: usize,
         cancelled: unsafe extern "C" fn(*mut c_void) -> bool,
-        barriers: crate::stages::HostBarriers,
+        barriers: impl Into<Option<crate::stages::HostBarriers>>,
         spill: Option<NativeCountSpill>,
     ) -> Result<(Box<parallel::ParallelFragment>, usize), i32> {
         let spill = std::mem::ManuallyDrop::new(spill);
+        let barriers = barriers.into();
         let (mut fragment, mut outputs) = (std::ptr::null_mut(), 0);
         let status = unsafe {
             parallel::scheduled_count_parallel_open(
                 self,
-                std::ptr::null(),
                 spill.as_ref().map_or(std::ptr::null(), std::ptr::from_ref),
                 host,
                 lanes,
                 cancelled,
-                barriers,
+                barriers
+                    .as_ref()
+                    .map_or(std::ptr::null(), std::ptr::from_ref),
                 &mut fragment,
                 &mut 0,
                 &mut outputs,
@@ -922,7 +944,7 @@ impl NativeCountPlan {
         host: FlashCountHost,
         lanes: usize,
         cancelled: unsafe extern "C" fn(*mut c_void) -> bool,
-        barriers: crate::stages::HostBarriers,
+        barriers: impl Into<Option<crate::stages::HostBarriers>>,
         spill: Option<NativeCountSpill>,
     ) -> Result<(Box<parallel::ParallelFragment>, usize), i32> {
         let mut plan = std::ptr::null_mut();

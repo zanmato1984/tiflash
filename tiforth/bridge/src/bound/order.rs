@@ -324,7 +324,7 @@ impl SourceOperator<TiForthTypes> for OrderedRows {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::super::join::runs::{Received, Row, Table, drive, start};
     use super::super::plan::tests::{bigint, plus_one};
     use super::super::stream::{Fragment, Member, PlannedPipe, Run};
@@ -335,7 +335,11 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
 
     /// Orders by BIGINT columns, on pages of 5 rows.
-    fn order(descending: &[bool], limit: Option<u64>, per_lane: bool) -> Order {
+    pub(in super::super) fn order(
+        descending: &[bool],
+        limit: Option<u64>,
+        per_lane: bool,
+    ) -> Order {
         let types = vec![bigint(0); descending.len()];
         bind(
             &types,
@@ -348,7 +352,11 @@ mod tests {
         .unwrap()
     }
 
-    fn member<'a>(order: &'a Order, keys: &'a [usize], carried: &'a [usize]) -> Member<'a> {
+    pub(in super::super) fn member<'a>(
+        order: &'a Order,
+        keys: &'a [usize],
+        carried: &'a [usize],
+    ) -> Member<'a> {
         Member::Order(PlannedOrder {
             order,
             keys,

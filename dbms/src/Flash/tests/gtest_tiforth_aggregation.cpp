@@ -939,9 +939,14 @@ try
 {
     if (!tiforth)
         return;
-    const auto aggregate = [&](const MockAstVec & keys, std::optional<tipb::TiFlashPreAggMode> mode) {
+    const auto above = [&](DAGRequestBuilder input,
+                           const MockAstVec & keys,
+                           std::optional<tipb::TiFlashPreAggMode> mode = {}) {
         const auto switcher = mode ? std::make_shared<AutoPassThroughSwitcher>(true, *mode) : nullptr;
-        return partial(declare(scan().aggregation({Count(col("n")), Max(col("s"))}, keys, 0, switcher).build(context)));
+        return partial(declare(input.aggregation({Count(col("n")), Max(col("s"))}, keys, 0, switcher).build(context)));
+    };
+    const auto aggregate = [&](const MockAstVec & keys, std::optional<tipb::TiFlashPreAggMode> mode) {
+        return above(scan(), keys, mode);
     };
     struct Case
     {
@@ -953,6 +958,9 @@ try
         {"grouped", aggregate({col("g")}, {}), true},
         {"pre-aggregated", aggregate({col("g")}, tipb::TiFlashPreAggMode::ForcePreAgg), true},
         {"fine-grained", fineGrained(4), true},
+        {"above a LIMIT", above(scan().limit(100), {col("g")}), true},
+        {"above a TopN", above(scan().topN("n", true, 100), {col("g")}), true},
+        {"above a Filter", above(scan().filter(gt(col("n"), lit(Field(Int64{0})))), {col("g")}), true},
         {"scalar", aggregate({}, {}), false},
         {"automatic", aggregate({col("g")}, tipb::TiFlashPreAggMode::Auto), false},
         {"streaming", aggregate({col("g")}, tipb::TiFlashPreAggMode::ForceStreaming), false}};

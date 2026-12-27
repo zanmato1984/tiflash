@@ -5,29 +5,28 @@ use broken_pipeline::{
     Pipeline, PipelineChannel, PipelineExec, SharedPipeOp, SharedSinkOp, compile,
 };
 
-use super::{Error, Terminals, Types};
+use super::{Error, Terminals, TiForthTypes};
 use crate::stages::{HostBarriers, Stages};
 
-/// The input of the aggregate and its merge, for each of `inputs` lanes.
-/// Several lanes wait for each other at `barriers`.
+/// The input of an aggregate that the host feeds, and its merge, for each of
+/// `inputs` lanes. Several lanes wait for each other at `barriers`.
 pub(super) fn build(
-    aggregate: &SharedSinkOp<Types>,
+    aggregate: &SharedSinkOp<TiForthTypes>,
     terminals: Arc<Terminals>,
     inputs: usize,
-    pipes: Vec<SharedPipeOp<Types>>,
-    barriers: Option<HostBarriers>,
-) -> Result<Stages<Types>, Error> {
-    let input = PipelineChannel::new(terminals, pipes);
+    barriers: HostBarriers,
+) -> Result<Stages<TiForthTypes>, Error> {
+    let input = PipelineChannel::new(terminals, vec![]);
     let pipeline = Pipeline::new("hashagg-input", vec![input], aggregate.clone());
-    stages(&pipeline, inputs, barriers)
+    stages(&pipeline, inputs, Some(barriers))
 }
 
 /// The result of the aggregate, once its merge has finished.
 pub(super) fn read(
-    aggregate: &SharedSinkOp<Types>,
+    aggregate: &SharedSinkOp<TiForthTypes>,
     terminals: Arc<Terminals>,
     outputs: usize,
-) -> Result<Stages<Types>, Error> {
+) -> Result<Stages<TiForthTypes>, Error> {
     let source = aggregate
         .implicit_source()
         .ok_or(Error::InvalidState("missing COUNT result source"))?;
@@ -38,9 +37,9 @@ pub(super) fn read(
 
 /// An aggregate that hands results on while it reads its input.
 pub(super) fn transform(
-    pipe: SharedPipeOp<Types>,
+    pipe: SharedPipeOp<TiForthTypes>,
     terminals: Arc<Terminals>,
-) -> Result<Stages<Types>, Error> {
+) -> Result<Stages<TiForthTypes>, Error> {
     let lanes = terminals.input.len();
     let input = PipelineChannel::new(terminals.clone(), vec![pipe]);
     let pipeline = Pipeline::new("hashagg-transform", vec![input], terminals);
@@ -48,10 +47,10 @@ pub(super) fn transform(
 }
 
 fn stages(
-    pipeline: &Pipeline<Types>,
+    pipeline: &Pipeline<TiForthTypes>,
     lanes: usize,
     barriers: Option<HostBarriers>,
-) -> Result<Stages<Types>, Error> {
-    let compiled: PipelineExec<Types> = compile(pipeline, lanes).map_err(Error::Compile)?;
+) -> Result<Stages<TiForthTypes>, Error> {
+    let compiled: PipelineExec<TiForthTypes> = compile(pipeline, lanes).map_err(Error::Compile)?;
     Stages::new(&compiled, barriers).map_err(Error::InvalidState)
 }

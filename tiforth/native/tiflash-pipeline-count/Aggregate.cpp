@@ -19,14 +19,19 @@
 
 #include "../tiflash-bound/BoundDiagnostic.h"
 #include "../tiflash-bound/BoundPlan.h"
-#include "../tiflash-bound/FoldedProfile.h"
+#include "../tiflash-bound/FragmentRun.h"
 #include "../tiflash-bound/NativeBlock.h"
 #include "../tiflash-bound/RouteLog.h"
+#include "../tiflash-spill/AggregateSpill.h"
 #include "../tiflash/BridgeFailure.h"
 #include "../tiflash/QueryAllocator.h"
-#include "../tiflash-spill/AggregateSpill.h"
 #include "Binding.h"
 #include "CountBridge.h"
+
+namespace DB::ErrorCodes
+{
+extern const int QUERY_WAS_CANCELLED;
+} // namespace DB::ErrorCodes
 
 namespace DB::TiForthCount
 {
@@ -36,8 +41,8 @@ struct PreparedCount
     CountExecution execution;
     Prepared described;
     std::unique_ptr<BoundCountPlan, decltype(&scheduled_count_drop_plan)> bound{nullptr, scheduled_count_drop_plan};
-    // The fragment below, whose expressions the build lanes run too.
-    std::optional<TiForthBound::ExpressionInput> prefix;
+    // Of a blocking aggregate.
+    std::shared_ptr<TiForthBound::AggregateInput> input;
 };
 
 namespace
@@ -64,8 +69,6 @@ struct Origin
     const Context & ctx;
     const CallErrorPtr call_error;
     TiForthSpill::FilesPtr files;
-    // The input expressions of each build lane.
-    std::vector<TiForthBound::FoldedProfile> expressions;
 
     void fail(std::exception_ptr value)
     {
@@ -98,6 +101,8 @@ struct Origin
         constexpr auto phase = "initialization";
         if (status == 0)
             return;
+        if (status == count_lane_cancelled)
+            throw Exception("Query was cancelled", ErrorCodes::QUERY_WAS_CANCELLED);
         std::optional<std::string> reason;
         if (status != 1)
             if (auto failure = TiForthBridge::takeClassifiedFailure())
@@ -111,6 +116,21 @@ struct Origin
         report(status, phase, reason);
     }
 
+    // Throw the error of TiFlash's own that made a call fail, if there is one. An SQL
+    // error wins over a temporary file's, and that over a refused allocation, which
+    // only fails a call that wanted `memory`.
+    void rethrowFailure(bool memory)
+    {
+        if (const auto failure = hostError(0))
+            std::rethrow_exception(failure);
+        if (files)
+            files->rethrowFailure();
+        if (const auto failure = hostError(memory ? 1 : 0))
+            std::rethrow_exception(failure);
+        if (const auto failure = call_error->get())
+            std::rethrow_exception(failure);
+    }
+
 private:
     std::exception_ptr hostError(int status)
     {
@@ -119,15 +139,7 @@ private:
     }
     [[noreturn]] void report(int status, const char * phase, const std::optional<std::string> & reason)
     {
-        // An SQL error wins over a temporary file's, and that over a refused allocation.
-        if (const auto failure = hostError(0))
-            std::rethrow_exception(failure);
-        if (files)
-            files->rethrowFailure();
-        if (const auto failure = hostError(status))
-            std::rethrow_exception(failure);
-        if (const auto failure = call_error->get())
-            std::rethrow_exception(failure);
+        rethrowFailure(status == 1);
         if (!reason)
             throw std::logic_error(
                 "internal error: TiForth multi-lane COUNT bridge returned " + std::to_string(status) + " at " + phase
@@ -184,66 +196,47 @@ FlashCountHost exportHost(const OriginPtr & origin) { return {new OriginPtr(orig
 
 bool cancelled(void * host) noexcept { return originOf(host).exec.isCancelled(); }
 
-int reportCondition(
-    void * state,
-    bool warning,
-    uint16_t code,
-    const char * sqlstate,
-    const char * message,
-    size_t size) noexcept
-{
-    auto & origin = *static_cast<Origin *>(state);
-    try
-    {
-        const String text(message, size);
-        if (!warning)
-        {
-            TiForthBound::recordExecutionFailure(origin.ctx, {code, String(sqlstate, 5), "tiforth_execution", text});
-            origin.fail(std::make_exception_ptr(DB::Exception(text, code)));
-            return 0;
-        }
-        tipb::Error condition;
-        condition.set_code(code);
-        TiForthBound::setWireMessage(condition, text);
-        origin.ctx.getDAGContext()->appendWarning(condition);
-        return 0;
-    }
-    catch (...)
-    {
-        origin.fail(std::current_exception());
-        return 1;
-    }
-}
-
-void calledExpression(void * state, size_t lane, BoundFlashPipeCall call) noexcept
-{
-    static_cast<Origin *>(state)->expressions[lane].add(call);
-}
 } // namespace
 
 // The lanes of an aggregate that build together and then hand on the merged groups.
-struct Run
+struct Run final : public TiForthBound::AggregateBuild
 {
+    Run(std::shared_ptr<const PreparedCount> plan_,
+        OriginPtr origin_,
+        const String & executor_id_,
+        const std::shared_ptr<TiForthBound::FragmentBoundaryReceipt> & receipt_,
+        std::shared_ptr<TiForthSpill::AggregateSpill> spill_)
+        : plan(std::move(plan_))
+        , origin(std::move(origin_))
+        , executor_id(executor_id_)
+        , boundaries(receipt_)
+        , spill(std::move(spill_))
+    {}
+
     const std::shared_ptr<const PreparedCount> plan;
     const OriginPtr origin;
     const String executor_id;
-    const std::shared_ptr<TiForthBound::FragmentBoundaryReceipt> receipt;
-    // The columns of the blocks that the lanes take.
-    Names input;
-    // Both outlive the fragment, whose lanes use them.
+    const std::shared_ptr<TiForthBound::FragmentBoundaryReceipt> boundaries;
+    // Both outlive the fragment, whose lanes use them. The barriers are those of a
+    // lone lane.
     TiForthBridge::Barriers barriers;
-    std::shared_ptr<TiForthSpill::AggregateSpill> spill;
+    const std::shared_ptr<TiForthSpill::AggregateSpill> spill;
     std::unique_ptr<ParallelCountFragment, decltype(&scheduled_count_parallel_drop)> fragment{
         nullptr,
         scheduled_count_parallel_drop};
     size_t outputs = 0;
+
+    const ParallelCountFragment * handle() const override { return fragment.get(); }
+    const TiForthBound::RowHashes & hashes() const override { return plan->described.hashed_input; }
+    const std::shared_ptr<TiForthBound::FragmentBoundaryReceipt> & receipt() const override { return boundaries; }
+    void rethrowFailure(bool memory) const override { origin->rethrowFailure(memory); }
 
     // The receipt of the lane `lane`, whose operator is `op`.
     TiForthBound::BoundaryLanePtr boundary(const Operator & op, size_t lane, const LoggerPtr & log) const
     {
         auto made = TiForthBound::boundaryLane(origin->ctx, executor_id, op.getName(), lane, log);
         if (made)
-            made->attachFragment(receipt);
+            made->attachFragment(boundaries);
         return made;
     }
     void check(int status, const char * phase) const { origin->check(status, phase); }
@@ -321,117 +314,6 @@ int readBlock(const Block & header, TiForthBound::BoundaryLane * boundary, Block
     return 0;
 }
 
-// A lane that builds: its input, and after it the merge.
-class BuildLane
-{
-public:
-    BuildLane(const Run & run_, size_t lane_)
-        : run(run_)
-        , lane(lane_)
-    {}
-
-    // Without a block, the input ends.
-    std::optional<OperatorStatus> offer(Block && block, TiForthBound::BoundaryLane * boundary)
-    {
-        const auto offer = [&](const BoundFlashPage * page) {
-            return scheduled_count_parallel_offer(run.fragment.get(), lane, page);
-        };
-        if (block)
-            return after(offerBlock(std::move(block), run.input, run.plan->described.hashed_input, boundary, offer));
-        ended = true;
-        return after(offer(nullptr));
-    }
-    bool isParked() const { return parked; }
-    std::optional<OperatorStatus> resume()
-    {
-        return after(scheduled_count_parallel_resume(run.fragment.get(), lane));
-    }
-    bool hasEnded() const { return ended; }
-
-private:
-    // Nothing when the lane has done what it was called for.
-    std::optional<OperatorStatus> after(int status)
-    {
-        if (run.spill)
-        {
-            // The first lane that goes on after the end of all input asks for every
-            // lane once more. From there this one may wait for the merge.
-            if (ended && (parked || status != count_lane_waits))
-                run.spill->endInput();
-            else if (!ended && status == 0)
-                run.spill->written(lane);
-        }
-        const auto wait = parkedOn(status);
-        parked = wait.has_value();
-        if (!parked)
-            run.check(status, ended ? "merge" : "build input");
-        return wait;
-    }
-
-    const Run & run;
-    const size_t lane;
-    bool ended = false, parked = false;
-};
-
-class BuildSink final
-    : public SinkOp
-    , public TiForthBound::Metered
-{
-public:
-    BuildSink(
-        PipelineExecutorContext & exec,
-        const String & req,
-        const std::shared_ptr<const Run> & run_,
-        size_t lane_)
-        : SinkOp(exec, req)
-        , run(run_)
-        , lane(lane_)
-        , build(*run, lane)
-    {
-        boundary = run->boundary(*this, lane, log);
-    }
-
-    String getName() const override { return "TiForthCountBuildSinkOp"; }
-    void operatePrefixImpl() override { recordOpen(log); }
-    void operateSuffixImpl() override
-    {
-        const auto & expressions = run->origin->expressions;
-        if (!expressions.empty())
-            expressions[lane].excludeFrom(profile_info);
-    }
-
-    OperatorStatus prepareImpl() override
-    {
-        if (!build.isParked())
-            return OperatorStatus::NEED_INPUT;
-        const TiForthBound::BoundaryLane::Call call(boundary.get());
-        return built(build.resume());
-    }
-
-    OperatorStatus writeImpl(Block && block) override
-    {
-        const TiForthBound::BoundaryLane::Call call(boundary.get());
-        return built(build.offer(std::move(block), boundary.get()));
-    }
-
-    OperatorStatus executeIOImpl() override
-    {
-        run->runIO(lane);
-        // The pipeline goes on with `prepare`.
-        return OperatorStatus::NEED_INPUT;
-    }
-
-private:
-    OperatorStatus built(const std::optional<OperatorStatus> & wait) const
-    {
-        return wait.value_or(build.hasEnded() ? OperatorStatus::FINISHED : OperatorStatus::NEED_INPUT);
-    }
-
-    const std::shared_ptr<const Run> run;
-    const size_t lane;
-    BuildLane build;
-};
-
 // The next page of a lane's output, or an empty block after the last one, unless
 // the lane has to wait for a temporary file.
 OperatorStatus readLane(const Run & run, size_t lane, TiForthBound::BoundaryLane * boundary, Block & block)
@@ -501,7 +383,6 @@ public:
         size_t lane)
         : TransformOp(exec, req)
         , run(std::move(run_))
-        , build(*run, 0)
     {
         require(run->outputs == 1, "a lone lane with several outputs");
         boundary = run->boundary(*this, lane, log);
@@ -517,7 +398,15 @@ protected:
     OperatorStatus transformImpl(Block & block) override
     {
         const TiForthBound::BoundaryLane::Call call(boundary.get());
-        return built(build.offer(std::move(block), boundary.get()), block);
+        const auto & described = run->plan->described;
+        const auto offer = [&](const BoundFlashPage * page) {
+            return scheduled_count_parallel_offer(run->fragment.get(), 0, page);
+        };
+        ended = !block;
+        const int status = ended
+            ? offer(nullptr)
+            : offerBlock(std::move(block), described.input, described.hashed_input, boundary.get(), offer);
+        return built(status, block);
     }
 
     OperatorStatus tryOutputImpl(Block & block) override
@@ -525,7 +414,9 @@ protected:
         const TiForthBound::BoundaryLane::Call call(boundary.get());
         if (reads)
             return read(block);
-        return build.isParked() ? built(build.resume(), block) : OperatorStatus::NEED_INPUT;
+        if (!parked)
+            return OperatorStatus::NEED_INPUT;
+        return built(scheduled_count_parallel_resume(run->fragment.get(), 0), block);
     }
 
     OperatorStatus executeIOImpl() override
@@ -536,11 +427,15 @@ protected:
     }
 
 private:
-    OperatorStatus built(const std::optional<OperatorStatus> & wait, Block & block)
+    // After a call for the input or, once that has ended, for the merge.
+    OperatorStatus built(int status, Block & block)
     {
+        const auto wait = parkedOn(status);
+        parked = wait.has_value();
         if (wait)
             return *wait;
-        if (!build.hasEnded())
+        run->check(status, ended ? "merge" : "build input");
+        if (!ended)
             return OperatorStatus::NEED_INPUT;
         run->publish();
         reads = true;
@@ -559,8 +454,7 @@ private:
     }
 
     const std::unique_ptr<Run> run;
-    BuildLane build;
-    bool reads = false;
+    bool ended = false, parked = false, reads = false;
 };
 
 using FragmentPtr = std::unique_ptr<CountFragment, decltype(&scheduled_count_drop)>;
@@ -691,12 +585,16 @@ void bindBridgePlan(const Context & ctx, PreparedCount & prepared, bool final)
     throw std::runtime_error(TiForthBridge::describeFailure("scheduled multi-lane COUNT failed at binding", reason));
 }
 
-std::optional<TiForthBound::ExpressionInput> preparePrefix(
-    const BoundCountPlan * bound,
-    const Prepared & aggregate,
+// The input of the aggregate in the fragment of `child`. Null if it has to take the
+// blocks of `child` or of `actions`.
+std::shared_ptr<TiForthBound::AggregateInput> foldInput(
+    const Context & ctx,
+    const String & executor_id,
+    const PreparedCount & plan,
     const PhysicalPlanNodePtr & child,
     const ExpressionActionsPtr & actions)
 {
+    const auto & aggregate = plan.described;
     if (!aggregate.hashed_input.empty() || !actions)
         return {};
     // COUNT of a literal may leave its constant in the host's sample block
@@ -708,8 +606,6 @@ std::optional<TiForthBound::ExpressionInput> preparePrefix(
             || action.type == ExpressionAction::COPY_COLUMN || action.type == ExpressionAction::ADD_COLUMN;
     };
     if (!std::all_of(actions->getActions().begin(), actions->getActions().end(), position_only))
-        return {};
-    if (!TiForthBound::feedsAggregation(child))
         return {};
 
     // Run only column aliases on distinct empty carriers to recover their
@@ -733,25 +629,25 @@ std::optional<TiForthBound::ExpressionInput> preparePrefix(
             return {};
         slots.push_back(found->second);
     }
-    auto expressions = TiForthBound::expressionInput(child, slots);
-    if (!expressions)
-        return {};
-    const auto & exports = expressions->columns->exports;
-    if (!scheduled_count_prefix_matches(
-            bound,
-            expressions->pipes.data(),
-            expressions->pipes.size(),
-            expressions->columns->input_names.size(),
-            exports.data(),
-            exports.size()))
-        return {};
-
-    return expressions;
+    return TiForthBound::AggregateInput::fold(
+        ctx,
+        executor_id,
+        child,
+        slots,
+        aggregate.fields,
+        [&](const auto & below) {
+            return scheduled_count_takes(plan.bound.get(), aggregate.fields.data(), below.data(), below.size());
+        });
 }
 } // namespace
 
-PhysicalPlanNodePtr fragmentSource(const PreparedCount * plan)
-{ return plan && plan->prefix ? plan->prefix->source : nullptr; }
+void buildInput(
+    const PreparedCount & plan,
+    PipelineBuilder & builder,
+    Context & ctx,
+    PipelineExecutorContext & exec,
+    const String & req)
+{ plan.input->buildPipeline(builder, ctx, exec, req); }
 
 Names aggregateInputs(const PreparedCount * plan)
 { return plan ? plan->described.input : Names{}; }
@@ -787,11 +683,9 @@ std::shared_ptr<const PreparedCount> prepareAggregate(
     bindBridgePlan(ctx, *plan, final_calls);
     if (execution == CountExecution::Breaker)
     {
-        plan->prefix = preparePrefix(plan->bound.get(), plan->described, child, before_aggregate);
-        if (plan->prefix)
-            TiForthBound::recordFoldedInput(ctx, executor_id, plan->prefix->members);
-        else
-            TiForthBound::recordSegmentCut(ctx, executor_id, child);
+        plan->input = foldInput(ctx, executor_id, *plan, child, before_aggregate);
+        if (!plan->input)
+            plan->input = std::make_shared<TiForthBound::AggregateInput>(child, plan->described.input);
     }
     return plan;
 }
@@ -841,41 +735,25 @@ std::vector<std::shared_ptr<TiForthSpill::AggregateSpill>> aggregateSpills(
     return spills;
 }
 
-// Open the lanes of a fragment that builds and merges.
+// Open an aggregate that `lanes` lanes build and merge: those of a run of a fragment
+// or, for a `lone` one, its operator.
 std::unique_ptr<Run> openLanes(
     const Context & ctx,
     PipelineExecutorContext & exec,
     const std::shared_ptr<const PreparedCount> & plan,
     size_t lanes,
+    bool lone,
     std::shared_ptr<TiForthSpill::AggregateSpill> spill,
     const String & executor_id,
     const std::shared_ptr<TiForthBound::FragmentBoundaryReceipt> & receipt)
 {
-    std::unique_ptr<Run> run(new Run{
-        .plan = plan,
-        .origin = std::make_shared<Origin>(exec, ctx, *plan),
-        .executor_id = executor_id,
-        .receipt = receipt,
-        .input = plan->prefix ? plan->prefix->columns->input_names : plan->described.input,
-        .spill = std::move(spill),
-    });
+    auto run = std::make_unique<Run>(
+        plan,
+        std::make_shared<Origin>(exec, ctx, *plan),
+        executor_id,
+        receipt,
+        std::move(spill));
     auto & origin = *run->origin;
-    std::optional<NativeCountPrefix> prefix;
-    if (plan->prefix)
-    {
-        const auto & input = *plan->prefix;
-        prefix.emplace(NativeCountPrefix{
-            input.pipes.data(),
-            input.pipes.size(),
-            input.columns->input_names.size(),
-            input.columns->exports.data(),
-            input.columns->exports.size(),
-            {&origin, reportCondition, calledExpression},
-        });
-        origin.expressions.reserve(lanes);
-        for (size_t lane = 0; lane < lanes; ++lane)
-            origin.expressions.emplace_back(input.members.size());
-    }
     std::optional<CountSpill> files;
     if (run->spill)
     {
@@ -884,25 +762,28 @@ std::unique_ptr<Run> openLanes(
             TiForthSpill::bridge(run->spill->files),
             run->spill.get(),
             TiForthSpill::AggregateSpill::requested,
+            TiForthSpill::AggregateSpill::written,
+            TiForthSpill::AggregateSpill::ended,
         });
     }
+    const auto barriers = run->barriers.exports();
     ParallelCountFragment * fragment = nullptr;
     size_t stages = 0;
     const int status = scheduled_count_parallel_open(
         plan->bound.get(),
-        prefix ? &*prefix : nullptr,
         files ? &*files : nullptr,
         exportHost(run->origin),
         lanes,
         cancelled,
-        run->barriers.exports(),
+        lone ? &barriers : nullptr,
         &fragment,
         &stages,
         &run->outputs);
     run->fragment.reset(fragment);
     origin.checkOpen(status);
     require(run->fragment && run->outputs, "missing multi-lane HashAgg");
-    run->barriers.expect(exec, stages);
+    if (lone)
+        run->barriers.expect(exec, stages);
     return run;
 }
 
@@ -927,7 +808,7 @@ bool onlyKeepsKey(const ExpressionActionsPtr & actions, const Block & input, con
 } // namespace
 
 std::shared_ptr<Run> bindBuild(
-    const Context & ctx,
+    Context & ctx,
     PipelineExecutorContext & exec,
     PipelineExecGroupBuilder & group,
     const LoggerPtr & log,
@@ -937,38 +818,27 @@ std::shared_ptr<Run> bindBuild(
     const std::shared_ptr<const PreparedCount> & plan)
 {
     require(plan->execution == CountExecution::Breaker, "expected a planned blocking aggregate");
-    if (!plan->prefix && !(keys.size() == 1 && onlyKeepsKey(actions, group.getCurrentHeader(), keys.front())))
+    auto & input = *plan->input;
+    if (!input.folded() && !(keys.size() == 1 && onlyKeepsKey(actions, group.getCurrentHeader(), keys.front())))
         executeExpression(exec, group, actions, log);
     const auto header = group.getCurrentHeader();
-
-    const size_t lanes = group.concurrency();
-    bindingInvariant(lanes > 0, "a native aggregate without a build lane");
-    auto spills = aggregateSpills(ctx, exec, *plan, lanes, executor_id, log);
-    const std::shared_ptr<Run> run = openLanes(
-        ctx,
-        exec,
-        plan,
-        lanes,
-        spills.empty() ? nullptr : std::move(spills.front()),
-        executor_id,
-        TiForthBound::fragmentBoundaryReceipt(ctx, executor_id, log->identifier()));
-    for (const auto & name : run->input)
+    for (const auto & name : input.names())
         bindingInvariant(header.has(name), "a planned aggregate input was pruned");
-    if (plan->prefix)
-    {
-        Names ids;
-        for (const auto & [id, op] : plan->prefix->members)
-            ids.push_back(id);
-        std::vector<const TiForthBound::FoldedProfile *> profiles;
-        for (const auto & profile : run->origin->expressions)
-            profiles.push_back(&profile);
-        TiForthBound::FoldedProfile::publish(*ctx.getDAGContext(), ids, profiles);
-    }
-    size_t lane = 0;
-    group.transform([&](auto & builder) {
-        auto sink = std::make_unique<BuildSink>(exec, log->identifier(), run, lane++);
-        TiForthBound::linkLane(builder, *sink);
-        builder.setSinkOp(std::move(sink));
+
+    std::shared_ptr<Run> run;
+    input.install(exec, group, ctx, log->identifier(), executor_id, [&](size_t lanes) {
+        bindingInvariant(lanes > 0, "a native aggregate without a build lane");
+        auto spills = aggregateSpills(ctx, exec, *plan, lanes, executor_id, log);
+        run = openLanes(
+            ctx,
+            exec,
+            plan,
+            lanes,
+            /*lone=*/false,
+            spills.empty() ? nullptr : std::move(spills.front()),
+            executor_id,
+            TiForthBound::fragmentBoundaryReceipt(ctx, executor_id, log->identifier()));
+        return run;
     });
     return run;
 }
@@ -1019,7 +889,7 @@ void bindTransform(
         std::vector<std::unique_ptr<Run>> runs;
         runs.reserve(lanes);
         for (auto & spill : spills)
-            runs.push_back(openLanes(ctx, exec, plan, 1, std::move(spill), executor_id, receipt));
+            runs.push_back(openLanes(ctx, exec, plan, 1, /*lone=*/true, std::move(spill), executor_id, receipt));
         group.transform([&](auto & builder) {
             append(std::make_unique<LoneLane>(exec, log->identifier(), std::move(runs[lane]), lane), builder);
             ++lane;

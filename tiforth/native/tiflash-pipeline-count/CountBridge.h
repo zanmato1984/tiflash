@@ -72,30 +72,9 @@ struct NativeCountPlan
 };
 int scheduled_count_bind(const NativeCountPlan *, BoundCountPlan **);
 void scheduled_count_drop_plan(BoundCountPlan *);
-struct CountPrefixObserver
-{
-    void * state;
-    int (*report)(void *, bool, uint16_t, const char *, const char *, size_t);
-    void (*pipe)(void *, size_t lane, BoundFlashPipeCall);
-};
-struct NativeCountPrefix
-{
-    const BoundFlashFragmentPipe * pipes;
-    size_t pipe_count;
-    // The columns of the host's pages, and for each aggregate input its column
-    // of the last pipe's page.
-    size_t input_width;
-    const size_t * slots;
-    size_t width;
-    CountPrefixObserver observer;
-};
-bool scheduled_count_prefix_matches(
-    const BoundCountPlan *,
-    const BoundFlashFragmentPipe *,
-    size_t pipe_count,
-    size_t input_width,
-    const size_t * slots,
-    size_t width);
+// Whether the aggregate can read inputs that members of a fragment below compute.
+// The types are those that it was bound to.
+bool scheduled_count_takes(const BoundCountPlan *, const BoundFlashType *, const BoundFlashResult *, size_t width);
 struct CountPage
 {
     const BoundFlashOutput * columns;
@@ -106,22 +85,28 @@ struct CountPage
 };
 // Temporary files for the groups of a fragment's lanes. A lane that `requested`
 // tells to writes its groups out, which take `held` bytes. Another lane can ask for
-// it once the input of all lanes has ended.
+// it once the input of all lanes has ended. The bridge says when a lane has `written`
+// them or has taken a page without that, and when the input has `ended` and no lane
+// asks any more.
 struct CountSpill
 {
     FlashSpillFiles files;
     void * state;
     bool (*requested)(void *, size_t lane, size_t held);
+    void (*written)(void *, size_t lane);
+    void (*ended)(void *);
 };
-// The files are the fragment's, also when it cannot be opened.
+// The files are the fragment's, also when it cannot be opened. A run of
+// tiflash_start_expression_fragment builds it on `lanes` lanes or, with barriers, the
+// host does with the calls below, up to publish. Returns count_lane_cancelled for a
+// cancelled query.
 int scheduled_count_parallel_open(
     const BoundCountPlan *,
-    const NativeCountPrefix *,
     const CountSpill *,
     FlashCountHost,
     size_t lanes,
     bool (*)(void *),
-    FlashBarriers,
+    const FlashBarriers *,
     ParallelCountFragment **,
     size_t * stage_count,
     size_t * output_count);

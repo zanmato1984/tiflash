@@ -12,6 +12,11 @@ namespace tipb
 class Aggregation;
 }
 
+namespace DB
+{
+class PipelineBuilder;
+}
+
 enum class CountExecution : uint32_t
 {
     Breaker,
@@ -40,15 +45,15 @@ std::shared_ptr<const PreparedCount> prepareAggregate(
     const KeyRefAggFuncMap &,
     const AggFuncRefKeyMap &,
     const Names & call_names);
-// The source of the fragment below when the aggregate runs that one too.
-PhysicalPlanNodePtr fragmentSource(const PreparedCount *);
+// Give what a blocking aggregate reads to the pipeline of its build.
+void buildInput(const PreparedCount &, PipelineBuilder &, Context &, PipelineExecutorContext &, const String & req);
 // The columns TiForth reads from the aggregate's input expressions.
 Names aggregateInputs(const PreparedCount *);
 
 // The build of a blocking aggregate, on the lanes of `group`, with the expressions
 // `before_aggregate` in front of it.
 std::shared_ptr<Run> bindBuild(
-    const Context &,
+    Context &,
     PipelineExecutorContext &,
     PipelineExecGroupBuilder & group,
     const LoggerPtr &,

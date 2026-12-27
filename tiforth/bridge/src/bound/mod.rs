@@ -5,6 +5,8 @@ use super::{
     native_error::{NativeError, slice},
     native_type,
 };
+#[cfg(test)]
+mod aggregate;
 mod columns;
 mod expand;
 mod join;
@@ -12,9 +14,11 @@ mod order;
 mod plan;
 mod stream;
 mod window;
+use crate::count;
 use crate::stages::HostBarriers;
-use arrow_schema::ArrowError;
-pub(crate) use columns::{ColumnSource, Composition, HostField};
+use arrow_schema::{ArrowError, FieldRef};
+pub(crate) use columns::HostField;
+pub(crate) use plan::Below;
 use std::{
     cell::Cell,
     ffi::{c_char, c_void},
@@ -22,7 +26,6 @@ use std::{
     ptr,
     sync::Arc,
 };
-pub(crate) use stream::PipeCall;
 use tiforth_functions::scalar::RegistryError;
 use tiforth_host_binding::Decline;
 use tiforth_operator::{
@@ -85,7 +88,13 @@ impl Failure {
         match error {
             ArrowError::ExternalError(error) => match error.downcast() {
                 Ok(failure) => *failure,
+                Err(error) if count::is_own(&*error) => Self::transport_text(error.to_string()),
                 Err(error) => Self::transport(ArrowError::ExternalError(error)),
+            },
+            // The host has the error of its own allocator.
+            error @ ArrowError::MemoryError(_) => Self {
+                origin: b"tiforth_memory\0",
+                ..Self::transport(error)
             },
             error => Self::transport(error),
         }
@@ -351,7 +360,8 @@ pub struct FragmentPipe {
 
 /// `BoundFlashFragmentColumns`: the width of the host's pages, the columns of
 /// the last page that go to the host, the sources of those that the host keeps
-/// of its own pages, and the columns of the last page that go into a join.
+/// of its own pages, and the columns of the last page that go into a join or an
+/// aggregate.
 #[repr(C)]
 pub struct FragmentColumns {
     input_width: usize,
@@ -359,8 +369,9 @@ pub struct FragmentColumns {
     export_count: usize,
     sources: *const *const host_rows::Columns,
     source_count: usize,
-    /// The join that the fragment builds, or null.
-    build: *const Arc<join::Join>,
+    /// What the fragment builds: one of them, or none.
+    join: *const Arc<join::Join>,
+    aggregate: *const count::ParallelFragment,
     built: *const usize,
     built_count: usize,
 }
@@ -415,58 +426,16 @@ impl FragmentPipe {
     }
 }
 
-/// The members of a fragment and the pages they hand on.
-pub(crate) struct Prefix<'a> {
-    members: Vec<stream::Member<'a>>,
-    width: usize,
-    pub composition: Composition<'a>,
+/// The columns of a page that TiFlash declares as `types`, or that a member
+/// below computes.
+pub(crate) fn fields_over(
+    types: &[native_type::FieldType],
+    below: &[Below<'_>],
+) -> Result<Vec<FieldRef>, Failure> {
+    let page = columns::DeclaredPage::over(types, below)?;
+    Ok(page.schema.fields().to_vec())
 }
 
-/// The expressions `pipes` below an aggregation, over a host page of `width`
-/// columns.
-pub(crate) unsafe fn prefix(pipes: &[FragmentPipe], width: usize) -> Result<Prefix<'_>, Failure> {
-    let members = pipes
-        .iter()
-        .map(|pipe| unsafe { pipe.member(None) })
-        .collect::<Result<Vec<_>, _>>()?;
-    let composition = Composition::new(width, &members)?;
-    Ok(Prefix {
-        members,
-        width,
-        composition,
-    })
-}
-
-pub(crate) fn input_prefix<T>(
-    prefix: &Prefix<'_>,
-    memory: tiforth_memory::HostMemory,
-    lanes: usize,
-    report: impl Fn(
-        tiforth_functions::scalar::ConditionLevel,
-        tiforth_types::statement::RenderedCondition<'_>,
-    ) -> Result<(), tiforth_functions::scalar::KernelError>
-    + Copy
-    + Send
-    + Sync
-    + 'static,
-    observe: impl Fn(usize, PipeCall) + Copy + Send + Sync + 'static,
-) -> Result<Vec<broken_pipeline::SharedPipeOp<T>>, Failure>
-where
-    T: broken_pipeline::PipelineTypes<Batch = tiforth_pipeline::types::Batch> + 'static,
-    T::Error:
-        From<arrow_schema::ArrowError> + From<tiforth_operator::expression_program::ProgramError>,
-{
-    stream::input_prefix(
-        &prefix.members,
-        prefix.width,
-        memory,
-        lanes,
-        report,
-        observe,
-    )
-}
-
-pub(crate) use stream::display;
 /// The host gives up `source`. TiForth drops it when this handle is gone and
 /// the last join and run that has it.
 #[unsafe(no_mangle)]
@@ -537,12 +506,17 @@ pub unsafe extern "C" fn tiflash_start_expression_fragment(
             .map(|(pipe, spill)| unsafe { pipe.member(Some(spill)) })
             .collect::<Result<Vec<_>, Failure>>()?;
         let built = unsafe { slice(columns.built, columns.built_count) }?;
+        let build = match unsafe { (columns.join.as_ref(), columns.aggregate.as_ref()) } {
+            (join, None) => join.map(stream::Built::Join),
+            (None, Some(aggregate)) => Some(stream::Built::Aggregate(aggregate)),
+            _ => return Err(Failure::protocol("a TiFlash fragment that builds twice")),
+        };
         let fragment = stream::Fragment {
             members: &members,
             width: columns.input_width,
             exports: unsafe { slice(columns.exports, columns.export_count) }?,
             sources: unsafe { host_rows::Sources::new(columns.sources, columns.source_count) }?,
-            build: unsafe { columns.build.as_ref() }.map(|join| (join, built)),
+            build: build.map(|build| (build, built)),
         };
         let run = stream::Run::start_fragment(fragment, Some(barriers), lanes)?;
         *stages = run.most_stages();

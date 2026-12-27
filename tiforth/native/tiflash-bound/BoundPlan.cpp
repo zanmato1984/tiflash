@@ -514,6 +514,47 @@ private:
     Observation & observation;
 };
 
+// Give the source of `of` to the pipeline of `builder`, and each build side to
+// one that runs before it. Returns the join of each pipe that is one.
+std::vector<JoinRunPtr> breakAtJoins(
+    PipelineBuilder & builder,
+    Context & ctx,
+    PipelineExecutorContext & exec,
+    const String & req,
+    const Fragment & of,
+    const FragmentColumns & placed,
+    const std::shared_ptr<const HostSources> & host,
+    Observation & observation)
+{
+    std::vector<JoinRunPtr> runs(of.pipes.size());
+    for (size_t pipe = 0; pipe < runs.size(); ++pipe)
+    {
+        const auto & join = of.pipes[pipe].join;
+        if (!join)
+            continue;
+        const auto & stated = placed.pipes[pipe].join;
+        auto made = makeJoin(
+            *join,
+            *stated,
+            *host,
+            ctx.getSettingsRef().max_block_size,
+            joinSpill(ctx, exec, fmt::format("{}_{}", req, of.pipes[pipe].id), *join),
+            ctx.getDAGContext()->getJoinExecuteInfoMap().at(of.pipes[pipe].id).join_profile_info,
+            observation);
+        const auto * why = std::get_if<ProgramDecline>(&made);
+        RUNTIME_CHECK_MSG(!why, "TiForth no longer takes a planned join: {}", why->reason);
+        runs[pipe] = std::get<JoinRunPtr>(std::move(made));
+        auto build
+            = std::make_shared<PhysicalBuild>(of.pipes[pipe].id, req, join, stated, host, runs[pipe], observation);
+        auto before = builder.breakPipeline(build);
+        build->joins = breakAtJoins(before, ctx, exec, req, join->build, *stated->build, host, observation);
+        before.build();
+        builder.setHasPipelineBreakerWaitTime(true);
+    }
+    of.source()->buildPipeline(builder, ctx, exec);
+    return runs;
+}
+
 // A lane above the queue that spreads the rows of a fragment over the lanes. It
 // opens for the fragment's executors.
 class RestoredLane final
@@ -624,28 +665,8 @@ public:
         for (const auto & source : kept)
             sources->emplace_back(sample, results, source, read[source.leaf]);
         host = std::move(sources);
-        joins = breakAtJoins(builder, ctx, exec, fragment, *columns);
+        joins = breakAtJoins(builder, ctx, exec, req_id, fragment, *columns, host, observation);
         builder.addPlanNode(shared_from_this());
-    }
-
-    bool feedsAggregation() const
-    {
-        return !fragment.hasLimit() && !fragment.hasExpand() && !fragment.hasJoin() && !fragment.hasOrder()
-            && !fragment.hasWindow() && !split_oversized_input;
-    }
-    std::optional<ExpressionInput> fragmentInput(std::span<const size_t> slots) const
-    {
-        std::vector<Wanted> wanted;
-        wanted.reserve(slots.size());
-        for (const auto slot : slots)
-        {
-            if (results[slot].kind == ResultColumn::Kind::RowCount)
-                return {};
-            wanted.push_back({results[slot], {}});
-        }
-        auto placed = fragment.place(wanted, {});
-        auto pipes = fragmentPipes(fragment, *placed);
-        return ExpressionInput{fragment.source(), std::move(placed), std::move(pipes), fragment.executors()};
     }
 
     // Whether a queue spreads the rows over `lanes` lanes, because all come on one.
@@ -669,6 +690,10 @@ public:
 
     // Changes only before the node is finalized.
     Fragment fragment;
+
+    // Where the column `slot` of the sample block comes from.
+    const ResultColumn & origin(size_t slot) const { return results[slot]; }
+    bool splitsOversizedInput() const { return split_oversized_input; }
 
     // Where the columns of a node come from that has them all from `child`, and goes
     // on in the fragment of that one.
@@ -697,49 +722,6 @@ private:
             if (column.kind == ResultColumn::Kind::Host)
                 read[column.leaf].push_back(column.host);
         return read;
-    }
-    // Give the source of `of` to the pipeline of `builder`, and each build side to
-    // one that runs before it. Returns the join of each pipe that is one.
-    std::vector<JoinRunPtr> breakAtJoins(
-        PipelineBuilder & builder,
-        Context & ctx,
-        PipelineExecutorContext & exec,
-        const Fragment & of,
-        const FragmentColumns & placed) const
-    {
-        std::vector<JoinRunPtr> runs(of.pipes.size());
-        for (size_t pipe = 0; pipe < runs.size(); ++pipe)
-        {
-            const auto & join = of.pipes[pipe].join;
-            if (!join)
-                continue;
-            const auto & stated = placed.pipes[pipe].join;
-            auto made = makeJoin(
-                *join,
-                *stated,
-                *host,
-                ctx.getSettingsRef().max_block_size,
-                joinSpill(ctx, exec, fmt::format("{}_{}", req_id, of.pipes[pipe].id), *join),
-                ctx.getDAGContext()->getJoinExecuteInfoMap().at(of.pipes[pipe].id).join_profile_info,
-                observation);
-            const auto * why = std::get_if<ProgramDecline>(&made);
-            RUNTIME_CHECK_MSG(!why, "TiForth no longer takes a planned join: {}", why->reason);
-            runs[pipe] = std::get<JoinRunPtr>(std::move(made));
-            auto build = std::make_shared<PhysicalBuild>(
-                of.pipes[pipe].id,
-                req_id,
-                join,
-                stated,
-                host,
-                runs[pipe],
-                observation);
-            auto before = builder.breakPipeline(build);
-            build->joins = breakAtJoins(before, ctx, exec, join->build, *stated->build);
-            before.build();
-            builder.setHasPipelineBreakerWaitTime(true);
-        }
-        of.source()->buildPipeline(builder, ctx, exec);
-        return runs;
     }
     void buildPipelineExecGroupImpl(
         PipelineExecutorContext & exec,
@@ -1464,22 +1446,6 @@ FoldedRoutes foldedRoutes(const Context & ctx, const String & root_id)
     return found == routes.end() ? FoldedRoutes{} : found->second;
 }
 
-bool feedsAggregation(const PhysicalPlanNodePtr & child)
-{
-    const auto * bound = dynamic_cast<const PhysicalBound *>(child.get());
-    return bound && bound->feedsAggregation();
-}
-
-std::optional<ExpressionInput> expressionInput(const PhysicalPlanNodePtr & child, std::span<const size_t> slots)
-{ return dynamic_cast<const PhysicalBound &>(*child).fragmentInput(slots); }
-
-void recordSegmentCut(const Context & ctx, const String & root_id, const PhysicalPlanNodePtr & child)
-{
-    const auto * bound = dynamic_cast<const PhysicalBound *>(child.get());
-    if (bound && (bound->fragment.hasLimit() || bound->fragment.hasOrder() || bound->fragment.hasWindow()))
-        cutSegment(ctx, root_id);
-}
-
 String segmentCut(const Context & ctx, const String & root_id)
 {
     std::lock_guard lock(registration_mutex);
@@ -1497,20 +1463,6 @@ void recordExecutionFailure(const Context & ctx, const Failure & failure)
     const auto entry = registrations.find(&ctx);
     if (entry != registrations.end())
         entry->second.audit->recordFailure(failure);
-}
-
-void recordFoldedInput(const Context & ctx, const String & root_id, const FoldedRoutes & members)
-{
-    if (!routeReceipt(ctx))
-        return;
-    std::lock_guard lock(registration_mutex);
-    const auto registration = registrations.find(&ctx);
-    if (registration == registrations.end())
-        return;
-    auto & routes = registration->second.audit->folded_routes;
-    routes.erase(members.back().first);
-    auto & fragment = routes[root_id];
-    fragment.insert(fragment.begin(), members.begin(), members.end());
 }
 
 std::optional<RouteDecision> routeDecision(const Context & ctx, const String & id)
@@ -2187,5 +2139,93 @@ PhysicalPlanNodePtr planJoin(
     recordFolded(ctx, *audit, id + ":build", fragment.pipes.back().join->build.executors());
     auto results = fragment.columns;
     return planned(ctx, id, req, schema, Block(schema), std::move(results), std::move(fragment), *audit);
+}
+
+AggregateInput::AggregateInput(Fragment fragment_, FragmentColumnsPtr columns_, bool split_oversized_input_)
+    : fragment(std::move(fragment_))
+    , columns(std::move(columns_))
+    , split_oversized_input(split_oversized_input_)
+{}
+
+AggregateInput::AggregateInput(const PhysicalPlanNodePtr & child, const Names & names)
+    : AggregateInput(
+          Fragment(child),
+          [&] {
+              auto placed = std::make_shared<FragmentColumns>();
+              placed->input_names = names;
+              placed->exports.resize(names.size());
+              std::iota(placed->exports.begin(), placed->exports.end(), 0);
+              return placed;
+          }(),
+          /*split_oversized_input_=*/false)
+{}
+
+std::shared_ptr<AggregateInput> AggregateInput::fold(
+    const Context & ctx,
+    const String & id,
+    const PhysicalPlanNodePtr & child,
+    std::span<const size_t> slots,
+    std::span<const BoundFlashType> types,
+    const std::function<bool(const std::vector<BoundFlashResult> &)> & takes)
+{
+    const auto * bound = dynamic_cast<const PhysicalBound *>(child.get());
+    if (!bound)
+        return {};
+    // As for an input of a join.
+    if (bound->restores(ctx.getMaxStreams()))
+    {
+        cutSegment(ctx, id);
+        return {};
+    }
+    std::vector<Wanted> wanted;
+    std::vector<BoundFlashResult> below;
+    for (size_t i = 0; i < slots.size(); ++i)
+    {
+        const auto & column = bound->origin(slots[i]);
+        if (column.kind == ResultColumn::Kind::RowCount)
+            return {};
+        wanted.push_back({column, types[i]});
+        below.push_back(bound->fragment.result(column));
+    }
+    if (!takes(below))
+        return {};
+    if (auto * audit = activeAudit(ctx))
+        recordFolded(ctx, *audit, id, bound->fragment.executors());
+    return std::shared_ptr<AggregateInput>(
+        new AggregateInput(bound->fragment, bound->fragment.place(wanted, /*kept=*/{}), bound->splitsOversizedInput()));
+}
+
+void AggregateInput::buildPipeline(
+    PipelineBuilder & builder,
+    Context & ctx,
+    PipelineExecutorContext & exec,
+    const String & req)
+{
+    auto * audit = activeAudit(ctx);
+    RUNTIME_CHECK(audit);
+    // TiForth reads every column of the source that the aggregate wants.
+    const auto host = std::make_shared<const HostSources>();
+    joins = breakAtJoins(builder, ctx, exec, req, fragment, *columns, host, *audit);
+}
+
+void AggregateInput::install(
+    PipelineExecutorContext & exec,
+    PipelineExecGroupBuilder & group,
+    Context & ctx,
+    const String & req,
+    const String & executor_id,
+    const std::function<AggregateBuildPtr(size_t lanes)> & open)
+{
+    auto * audit = activeAudit(ctx);
+    RUNTIME_CHECK(audit);
+    installAggregate(
+        exec,
+        group,
+        ctx,
+        req,
+        executor_id,
+        {fragment, columns, std::make_shared<const HostSources>(), std::move(joins), split_oversized_input},
+        open,
+        *audit);
 }
 } // namespace DB::TiForthBound

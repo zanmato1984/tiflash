@@ -286,10 +286,12 @@ try
         expectSame(whole().project({col("s")}));
         expectSame(whole().project({plusInt(col(sum->getColumnName()), number(1)), col("s")}));
         expectSame(whole().aggregation({Count(col("s"))}, {}));
+        expectSame(whole().aggregation({Count(col("s")), Max(col(sum->getColumnName()))}, {col("l.a")}));
         if (returnsRight(kind.type))
         {
             expectSame(whole().filter(gt(col(difference->getColumnName()), number(4))));
             expectSame(whole().project({plusInt(col(difference->getColumnName()), col("l.a")), col("t")}));
+            expectSame(whole().aggregation({Count(col("l.a")), Max(col("t"))}, {col(difference->getColumnName())}));
         }
     }
 }
@@ -596,14 +598,17 @@ try
                                       table("r").filter(gt(col("c"), number(1))).project({col("a"), col("c")}),
                                       {JoinType::TypeInnerJoin, 1, false})
                                       .filter(lt(col("b"), col("c")))
+                                      .aggregation({Count(col("b"))}, {col("s")})
                                       .build(context));
-    const auto & filter = request->root_executor();
+    const auto & aggregate = request->root_executor();
+    const auto & filter = aggregate.aggregation().child();
     const auto & join = filter.selection().child();
     const auto & project = join.join().children(1);
     const auto on = runArm(request, true);
     expectTiForth(on);
     const std::map<String, String> folded{
-        {join.executor_id(), filter.executor_id()},
+        {filter.executor_id(), aggregate.executor_id()},
+        {join.executor_id(), aggregate.executor_id()},
         {project.executor_id(), join.executor_id()},
         {project.projection().child().executor_id(), join.executor_id()}};
     EXPECT_EQ(on.folded_into, folded);

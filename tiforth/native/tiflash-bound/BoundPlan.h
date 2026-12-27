@@ -338,23 +338,6 @@ struct ResultColumn
     size_t source = 0;
     bool operator==(const ResultColumn &) const = default;
 };
-struct ExpressionInput
-{
-    PhysicalPlanNodePtr source;
-    FragmentColumnsPtr columns;
-    std::vector<BoundFlashFragmentPipe> pipes; // point into `columns` and the fragment
-    FoldedRoutes members;
-};
-// Whether an aggregation can take `child`, a TiForth fragment, as its input.
-bool feedsAggregation(const PhysicalPlanNodePtr & child);
-// That input, exporting the columns `slots` of the child's sample block.
-std::optional<ExpressionInput> expressionInput(const PhysicalPlanNodePtr & child, std::span<const size_t> slots);
-// An aggregation ends the fragment below it at a LIMIT, an order or a window: its
-// build tasks would reach the LIMIT in no order, and the LIMIT ends their input
-// early. An order hands on its rows only after their input has ended, and a window
-// takes them in that order.
-void recordSegmentCut(const Context &, const String & root_id, const PhysicalPlanNodePtr & child);
 String segmentCut(const Context &, const String & root_id);
 void recordExecutionFailure(const Context &, const Failure &);
-void recordFoldedInput(const Context &, const String & root_id, const FoldedRoutes &);
 } // namespace DB::TiForthBound

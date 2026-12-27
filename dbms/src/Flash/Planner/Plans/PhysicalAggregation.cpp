@@ -457,8 +457,10 @@ void PhysicalAggregation::buildPipeline(
         // Break the pipeline for agg_build.
         auto agg_build_builder = builder.breakPipeline(agg_build);
         // agg_build pipeline.
-        auto source = TiForthCount::fragmentSource(tiforth_plan.get());
-        (source ? source : child)->buildPipeline(agg_build_builder, context, exec_context);
+        if (tiforth_plan)
+            TiForthCount::buildInput(*tiforth_plan, agg_build_builder, context, exec_context, req_id);
+        else
+            child->buildPipeline(agg_build_builder, context, exec_context);
         agg_build_builder.build();
         // agg_convergent pipeline.
         auto agg_convergent = std::make_shared<PhysicalAggregationConvergent>(
