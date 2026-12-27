@@ -1,0 +1,166 @@
+--- a/ConcurrentTrace.cpp
++++ b/ConcurrentTrace.cpp
+@@ -2,9 +2,11 @@
+ #include <Interpreters/Context.h>
+
+ #include <sstream>
++#include <unordered_map>
+
+ #include "../tiflash/FixtureBlocks.h"
+ #include "State.h"
++#include "ConcurrentLocate.h"
+
+ namespace DB::TiForthProjectionPipeline
+ {
+@@ -13,6 +15,26 @@
+ std::mutex registry;
+ Run * active = nullptr;
+ std::atomic_bool tracing{false};
++struct Entry
++{
++    Run * run;
++    LocateQueryControl * control;
++    std::function<void()> bound;
++};
++std::unordered_map<const Context *, Entry> queries;
++std::unordered_map<const PipelineExecutorContext *, Run *> executors;
++
++Run * forContext(const Context & ctx)
++{
++    const auto it = queries.find(&ctx);
++    return it == queries.end() ? active : it->second.run;
++}
++
++Run * forExecutor(const PipelineExecutorContext & exec)
++{
++    const auto it = executors.find(&exec);
++    return it == executors.end() ? active : it->second;
++}
+
+ Poco::Dynamic::Var defaultValue(const Field & field)
+ {
+@@ -24,10 +46,35 @@
+ }
+ } // namespace
+
++ConcurrentLocateRegistration::ConcurrentLocateRegistration(
++    Run & r, LocateQueryControl & control, std::function<void()> bound)
++    : run(r)
++{
++    std::lock_guard lock(registry);
++    require(!active && queries.emplace(&r.context, Entry{&r, &control, std::move(bound)}).second, "duplicate query observation");
++    tracing.store(true);
++}
++
++ConcurrentLocateRegistration::~ConcurrentLocateRegistration()
++{
++    std::lock_guard lock(registry);
++    if (run.exec)
++        executors.erase(run.exec);
++    queries.erase(&run.context);
++    tracing.store(!queries.empty());
++}
++
++LocateQueryControl * locateObserverFor(const Run & run)
++{
++    // The experimental adapter constructs its literal inside buildProjection's registry lock.
++    const auto owner = queries.find(&run.context);
++    return owner == queries.end() ? locateQueryObservation() : owner->second.control;
++}
++
+ Registration::Registration(Run & run)
+ {
+     std::lock_guard lock(registry);
+-    require(!active, "overlapping requests in the single-query harness");
++    require(!active && queries.empty(), "overlapping requests in the single-query harness");
+     active = &run;
+     tracing.store(run.tracing);
+ }
+@@ -66,17 +113,34 @@
+ void recordRoot(const Context & ctx, const PhysicalPlanNode * child, const ExpressionActionsPtr & actions)
+ {
+     std::lock_guard lock(registry);
+-    if (active && &active->context == &ctx)
+-    {
+-        active->root_child = child;
+-        active->root_actions = actions;
++    auto * current = forContext(ctx);
++    if (current && &current->context == &ctx)
++    {
++        current->root_child = child;
++        current->root_actions = actions;
+     }
+ }
+
+ bool consumedRoot(const Context & ctx, const ExpressionActionsPtr & actions)
+ {
+-    std::lock_guard lock(registry);
+-    return active && &active->context == &ctx && active->fused && active->root_actions == actions;
++    std::function<void()> bound;
++    bool fused = false;
++    {
++        std::lock_guard lock(registry);
++        auto * current = forContext(ctx);
++        if (current && &current->context == &ctx && current->root_actions == actions)
++        {
++            fused = current->fused;
++            const auto it = queries.find(&ctx);
++            if (it != queries.end())
++                bound = std::move(it->second.bound);
++        }
++    }
++    // The child projection has installed its real native or TiForth transform.
++    // Each query may now wait for its siblings without holding the tracing mutex.
++    if (bound)
++        bound();
++    return fused;
+ }
+
+ bool buildProjection(
+@@ -88,11 +152,15 @@
+     const ExpressionActionsPtr & actions)
+ {
+     std::lock_guard lock(registry);
+-    if (!active || &active->context != &ctx || active->root_child != node)
++    auto * current = forContext(ctx);
++    if (!current || &current->context != &ctx || current->root_child != node)
+         return false;
+-    auto & run = *active;
++    auto & run = *current;
+     require(!run.exec, "duplicate projection binding");
+     run.exec = &exec;
++    const auto owner = queries.find(&ctx);
++    if (owner != queries.end())
++        require(executors.emplace(&exec, &run).second, "duplicate live PipelineExecutorContext");
+     if (run.observe_source)
+         for (size_t task = 0; task < group.concurrency(); ++task)
+             run.observe_source(task, *group.getCurBuilder(task).source_op);
+@@ -116,9 +184,10 @@
+     if (!tracing.load(std::memory_order_relaxed))
+         return;
+     std::lock_guard lock(registry);
+-    if (!active || active->exec != &exec || !active->tracing)
++    auto * current = forExecutor(exec);
++    if (!current || current->exec != &exec || !current->tracing)
+         return;
+-    auto & run = *active;
++    auto & run = *current;
+     const String operation(action);
+     if (operation == "read")
+     {
+--- a/ConcurrentLocateTransform.cpp
++++ b/ConcurrentLocateTransform.cpp
+@@ -1,3 +1,4 @@
++#include "ConcurrentLocate.h"
+ #include <Columns/ColumnConst.h>
+ #include <Columns/ColumnString.h>
+ #include <Flash/Coprocessor/DAGCodec.h>
+@@ -443,7 +444,7 @@
+         , run(run_)
+         , slot(plan.slot)
+         , result(std::move(plan.result))
+-        , observation(query_control.load())
++        , observation(locateObserverFor(run_))
+         , account(
+               std::make_shared<LocateAccount>(LocateAccount{context.getMemoryTracker(), observation, run.audit, {}}))
+     {
