@@ -34,10 +34,8 @@
 #include <common/DateLUT.h>
 #include <common/logger_useful.h>
 
-#ifdef TIFORTH_SERVER_ADAPTER
 #include <Flash/Planner/Plans/PhysicalMockTableScan.h>
 #include <Flash/Planner/Plans/PhysicalTableScan.h>
-#endif
 
 #include <array>
 #include <bit>
@@ -79,58 +77,11 @@ struct RegistrationInfo
 {
     Observation * audit;
     bool enabled;
-    std::optional<FullReadWarnings> full_read;
 };
 std::map<const Context *, RegistrationInfo> registrations;
 std::atomic<ReceiptProbe *> receipt_probe{nullptr};
 
 using Expressions = google::protobuf::RepeatedPtrField<tipb::Expr>;
-bool hasLogicalGuard(const tipb::Expr & node)
-{
-    if (node.tp() == tipb::ScalarFunc && (node.sig() == tipb::LogicalAnd || node.sig() == tipb::LogicalOr))
-        return true;
-    return std::any_of(node.children().begin(), node.children().end(), hasLogicalGuard);
-}
-
-// Restrict the proof to a whole single-source read. Other native operators
-// may issue conditions or bound demand even when the root is a Projection.
-bool isFullScanChain(const tipb::DAGRequest & request, Int64 table_id)
-{
-    const tipb::Executor * scan;
-    const tipb::Projection * project;
-    const tipb::Selection * select;
-    if (request.has_root_executor() && !request.executors_size())
-    {
-        const auto & root = request.root_executor();
-        if (!root.has_projection() || !root.projection().has_child())
-            return false;
-        project = &root.projection();
-        const auto & filter = project->child();
-        if (!filter.has_selection() || !filter.selection().has_child())
-            return false;
-        select = &filter.selection();
-        scan = &select->child();
-    }
-    else if (!request.has_root_executor() && request.executors_size() == 3)
-    {
-        if (!request.executors(2).has_projection() || request.executors(2).projection().has_child()
-            || !request.executors(1).has_selection() || request.executors(1).selection().has_child())
-            return false;
-        project = &request.executors(2).projection();
-        select = &request.executors(1).selection();
-        scan = &request.executors(0);
-    }
-    else
-        return false;
-    if (!scan->has_tbl_scan() || select->conditions_size() != 1 || select->rpn_conditions_size()
-        || project->rpn_exprs_size() || hasLogicalGuard(select->conditions(0))
-        || std::any_of(project->exprs().begin(), project->exprs().end(), hasLogicalGuard))
-        return false;
-    const auto & table = scan->tbl_scan();
-    return table.table_id() == table_id && !table.pushed_down_filter_conditions_size() && !table.runtime_filter_list_size()
-        && !table.has_deprecated_ann_query() && !table.used_columnar_indexes_size();
-}
-
 BoundFlashType describe(const tipb::FieldType & f)
 { return {f.tp(), static_cast<int32_t>(f.flag()), f.has_flen() ? f.flen() : -1, f.decimal(), f.collate(), f.array()}; }
 
@@ -479,12 +430,10 @@ std::optional<JoinSpill> joinSpill(
 {
     const auto & settings = ctx.getSettingsRef();
     size_t target = settings.max_bytes_before_external_join;
-#ifdef TIFORTH_SERVER_ADAPTER
     // As in a native join, the memory limit of the query replaces the setting. The
     // rest of what TiFlash leaves to the query is for the hash table.
     if (auto & dag = *ctx.getDAGContext(); dag.isInAutoSpillMode())
         target = std::max<Int64>(1, dag.getAutoSpillTrigger()->targetMemory());
-#endif
     // Without a key all rows are in one partition, which has to fit in memory.
     if (!target || join.keys.empty())
         return {};
@@ -607,58 +556,6 @@ public:
     PhysicalPlanNodePtr children(size_t i) const override { return fragment.source(i); }
     size_t childrenSize() const override { return fragment.leaves(); }
 
-    void allowFullReadWarnings(DAGContext & dag, const FullReadWarnings & full_read, const PhysicalPlanNodePtr & child)
-    {
-        if (tp() != PlanType::Projection || !dag.isCop())
-            return;
-        // Each column has its own Arrow Binary offset buffer. Adding a new
-        // input batch must neither overflow its signed offsets nor overflow
-        // the allocation of one offset per row plus the trailing offset.
-        if (full_read.max_binary_column_bytes > static_cast<size_t>(std::numeric_limits<int32_t>::max())
-            || full_read.max_rows >= std::numeric_limits<size_t>::max() / sizeof(int32_t))
-            return;
-        auto * selection = dynamic_cast<PhysicalBound *>(child.get());
-        if (!selection || selection->tp() != PlanType::Filter)
-            return;
-        const auto scan_type = selection->fragment.source()->tp();
-        if (scan_type != PlanType::TableScan && scan_type != PlanType::MockTableScan)
-            return;
-        const auto & request = *dag.dag_request;
-        const auto flags = request.flags();
-        constexpr auto write_flags = TiDBSQLFlags::IN_INSERT_STMT | TiDBSQLFlags::IN_UPDATE_OR_DELETE_STMT
-            | TiDBSQLFlags::IN_LOAD_DATA_STMT;
-        if (!(flags & TiDBSQLFlags::IN_SELECT_STMT) || (flags & write_flags)
-            || !isFullScanChain(request, full_read.table_id))
-            return;
-        // The pinned host collector caps details even when the wire omits its
-        // own limit. Respect an advertised limit as well, including zero.
-        auto cap = std::min<UInt64>(getMaxErrorCount(request), full_read.remaining_warning_slots);
-        if (request.has_max_warning_count())
-            cap = std::min<UInt64>(cap, request.max_warning_count());
-        // This scope owns all warning publishers and starts with a fresh ledger.
-        if (dag.getWarningCount() || !cap)
-            return;
-        auto & projection = fragment.pipes.back();
-        // The Filter is a pipe of this fragment, unless it runs on its own.
-        auto & filter = fragment.pipes.size() > 1 ? fragment.pipes[fragment.pipes.size() - 2]
-                                                  : selection->fragment.pipes.back();
-        size_t filter_warnings, projection_warnings;
-        if (!tiflash_plan_warning_bound(filter.plan.get(), &filter_warnings)
-            || !tiflash_plan_warning_bound(projection.plan.get(), &projection_warnings)
-            || !(filter_warnings || projection_warnings) || !full_read.max_rows)
-            return;
-        // Selection cannot enlarge the source. Reserve both allowances before
-        // either worker opens, using the whole input bound for each stage.
-        const auto per_row = cap / full_read.max_rows;
-        if (filter_warnings > per_row || projection_warnings > per_row - filter_warnings)
-            return;
-        const auto allow = [&](Fragment::Pipe & pipe, size_t warnings) {
-            pipe.warning_budget = BoundFlashWarningBudget{warnings * full_read.max_rows, full_read.max_rows};
-            observation.warning_budgets[pipe.id] = *pipe.warning_budget;
-        };
-        allow(projection, projection_warnings);
-        allow(filter, filter_warnings);
-    }
     void guardOversizedInputs()
     {
         // A warning-only parent used to make every bound filter yield rows.
@@ -744,10 +641,8 @@ public:
     // Where the columns of a node come from that has them all from `child`.
     static std::vector<ResultColumn> resultsOf(const PhysicalPlanNodePtr & child)
     {
-#ifdef TIFORTH_SERVER_ADAPTER
         if (const auto * bound = dynamic_cast<const PhysicalBound *>(child.get()))
             return bound->results;
-#endif
         std::vector<ResultColumn> all;
         for (const auto & column : child->getSampleBlock())
             all.push_back({.kind = ResultColumn::Kind::Host, .host = column.name});
@@ -839,10 +734,8 @@ private:
 // The fragment below a node over `child`.
 Fragment fragmentBelow(const PhysicalPlanNodePtr & child)
 {
-#ifdef TIFORTH_SERVER_ADAPTER
     if (const auto * bound = dynamic_cast<const PhysicalBound *>(child.get()))
         return bound->fragment;
-#endif
     return Fragment(child);
 }
 
@@ -867,12 +760,10 @@ void recordFolded(
     [[maybe_unused]] const String & id,
     [[maybe_unused]] FoldedRoutes executors)
 {
-#ifdef TIFORTH_SERVER_ADAPTER
     if (!routeReceipt(ctx) || executors.empty())
         return;
     observation.folded_routes.erase(executors.back().first);
     observation.folded_routes[id] = std::move(executors);
-#endif
 }
 
 // The node `id` whose own pipe is the last of `fragment`.
@@ -906,19 +797,16 @@ PhysicalPlanNodePtr plan(
     const String & id,
     const String & req,
     const Expressions & roots,
-    const String & wire,
     const PhysicalPlanNodePtr & child,
     bool filter)
 {
     Observation * audit;
-    std::optional<FullReadWarnings> full_read;
     {
         std::lock_guard lock(registration_mutex);
         auto it = registrations.find(&ctx);
         if (it == registrations.end() || !it->second.enabled)
             return {};
         audit = it->second.audit;
-        full_read = it->second.full_read;
     }
     const auto operation = fmt::format("{} {}", filter ? "Filter" : "Projection", id);
     const auto & dag = ctx.getDAGContext()->dag_request;
@@ -954,8 +842,6 @@ PhysicalPlanNodePtr plan(
     }
     auto reads = requireReads(operation, child_schema, std::move(source), *computed);
     audit->recordStage(id, {.submissions = 1});
-    ++audit->submissions;
-    audit->plans.push_back(wire);
     // A Projection result's native type, taken from its tipb declaration.
     std::vector<DataTypePtr> result_types;
     if (!filter)
@@ -1041,8 +927,6 @@ PhysicalPlanNodePtr plan(
          .outputs = std::move(outputs)});
     auto results = filter ? PhysicalBound::resultsOf(child) : namedResults(schema, result, fragment.columns);
     auto physical = planned(ctx, id, req, schema, std::move(result), std::move(results), std::move(fragment), *audit);
-    if (full_read)
-        physical->allowFullReadWarnings(*ctx.getDAGContext(), *full_read, child);
     // Each operator evaluates a whole input block. A row's error fails its
     // block before any of its rows reach the parent, as natively and as a
     // TiDB chunk does; the client sees a prefix of the reference rows.
@@ -1232,14 +1116,13 @@ std::variant<PlanPtr, ProgramDecline> bindProgram(
     return PlanPtr(handle, tiflash_drop_plan);
 }
 
-Registration::Registration(
-    const Context & ctx, Observation & observation, bool on, std::optional<FullReadWarnings> full_read)
+Registration::Registration(const Context & ctx, Observation & observation, bool on)
     : query(&ctx)
 {
     {
         std::lock_guard lock(registration_mutex);
-        TiForthBlocks::require(
-            registrations.emplace(&ctx, RegistrationInfo{&observation, on, full_read}).second,
+        require(
+            registrations.emplace(&ctx, RegistrationInfo{&observation, on}).second,
             "duplicate bound registration");
     }
     if (auto * probe = receipt_probe.load())
@@ -1252,13 +1135,8 @@ Registration::~Registration()
 }
 bool registered(const Context & ctx)
 {
-#ifdef TIFORTH_SERVER_ADAPTER
     const auto * dag = ctx.getDAGContext();
     return dag && dag->tiforth.registered();
-#else
-    static_cast<void>(ctx);
-    return true;
-#endif
 }
 String routeStatement(const Context & ctx)
 {
@@ -1272,13 +1150,8 @@ String routeStatement(const Context & ctx)
 }
 bool routeReceipt(const Context & ctx)
 {
-#ifdef TIFORTH_SERVER_ADAPTER
     const auto * dag = ctx.getDAGContext();
     return dag && dag->tiforth.route_receipt;
-#else
-    static_cast<void>(ctx);
-    return true;
-#endif
 }
 void installReceiptProbe(ReceiptProbe * probe)
 {
@@ -1443,31 +1316,13 @@ BoundaryLane::~BoundaryLane()
     {}
 }
 // Boundary records (plan #190 section 10) cost clock reads and allocation
-// accounting, so a timing run must not carry them. The server follows the
-// route receipt; fixture builds, whose route receipt is always on, meter only
-// with TIFORTH_BOUNDARY_RECEIPT=on so timing and receipt runs stay separate.
-namespace
-{
-bool boundaryReceipt(const Context & ctx)
-{
-#ifdef TIFORTH_SERVER_ADAPTER
-    return routeReceipt(ctx);
-#else
-    static_cast<void>(ctx);
-    static const bool on = [] {
-        const char * value = std::getenv("TIFORTH_BOUNDARY_RECEIPT");
-        return value && std::string_view(value) == "on";
-    }();
-    return on;
-#endif
-}
-} // namespace
+// accounting, so a timing run must not carry them.
 std::shared_ptr<FragmentBoundaryReceipt> fragmentBoundaryReceipt(
     const Context & ctx,
     const String & plan_id,
     const String & request_id)
 {
-    if (!boundaryReceipt(ctx))
+    if (!routeReceipt(ctx))
         return {};
     const auto stmt = ctx.getDAGContext() ? routeStatement(ctx) : ctx.getCurrentQueryId();
     return std::make_shared<FragmentBoundaryReceipt>(stmt, plan_id, Logger::get(request_id));
@@ -1479,7 +1334,7 @@ BoundaryLanePtr boundaryLane(
     size_t lane,
     const LoggerPtr & log)
 {
-    return boundaryReceipt(ctx) ? std::make_unique<BoundaryLane>(ctx, plan_id, op, lane, log) : nullptr;
+    return routeReceipt(ctx) ? std::make_unique<BoundaryLane>(ctx, plan_id, op, lane, log) : nullptr;
 }
 bool enabled(const Context & ctx)
 {
@@ -1581,15 +1436,6 @@ std::optional<RouteDecision> routeDecision(const Context & ctx, const String & i
             ? String{}
             : declineCause(recorded.decline_source, recorded.catalog_decline)};
 }
-void declineStage(const Context & ctx, const String & id, const String & source, const String & text, const char * inventory)
-{
-    if (!registered(ctx))
-        return;
-    std::lock_guard lock(registration_mutex);
-    if (const auto it = registrations.find(&ctx); it != registrations.end())
-        it->second.audit->recordStage(
-            id, {.submissions = 1, .catalog_decline = text, .decline_source = source, .native_reason = inventory});
-}
 String declineCause(const String & source, const String & text)
 {
     if (source == "unknown_scalar" || source == "unknown_expr_type")
@@ -1607,10 +1453,7 @@ void nativeCompute(const Context & ctx, const String & id)
         return;
     std::lock_guard lock(registration_mutex);
     if (const auto it = registrations.find(&ctx); it != registrations.end())
-    {
         it->second.audit->recordStage(id, {.native = 1});
-        ++it->second.audit->native_calls;
-    }
 }
 BoundFlashMessage Failure::receiver()
 {
@@ -1634,15 +1477,14 @@ PhysicalPlanNodePtr planProjection(
     const String & req,
     const tipb::Projection & p,
     const PhysicalPlanNodePtr & child)
-{ return registered(ctx) ? plan(ctx, id, req, p.exprs(), p.SerializeAsString(), child, false) : nullptr; }
+{ return registered(ctx) ? plan(ctx, id, req, p.exprs(), child, false) : nullptr; }
 PhysicalPlanNodePtr planFilter(
     const Context & ctx,
     const String & id,
     const String & req,
     const tipb::Selection & p,
     const PhysicalPlanNodePtr & child)
-{ return registered(ctx) ? plan(ctx, id, req, p.conditions(), p.SerializeAsString(), child, true) : nullptr; }
-#ifdef TIFORTH_SERVER_ADAPTER
+{ return registered(ctx) ? plan(ctx, id, req, p.conditions(), child, true) : nullptr; }
 PhysicalPlanNodePtr planScanFilter(
     const Context & ctx,
     const String & id,
@@ -1662,7 +1504,6 @@ PhysicalPlanNodePtr planScanFilter(
         dynamic_cast<PhysicalMockTableScan &>(*scan).runFilterAbove();
     return filter;
 }
-#endif
 namespace
 {
 // The audit of a query whose executors TiForth runs, or null.

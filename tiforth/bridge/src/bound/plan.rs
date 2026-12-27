@@ -24,7 +24,7 @@ use tiforth_host_binding::{
 use tiforth_operator::{TiForthTypes, projection::Projection, selection::SelectionPlan};
 use tiforth_types::{
     DecimalIntermediate, DecimalIntermediateLayout, LogicalField, LogicalSchema, PhysicalLayout,
-    SqlKind, SqlType, statement::KnownSourceFlags,
+    SqlKind, SqlType,
 };
 
 /// `BoundFlashField`: a node's tipb `FieldType` on the bound path. It adds
@@ -166,7 +166,6 @@ fn host_binding() -> &'static HostBinding {
 
 pub struct Plan {
     pub outputs: Vec<(String, BoundExpression)>,
-    pub flags: KnownSourceFlags,
     /// The host's NOT NULL declaration of each Projection output. The
     /// host-receipt check applies it to every emitted block, see
     /// docs/requirements.md#declared-not-null-at-host-receipt.
@@ -483,11 +482,9 @@ pub unsafe fn bind_over(
     } else {
         None
     };
-    let flags = settings.flags;
     let prepared = stream::prepare(schema, selection, settings)?;
     Ok(Plan {
         outputs,
-        flags,
         output_nullable,
         prepared,
     })

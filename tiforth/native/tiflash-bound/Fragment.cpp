@@ -614,7 +614,6 @@ std::vector<BoundFlashFragmentPipe> fragmentPipes(const Fragment & fragment, con
                 = {count, slots.levels.data(), slots.levels.size() / count, slots.absent.data(), slots.sources};
         pipes.push_back({
             .plan = pipe.plan.get(),
-            .warning_budget = pipe.warning_budget ? &*pipe.warning_budget : nullptr,
             .input_slots = slots.reads.data(),
             .input_count = slots.reads.size(),
             .carried_slots = slots.carried.data(),

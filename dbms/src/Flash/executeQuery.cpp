@@ -171,12 +171,10 @@ std::optional<QueryExecutorPtr> executeAsPipeline(Context & context, bool intern
     {
         TiForthQuery(Context & ctx, bool enabled)
             : expressions(ctx, observation, enabled)
-            , aggregates(ctx, enabled)
         {}
 
         TiForthBound::Observation observation;
         TiForthBound::Registration expressions;
-        TiForthBound::AggregateRegistration aggregates;
     };
     struct RegisteredPipelineExecutor final : private TiForthQuery, public PipelineExecutor
     {

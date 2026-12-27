@@ -245,19 +245,6 @@ pub unsafe extern "C" fn tiflash_bind_plan(
 pub extern "C" fn tiflash_plan_may_report(plan: &plan::Plan) -> bool {
     plan.outputs.iter().any(|(_, expr)| expr.may_report())
 }
-/// `out` is a writable slot supplied by the native planner.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn tiflash_plan_warning_bound(plan: &plan::Plan, out: &mut usize) -> bool {
-    let per_row = plan.outputs.iter().try_fold(0usize, |total, (_, expr)| {
-        total.checked_add(expr.warning_bound_per_row(plan.flags)?)
-    });
-    if let Some(per_row) = per_row {
-        *out = per_row;
-        true
-    } else {
-        false
-    }
-}
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn tiflash_drop_plan(p: *mut plan::Plan) {
     if !p.is_null() {
@@ -265,14 +252,8 @@ pub unsafe extern "C" fn tiflash_drop_plan(p: *mut plan::Plan) {
     }
 }
 #[repr(C)]
-pub struct WarningBudget {
-    slots: usize,
-    max_rows: usize,
-}
-#[repr(C)]
 pub struct FragmentPipe {
     plan: *const plan::Plan,
-    warning_budget: *const WarningBudget,
     /// The page columns the plan reads, in its slot order.
     input_slots: *const usize,
     input_count: usize,
@@ -322,15 +303,8 @@ impl FragmentPipe {
     unsafe fn planned(&self) -> Result<stream::PlannedPipe<'_>, Failure> {
         let plan = unsafe { self.plan.as_ref() }
             .ok_or_else(|| Failure::protocol("missing TiFlash expression pipe plan"))?;
-        let budget = unsafe { self.warning_budget.as_ref() }.map(|budget| {
-            tiforth_expression::ReadOnlyWarningBudget::Remaining {
-                slots: budget.slots,
-                max_rows: budget.max_rows,
-            }
-        });
         Ok(stream::PlannedPipe {
             plan,
-            budget,
             inputs: unsafe { slice(self.input_slots, self.input_count) }?,
             carried: unsafe { slice(self.carried_slots, self.carried_count) }?,
             flags: self.flags,

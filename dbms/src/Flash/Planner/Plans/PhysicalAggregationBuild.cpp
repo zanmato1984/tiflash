@@ -14,7 +14,6 @@
 
 #include <Common/FailPoint.h>
 #include <Flash/Coprocessor/AggregationInterpreterHelper.h>
-#include <Flash/Coprocessor/DAGContext.h>
 #include <Flash/Coprocessor/InterpreterUtils.h>
 #include <Flash/Executor/PipelineExecutorContext.h>
 #include <Flash/Pipeline/Schedule/Events/Impls/AggregateFinalConvertEvent.h>
@@ -43,31 +42,25 @@ void PhysicalAggregationBuild::buildPipelineExecGroupImpl(
     // So only non fine grained shuffle is considered here.
     RUNTIME_CHECK(!fine_grained_shuffle.enabled());
 
-    Block before_agg_header;
-    if (const auto * dag = context.getDAGContext(); dag && dag->tiforth.enabled)
+    if (tiforth_plan)
     {
-        aggregate_context->tiforth_bound = TiForthCount::bindBuild(
+        aggregate_context->tiforth = TiForthCount::bindBuild(
             context,
             exec_context,
             group_builder,
             log,
             executor_id,
-            aggregate_context.get(),
             before_agg_actions,
-            before_agg_header,
             aggregation_keys,
-            aggregate_descriptions,
-            tiforth_plan.get());
-        if (aggregate_context->tiforth_bound)
-            return;
+            tiforth_plan);
+        return;
     }
-    else
-    {
-        executeExpression(exec_context, group_builder, before_agg_actions, log);
-        before_agg_header = group_builder.getCurrentHeader();
-        AggregationInterpreterHelper::fillArgColumnNumbers(aggregate_descriptions, before_agg_header);
-    }
+
+    executeExpression(exec_context, group_builder, before_agg_actions, log);
+
+    Block before_agg_header = group_builder.getCurrentHeader();
     size_t concurrency = group_builder.concurrency();
+    AggregationInterpreterHelper::fillArgColumnNumbers(aggregate_descriptions, before_agg_header);
     SpillConfig spill_config(
         context.getTemporaryPath(),
         log->identifier(),
@@ -112,8 +105,11 @@ EventPtr PhysicalAggregationBuild::doSinkComplete(PipelineExecutorContext & exec
 
     SCOPE_EXIT({ aggregate_context.reset(); });
 
-    if (aggregate_context->tiforth_bound && TiForthCount::finishBuild(exec_context, aggregate_context.get()))
+    if (aggregate_context->tiforth)
+    {
+        TiForthCount::finishBuild(exec_context, *aggregate_context->tiforth);
         return nullptr;
+    }
 
     aggregate_context->getAggSpillContext()->finishSpillableStage();
     bool need_final_spill = aggregate_context->hasSpilledData();

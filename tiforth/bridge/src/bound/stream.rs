@@ -28,7 +28,6 @@ use std::{
     },
     time::Instant,
 };
-use tiforth_expression::ReadOnlyWarningBudget;
 use tiforth_functions::{
     diagnostic,
     scalar::{ConditionLevel, KernelError},
@@ -843,7 +842,6 @@ const _: fn() = || {
 #[derive(Clone, Copy)]
 pub(super) struct PlannedPipe<'a> {
     pub plan: &'a Plan,
-    pub budget: Option<ReadOnlyWarningBudget>,
     /// The page columns the program reads, in its slot order.
     pub inputs: &'a [usize],
     /// The page columns a Projection keeps, ahead of its results.
@@ -864,7 +862,6 @@ impl<'a> PlannedPipe<'a> {
     pub(super) fn new(plan: &'a Plan, inputs: &'a [usize], carried: &'a [usize]) -> Self {
         Self {
             plan,
-            budget: None,
             inputs,
             carried,
             flags: false,
@@ -1029,12 +1026,9 @@ where
                     return Err(Failure::protocol("a join ahead of a TiFlash aggregation"));
                 }
             };
-            let mut config = ExpressionConfig::default()
+            let config = ExpressionConfig::default()
                 .context(planned.plan.prepared.statement.clone())
                 .diagnostics(move |_, level, condition| report(level, condition));
-            if let Some(budget) = planned.budget {
-                config = config.warning_budget(budget);
-            }
             let inner = expression_pipe(planned, width, memory.clone(), config, lanes)?;
             width = planned.width_after(width)?;
             Ok(Arc::new(PrefixPipe {
@@ -1081,13 +1075,7 @@ impl Run {
                 Member::Expression(planned) => {
                     let width = page.len();
                     page = planned.fields_after(&page)?;
-                    let mut config = lane_config(&planned.plan.prepared.statement);
-                    // Each budget belongs to the statement's evaluation of this
-                    // operator. The budgets and bound programs are shared by
-                    // lanes.
-                    if let Some(budget) = planned.budget {
-                        config = config.warning_budget(budget);
-                    }
+                    let config = lane_config(&planned.plan.prepared.statement);
                     let lanes = host_lanes.len();
                     let pipe = expression_pipe(planned, width, memory.clone(), config, lanes)?;
                     lane_memory.check_protocol()?;

@@ -1,6 +1,5 @@
 #pragma once
 
-#include "../projection/tiflash/ProjectionBridge.h"
 #include "../tiflash-spill/SpillBridge.h"
 #include "../tiflash/Barriers.h"
 
@@ -8,6 +7,15 @@
 #include <limits>
 
 extern "C" {
+// Memory of the host's query. The account passes to the bridge, also when the
+// call fails. `alloc` returns 0, 1 for a quota refusal or 2 for another failure.
+struct FlashMemory
+{
+    void * account;
+    int (*alloc)(void *, size_t size, size_t align, size_t charge, void **);
+    void (*free)(void *, void *, size_t size, size_t charge);
+    void (*drop)(void *);
+};
 // The TiFlash physical planner supplies the resolved tipb FieldType and
 // postorder expression tree. Charsets and all temporary slices are borrowed
 // only while binding. Column references are physical input offsets.
@@ -96,7 +104,6 @@ BoundFlashPlan * tiflash_bind_plan(
     BoundFlashDagSettings,
     BoundFlashMessage);
 bool tiflash_plan_may_report(const BoundFlashPlan *);
-bool tiflash_plan_warning_bound(const BoundFlashPlan *, size_t * warnings_per_row);
 void tiflash_drop_plan(BoundFlashPlan *);
 // The native carrier of an integer column. TiFlash stores every TiDB integer
 // at its declared width (TiDBTypes.h), and the bridge borrows that
@@ -268,10 +275,6 @@ struct BoundFlashSink
     void (*pipe)(void *, BoundFlashPipeCall);
     void (*condition)(void *, bool warning, uint16_t code, const char * state, const char * message, size_t bytes);
 };
-struct BoundFlashWarningBudget
-{
-    size_t slots, max_rows;
-};
 struct BoundFlashLane
 {
     FlashMemory memory;
@@ -301,7 +304,6 @@ struct BoundFlashJoinRun;
 struct BoundFlashFragmentPipe
 {
     const BoundFlashPlan * plan;
-    const BoundFlashWarningBudget * warning_budget;
     // The page columns the plan reads, in its slot order.
     const size_t * input_slots;
     size_t input_count;

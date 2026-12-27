@@ -152,7 +152,7 @@ fn page_batch(fragment: &ParallelFragment, rows: &[Row]) -> Batch {
     ];
     let columns = columns.map(|column| Arc::new(column) as _).to_vec();
     Batch::all(Arc::new(
-        RecordBatch::try_new(fragment.input_schema(), columns).unwrap(),
+        RecordBatch::try_new(fragment.input().schema.clone(), columns).unwrap(),
     ))
 }
 
@@ -169,14 +169,7 @@ fn build(fragment: &ParallelFragment, lane: usize, pages: &[Vec<Row>]) -> Result
 /// The rows of one output lane, and how many pages they came in.
 fn read(fragment: &ParallelFragment, lane: usize, totals: &mut Totals) -> Result<usize, Error> {
     for pages in 0.. {
-        let mut page = Page {
-            columns: std::ptr::null(),
-            width: 0,
-            rows: 0,
-            handle: std::ptr::null_mut(),
-            eof_after: false,
-            boundary: std::ptr::null_mut(),
-        };
+        let mut page = Page::empty();
         let status = fragment.read(lane, &mut page);
         let status = settle(fragment, lane, status, &mut || {
             fragment.read(lane, &mut page)

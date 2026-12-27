@@ -8,15 +8,10 @@ mod count;
 mod dag;
 mod failure;
 mod host_rows;
-mod integer_input;
-mod locate;
 mod memory;
 mod native_error;
 mod native_host;
 mod native_type;
-mod projection;
-mod retained_count;
-mod selection;
 mod spill;
 mod stages;
 

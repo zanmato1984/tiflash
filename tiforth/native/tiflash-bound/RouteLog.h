@@ -13,8 +13,7 @@ namespace TiForthBound
 String routeStatement(const Context &);
 String routePlanId(const PhysicalPlanNode &);
 // Whether the query writes route records: its `tiforth_route_receipt`
-// setting, read from DAGContext without a lock. Fixtures keep their records.
-// Defined beside registered (BoundPlan.cpp), which fixtures also compile.
+// setting, read from DAGContext without a lock.
 bool routeReceipt(const Context &);
 // Record the planned host route or queue the TiForth route for operator opening.
 // The caller checks routeReceipt first.

@@ -158,8 +158,6 @@ private:
 struct NativePage
 {
     Block block;
-    std::shared_ptr<void> release_context;
-    void (*released)(void *) = nullptr;
     // With the route receipt: this page's host staging, live in its lane's
     // receipt until the bridge releases the page.
     std::shared_ptr<const BoundFlashLive> live;
@@ -168,8 +166,6 @@ struct NativePage
     {
         if (live)
             tiflash_boundary_add(live.get(), -static_cast<int64_t>(staged));
-        if (released)
-            released(release_context.get());
     }
     std::vector<BoundFlashArray> arrays;
     // Arrow Binary values and offsets, and vector offsets. Every other column is

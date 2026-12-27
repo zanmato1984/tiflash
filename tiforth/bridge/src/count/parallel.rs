@@ -18,8 +18,8 @@ use tiforth_pipeline::types::Batch;
 use super::driver;
 use super::prefix::NativeCountPrefix;
 use super::{
-    BoundCount, CountOperator, EOF, Error, Fragment, NativeCountSpill, NativeInput, Page, READS,
-    ResultCode, Slot, Terminals, Types, WAITS, WRITES, arrays, construct, export_page, ffi,
+    BoundCount, EOF, Error, Fragment, NativeCountSpill, NativeInput, Page, READS, ResultCode, Slot,
+    Terminals, Types, WAITS, WRITES, arrays, construct, export_page, ffi,
 };
 use crate::native_host::FlashCountHost;
 use crate::spill::job::{self, Direction, Job};
@@ -88,8 +88,8 @@ impl ParallelFragment {
     }
 
     #[cfg(test)]
-    pub(super) fn input_schema(&self) -> arrow_schema::SchemaRef {
-        self.input.schema.clone()
+    pub(super) fn input(&self) -> &NativeInput {
+        &self.input
     }
 
     pub(super) fn feed(&self, lane: usize, batch: Option<Batch>) -> ResultCode {
@@ -186,15 +186,9 @@ impl ParallelFragment {
                 (Turn::Cancelled, _) => return Err(Error::Cancelled),
                 (Turn::Finished, None) => return Ok(EOF),
                 (Turn::Blocked, None) => {
-                    let (batch, eof_after) = {
-                        let mut terminal = terminal.lock().unwrap();
-                        let batch = terminal
-                            .page
-                            .take()
-                            .ok_or(Error::InvalidState("COUNT output parked without a page"))?;
-                        (batch, terminal.eof)
-                    };
-                    export_page(page, batch, eof_after, &self.input)?;
+                    let batch = (terminal.lock().unwrap().page.take())
+                        .ok_or(Error::InvalidState("COUNT output parked without a page"))?;
+                    export_page(page, batch, &self.input)?;
                     return Ok(0);
                 }
                 (turn, _) => return Err(unexpected("output", &turn)),
@@ -229,9 +223,6 @@ pub unsafe extern "C" fn scheduled_count_parallel_open(
         let lanes = NonZeroUsize::new(lanes)
             .ok_or(Error::InvalidInput("COUNT requires a native build lane"))?;
         let (mut input, aggregate, outputs) = plan.open(host, cancelled, lanes, lanes, spill)?;
-        let CountOperator::Breaker(aggregate) = aggregate else {
-            return Err(Error::InvalidState("COUNT requires a blocking sink"));
-        };
         let pipes = match unsafe { prefix.as_ref() } {
             Some(prefix) => unsafe { prefix.compile(&mut input, lanes.get())? },
             None => Vec::new(),
@@ -460,14 +451,7 @@ mod tests {
         let mut batches = vec![];
         for lane in 0..outputs {
             loop {
-                let mut page = Page {
-                    columns: std::ptr::null(),
-                    width: 0,
-                    rows: 0,
-                    handle: std::ptr::null_mut(),
-                    eof_after: false,
-                    boundary: std::ptr::null_mut(),
-                };
+                let mut page = Page::empty();
                 let status = fragment.read(lane, &mut page).unwrap();
                 if status == EOF {
                     break;

@@ -1,31 +1,20 @@
-#include <AggregateFunctions/AggregateFunctionCount.h>
-#include <Columns/ColumnsNumber.h>
-#include <Common/Allocator.h>
 #include <Common/Exception.h>
 #include <Common/ThresholdUtils.h>
 #include <Common/TiFlashException.h>
 #include <Core/FineGrainedOperatorSpillContext.h>
-#include <DataTypes/DataTypeNullable.h>
 #include <Flash/Coprocessor/AggregationInterpreterHelper.h>
-#include <Flash/Coprocessor/DAGCodec.h>
 #include <Flash/Coprocessor/DAGContext.h>
-#include <Flash/Coprocessor/DAGUtils.h>
 #include <Flash/Coprocessor/InterpreterUtils.h>
 #include <Flash/Executor/PipelineExecutorContext.h>
 #include <Interpreters/Context.h>
 #include <Interpreters/ExpressionActions.h>
-#include <Interpreters/ProcessList.h>
-#include <Operators/BlockInputStreamSourceOp.h>
-#include <TiDB/Collation/Collator.h>
-#include <TiDB/Schema/TiDB.h>
-#include <common/logger_useful.h>
+#include <Operators/Operator.h>
 
 #include <algorithm>
-#include <limits>
-#include <map>
-#include <sstream>
-#include <tuple>
-#include <unordered_set>
+#include <memory>
+#include <mutex>
+#include <optional>
+#include <unordered_map>
 #include <utility>
 
 #include "../tiflash-bound/BoundDiagnostic.h"
@@ -35,344 +24,133 @@
 #include "../tiflash-bound/RouteLog.h"
 #include "../tiflash/BridgeFailure.h"
 #include "../tiflash/QueryAllocator.h"
-#include "../tiflash/RetainedTrackerChain.h"
-#ifdef TIFORTH_SERVER_ADAPTER
 #include "../tiflash-spill/AggregateSpill.h"
-#endif
 #include "Binding.h"
-#include "State.h"
+#include "CountBridge.h"
 
 namespace DB::TiForthCount
 {
+// What TiForth runs for an aggregate. Bound while the query is planned.
+struct PreparedCount
+{
+    CountExecution execution;
+    Prepared described;
+    std::unique_ptr<BoundCountPlan, decltype(&scheduled_count_drop_plan)> bound{nullptr, scheduled_count_drop_plan};
+    // The fragment below, whose expressions the build lanes run too.
+    std::optional<TiForthBound::ExpressionInput> prefix;
+};
+
 namespace
 {
-struct QueryRun
+void require(bool ok, const char * message)
 {
-    Run & run;
-    const PipelineExecutorContext * executor = nullptr;
-};
-std::mutex queries_mutex;
-std::map<const Context *, QueryRun> queries;
-std::map<const PipelineExecutorContext *, Run *> executors;
-
-// The registration outlives the native executor and its workers. Legacy
-// fixture traces still own their own Run and can only see their own Context.
-Run * registeredQuery(const Context & ctx, const PipelineExecutorContext & exec)
-{
-    if (!TiForthBound::registered(ctx))
-        return nullptr;
-    std::lock_guard lock(queries_mutex);
-    const auto entry = queries.find(&ctx);
-    if (entry == queries.end())
-        return nullptr;
-    auto & query = entry->second;
-    if (!query.executor)
-    {
-        require(executors.emplace(&exec, &query.run).second, "duplicate aggregate executor registration");
-        query.executor = &exec;
-    }
-    require(query.executor == &exec, "aggregate executor belongs to another query");
-    return &query.run;
-}
-Run * registeredExecutor(const PipelineExecutorContext & exec)
-{
-    std::lock_guard lock(queries_mutex);
-    const auto entry = executors.find(&exec);
-    return entry == executors.end() ? nullptr : entry->second;
+    if (!ok)
+        throw std::runtime_error(message);
 }
 
-using TiForthGroupedCount::RetainedTrackerChain;
+// The query that a fragment runs for: its memory, and the errors of TiFlash's own that
+// a call of the bridge runs into.
 struct Origin
 {
-    MemoryTrackerPtr tracker;
-    std::shared_ptr<Audit> audit;
-    const PipelineExecutorContext & exec;
-    std::optional<RetainedTrackerChain> retained;
-#ifdef TIFORTH_COUNT_GTEST_ACCOUNT
-    std::shared_ptr<Audit> fixture_grants;
-    Audit & grantAudit() const { return fixture_grants ? *fixture_grants : *audit; }
-#endif
-
-    Origin(MemoryTrackerPtr account, std::shared_ptr<Audit> events, const PipelineExecutorContext & exec_, bool retain)
-        : tracker(std::move(account))
-        , audit(std::move(events))
-        , exec(exec_)
-    {
-        if (retain)
-            retained.emplace(tracker);
-    }
-};
-int allocate(
-    void * ptr,
-    size_t bytes,
-    size_t align,
-    size_t charge,
-    [[maybe_unused]] uint16_t version,
-    [[maybe_unused]] uint16_t site,
-    void ** out) noexcept
-{
-    auto & origin = *static_cast<Origin *>(ptr);
-#ifdef TIFORTH_COUNT_GTEST_ACCOUNT
-    auto & grants = origin.grantAudit();
-#endif
-    try
-    {
-#ifdef TIFORTH_COUNT_GTEST_ACCOUNT
-        {
-            std::lock_guard lock(grants.product_sites_mutex);
-            grants.product_sites.try_emplace({version, site});
-        }
-        // The quota cases refuse one exact grant. Charge each at once, and leave
-        // TiFlash's own allocations in the thread's delta.
-        const TemporarilyDisableMemoryTracker exact;
-#endif
-        *out = TiForthBridge::QueryAllocator::allocate(*origin.tracker, bytes, align, charge);
-#ifdef TIFORTH_COUNT_GTEST_ACCOUNT
-        grants.grants.fetch_add(1, std::memory_order_relaxed);
-        grants.live_grant_bytes.fetch_add(charge, std::memory_order_relaxed);
-        {
-            std::lock_guard lock(grants.product_sites_mutex);
-            auto & scoped = grants.product_sites.at({version, site});
-            ++scoped.allocations;
-            scoped.admitted += charge;
-        }
-        if (version == 1 && site >= 0x4f10 && site <= 0x4f13)
-            grants.site_grants[site - 0x4f10].fetch_add(1, std::memory_order_relaxed);
-#endif
-        return 0;
-    }
-    catch (const TiFlashException & e)
-    {
-        origin.audit->error = std::current_exception();
-        if (e.getError().is(Errors::Coprocessor::MemoryLimitExceeded))
-        {
-            origin.audit->quota_refused = true;
-#ifdef TIFORTH_COUNT_GTEST_ACCOUNT
-            origin.audit->denied_version = version;
-            origin.audit->denied_site = site;
-            origin.audit->denied_charge = charge;
-            origin.audit->live_at_denial = origin.tracker->get();
-            origin.audit->bp_bytes_at_denial = grants.live_grant_bytes.load(std::memory_order_relaxed);
-#endif
-            return 1;
-        }
-        return 2;
-    }
-    catch (...)
-    {
-        origin.audit->error = std::current_exception();
-        return 2;
-    }
-}
-void release(
-    void * ptr,
-    void * data,
-    size_t bytes,
-    size_t charge,
-    [[maybe_unused]] uint16_t version,
-    [[maybe_unused]] uint16_t site) noexcept
-{
-    auto & origin = *static_cast<Origin *>(ptr);
-#ifdef TIFORTH_COUNT_GTEST_ACCOUNT
-    const TemporarilyDisableMemoryTracker exact;
-#endif
-    TiForthBridge::QueryAllocator::release(*origin.tracker, data, bytes, charge);
-#ifdef TIFORTH_COUNT_GTEST_ACCOUNT
-    auto & grants = origin.grantAudit();
-    grants.releases.fetch_add(1, std::memory_order_relaxed);
-    grants.live_grant_bytes.fetch_sub(charge, std::memory_order_relaxed);
-    {
-        std::lock_guard lock(grants.product_sites_mutex);
-        auto & scoped = grants.product_sites.at({version, site});
-        ++scoped.refunds;
-        scoped.refunded += charge;
-    }
-    if (version == 1 && site >= 0x4f10 && site <= 0x4f13)
-        grants.site_releases[site - 0x4f10].fetch_add(1, std::memory_order_relaxed);
-    if (std::this_thread::get_id() == origin.audit->last_consumer
-        && origin.audit->last_consumer != origin.audit->producer)
-    {
-        // An integer key column is a slice of the group index's words (0xa622);
-        // it has no output allocation of its own.
-        grants.off_thread_keys.fetch_add(version == 1 && site == 0xa622, std::memory_order_relaxed);
-        grants.off_thread_counts.fetch_add(version == 1 && site == 0xa627, std::memory_order_relaxed);
-    }
-#endif
-}
-bool cancelled(void * ptr) noexcept
-{
-    return static_cast<const Origin *>(ptr)->exec.isCancelled();
-}
-void dropOrigin(void * ptr) noexcept
-{
-#ifdef TIFORTH_COUNT_GTEST_ACCOUNT
-    std::unique_ptr<Origin> origin(static_cast<Origin *>(ptr));
-    origin->grantAudit().origins.fetch_add(1, std::memory_order_relaxed);
-#else
-    delete static_cast<Origin *>(ptr);
-#endif
-}
-
-void close(Run & run)
-{
-    if (run.traced && run.fragment)
-        scheduled_count_stats(run.fragment.get(), &run.stats);
-    run.fragment.reset();
-}
-// Report a failed bridge call whose reason (none for a quota refusal) was
-// already taken on this thread. The host's own error wins.
-[[noreturn]] void failBridge(const Audit & audit, int rc, const char * phase, const std::optional<std::string> & reason)
-{
-    if (audit.error)
-    {
-        require((rc == 1) == audit.quota_refused, "bridge lost native error classification");
-        std::rethrow_exception(audit.error);
-    }
-    if (!reason)
-        throw std::logic_error(
-            "internal error: TiForth COUNT bridge returned " + std::to_string(rc) + " at " + phase
-            + " without a reason");
-    throw std::runtime_error(
-        TiForthBridge::describeFailure(std::string("scheduled grouped COUNT failed at ") + phase, reason));
-}
-void rethrowCallError(const Run & run)
-{
-    if (auto error = run.call_error ? run.call_error->get() : nullptr)
-        std::rethrow_exception(error);
-}
-[[noreturn]] void failBridge(Run & run, int rc, const char * phase, const std::optional<std::string> & reason)
-{
-    run.audit->failure_phase = phase;
-    close(run);
-    rethrowCallError(run);
-    failBridge(*run.audit, rc, phase, reason);
-}
-void checkBridge(Run & run, int rc, const char * phase)
-{
-    if (rc == 0)
-        return;
-    // A quota refusal (1) leaves no bridge reason. Take any other reason on
-    // this thread now, even when the host's own error wins below.
-    std::optional<std::string> reason;
-    if (rc != 1)
-        reason = TiForthBridge::takeFailure();
-    failBridge(run, rc, phase, reason);
-}
-
-// A task holds at most one native input. On cancellation the shared BP
-// graph can keep an input past the lifetime of its native Transform.
-template <bool count_release>
-void dropInput(void * ptr) noexcept
-{
-    auto & audit = *static_cast<Audit *>(ptr);
-    if constexpr (count_release)
-        audit.inputs.fetch_add(1, std::memory_order_relaxed);
-    audit.pending_input.store(false, std::memory_order_release);
-}
-
-void writeInput(Run & run, Block && block, bool transform, TiForthBound::BoundaryLane * lane)
-{
-    require(
-        !run.audit->pending_input.load(std::memory_order_acquire),
-        "BP still owns a previous native aggregate input");
-    const UInt64 arrived = lane ? lane->arrival() : 0;
-    auto owner = std::make_unique<TiForthBound::NativePage>();
-    owner->block = std::move(block);
-    const auto page = owner->describe(run.input_names, run.hashed_input, lane);
-    owner->release_context = run.audit;
-#ifdef TIFORTH_COUNT_GTEST_ACCOUNT
-    owner->released = dropInput<true>;
-#else
-    owner->released = lane ? dropInput<true> : dropInput<false>;
-#endif
-    run.audit->pending_input.store(true, std::memory_order_relaxed);
-    owner.release();
-    if (lane)
-        lane->beforeImport();
-    const auto status = transform ? scheduled_count_transform(run.fragment.get(), &page)
-                                  : scheduled_count_offer(run.fragment.get(), &page);
-    if (lane)
-        lane->imported(arrived);
-    checkBridge(run, status, transform ? "transform input" : "build input");
-}
-
-// A result page's native columns, placed while its bridge batch is alive.
-void placeResult(TiForthBound::BoundaryLane * lane, const Block & block, size_t rows)
-{
-    if (lane)
-        lane->written(block.bytes(), rows);
-}
-
-class Build final
-    : public SinkOp
-    , public TiForthBound::Metered
-{
-    Run & run;
-
-public:
-    Build(PipelineExecutorContext & exec, const String & req, Run & run_)
-        : SinkOp(exec, req)
-        , run(run_)
-    {
-        boundary = TiForthBound::boundaryLane(run.ctx, run.bound_executor_id, getName(), 0, log);
-        if (boundary)
-            boundary->attachFragment(run.boundary_receipt);
-    }
-    String getName() const override { return "TiForthCountBuildSinkOp"; }
-    void operatePrefixImpl() override { recordOpen(log); }
-    OperatorStatus writeImpl(Block && block) override
-    {
-        const TiForthBound::BoundaryLane::Call call(boundary.get());
-        if (!block)
-        {
-            checkBridge(run, scheduled_count_seal(run.fragment.get()), "build EOF");
-            ++run.seals;
-            return OperatorStatus::FINISHED;
-        }
-        writeInput(run, std::move(block), false, boundary.get());
-        return OperatorStatus::NEED_INPUT;
-    }
-};
-
-#ifdef TIFORTH_SERVER_ADAPTER
-struct ParallelCountOrigin
-{
-    ParallelCountOrigin(PipelineExecutorContext & exec_, const Context & ctx_)
+    Origin(PipelineExecutorContext & exec_, const Context & ctx_, const PreparedCount & plan)
         : tracker(exec_.getMemoryTracker())
         , exec(exec_)
         , ctx(ctx_)
+        , call_error(plan.described.error)
     {}
 
-    MemoryTrackerPtr tracker;
+    const MemoryTrackerPtr tracker;
     const PipelineExecutorContext & exec;
     const Context & ctx;
+    const CallErrorPtr call_error;
+    TiForthSpill::FilesPtr files;
     // The input expressions of each build lane.
     std::vector<TiForthBound::FoldedProfile> expressions;
-    std::mutex error_mutex;
+
+    void fail(std::exception_ptr value)
+    {
+        std::lock_guard lock(mutex);
+        if (!error)
+            error = std::move(value);
+    }
+    void refuse(std::exception_ptr value)
+    {
+        std::lock_guard lock(mutex);
+        refused = std::move(value);
+    }
+
+    // Report a failed call. TiFlash's own error wins over the bridge's reason.
+    void check(int status, const char * phase)
+    {
+        if (status == 0)
+            return;
+        // A quota refusal (1) leaves no reason. Take any other one on this thread now,
+        // also when an error of TiFlash's wins below.
+        std::optional<std::string> reason;
+        if (status != 1)
+            reason = TiForthBridge::takeFailure();
+        report(status, phase, reason);
+    }
+    // The same when a fragment opens. Its plan is bound, so what fails is the query,
+    // or a broken contract with the bridge.
+    void checkOpen(int status)
+    {
+        constexpr auto phase = "initialization";
+        if (status == 0)
+            return;
+        std::optional<std::string> reason;
+        if (status != 1)
+            if (auto failure = TiForthBridge::takeClassifiedFailure())
+            {
+                if (failure->kind == TiForthBridge::FailureKind::Mismatch && !hostError(status))
+                    throw std::logic_error(
+                        "internal error: TiForth aggregate bridge contract mismatch at " + std::string(phase) + ": "
+                        + failure->reason);
+                reason = std::move(failure->reason);
+            }
+        report(status, phase, reason);
+    }
+
+private:
+    std::exception_ptr hostError(int status)
+    {
+        std::lock_guard lock(mutex);
+        return error || status != 1 ? error : refused;
+    }
+    [[noreturn]] void report(int status, const char * phase, const std::optional<std::string> & reason)
+    {
+        // An SQL error wins over a temporary file's, and that over a refused allocation.
+        if (const auto failure = hostError(0))
+            std::rethrow_exception(failure);
+        if (files)
+            files->rethrowFailure();
+        if (const auto failure = hostError(status))
+            std::rethrow_exception(failure);
+        if (const auto failure = call_error->get())
+            std::rethrow_exception(failure);
+        if (!reason)
+            throw std::logic_error(
+                "internal error: TiForth multi-lane COUNT bridge returned " + std::to_string(status) + " at " + phase
+                + " without a reason");
+        throw std::runtime_error(
+            TiForthBridge::describeFailure(std::string("scheduled multi-lane COUNT failed at ") + phase, reason));
+    }
+
+    std::mutex mutex;
     std::exception_ptr error;
     // The last allocation over the query's limit. A lane that can write its groups
     // into a file goes on without it, so only a call that fails for want of memory
     // reports it.
     std::exception_ptr refused;
-
-    void fail(std::exception_ptr value)
-    {
-        std::lock_guard lock(error_mutex);
-        if (!error)
-            error = std::move(value);
-    }
 };
+using OriginPtr = std::shared_ptr<Origin>;
 
-int allocateParallel(
-    void * ptr,
-    size_t bytes,
-    size_t alignment,
-    size_t charge,
-    uint16_t,
-    uint16_t,
-    void ** out) noexcept
+// Each of the bridge's hosts holds an owner of its origin.
+Origin & originOf(void * host) { return **static_cast<OriginPtr *>(host); }
+
+int allocate(void * host, size_t bytes, size_t alignment, size_t charge, uint16_t, uint16_t, void ** out) noexcept
 {
-    auto & origin = **static_cast<std::shared_ptr<ParallelCountOrigin> *>(ptr);
+    auto & origin = originOf(host);
     try
     {
         *out = TiForthBridge::QueryAllocator::allocate(*origin.tracker, bytes, alignment, charge);
@@ -382,8 +160,7 @@ int allocateParallel(
     {
         if (ex.getError().is(Errors::Coprocessor::MemoryLimitExceeded))
         {
-            std::lock_guard lock(origin.error_mutex);
-            origin.refused = std::current_exception();
+            origin.refuse(std::current_exception());
             return 1;
         }
         origin.fail(std::current_exception());
@@ -396,35 +173,18 @@ int allocateParallel(
     }
 }
 
-void releaseParallel(
-    void * ptr,
-    void * data,
-    size_t bytes,
-    size_t charge,
-    uint16_t,
-    uint16_t) noexcept
+void release(void * host, void * data, size_t bytes, size_t charge, uint16_t, uint16_t) noexcept
 {
-    auto & origin = **static_cast<std::shared_ptr<ParallelCountOrigin> *>(ptr);
-    TiForthBridge::QueryAllocator::release(*origin.tracker, data, bytes, charge);
+    TiForthBridge::QueryAllocator::release(*originOf(host).tracker, data, bytes, charge);
 }
 
-bool cancelledParallel(void * ptr) noexcept
-{
-    return (*static_cast<std::shared_ptr<ParallelCountOrigin> *>(ptr))->exec.isCancelled();
-}
+void dropHost(void * host) noexcept { delete static_cast<OriginPtr *>(host); }
 
-void dropParallelHandle(void * ptr) noexcept
-{
-    delete static_cast<std::shared_ptr<ParallelCountOrigin> *>(ptr);
-}
+FlashCountHost exportHost(const OriginPtr & origin) { return {new OriginPtr(origin), allocate, release, dropHost}; }
 
-std::exception_ptr parallelError(ParallelCountOrigin & origin)
-{
-    std::lock_guard account(origin.error_mutex);
-    return origin.error;
-}
+bool cancelled(void * host) noexcept { return originOf(host).exec.isCancelled(); }
 
-int reportParallelCondition(
+int reportCondition(
     void * state,
     bool warning,
     uint16_t code,
@@ -432,7 +192,7 @@ int reportParallelCondition(
     const char * message,
     size_t size) noexcept
 {
-    auto & origin = *static_cast<ParallelCountOrigin *>(state);
+    auto & origin = *static_cast<Origin *>(state);
     try
     {
         const String text(message, size);
@@ -455,49 +215,47 @@ int reportParallelCondition(
     }
 }
 
-void calledParallelExpression(void * state, size_t lane, BoundFlashPipeCall call) noexcept
+void calledExpression(void * state, size_t lane, BoundFlashPipeCall call) noexcept
 {
-    static_cast<ParallelCountOrigin *>(state)->expressions[lane].add(call);
+    static_cast<Origin *>(state)->expressions[lane].add(call);
 }
+} // namespace
 
-// As failBridge, for a multi-lane fragment.
-[[noreturn]] void failParallel(
-    const Run & run, int status, const char * phase, const std::optional<std::string> & reason)
+// The lanes of an aggregate that build together and then hand on the merged groups.
+struct Run
 {
-    std::exception_ptr error, refused;
-    if (run.parallel_origin)
+    const std::shared_ptr<const PreparedCount> plan;
+    const OriginPtr origin;
+    const String executor_id;
+    const std::shared_ptr<TiForthBound::FragmentBoundaryReceipt> receipt;
+    // The columns of the blocks that the lanes take.
+    Names input;
+    // Both outlive the fragment, whose lanes use them.
+    TiForthBridge::Barriers barriers;
+    std::shared_ptr<TiForthSpill::AggregateSpill> spill;
+    std::unique_ptr<ParallelCountFragment, decltype(&scheduled_count_parallel_drop)> fragment{
+        nullptr,
+        scheduled_count_parallel_drop};
+    size_t outputs = 0;
+
+    // The receipt of the lane `lane`, whose operator is `op`.
+    TiForthBound::BoundaryLanePtr boundary(const Operator & op, size_t lane, const LoggerPtr & log) const
     {
-        auto & origin = *static_cast<ParallelCountOrigin *>(run.parallel_origin);
-        std::lock_guard lock(origin.error_mutex);
-        error = origin.error;
-        refused = origin.refused;
+        auto made = TiForthBound::boundaryLane(origin->ctx, executor_id, op.getName(), lane, log);
+        if (made)
+            made->attachFragment(receipt);
+        return made;
     }
-    if (error)
-        std::rethrow_exception(error);
-    if (run.spill)
-        run.spill->files->rethrowFailure();
-    if (status == 1 && refused)
-        std::rethrow_exception(refused);
-    rethrowCallError(run);
-    if (!reason)
-        throw std::logic_error(
-            "internal error: TiForth multi-lane COUNT bridge returned " + std::to_string(status) + " at " + phase
-            + " without a reason");
-    throw std::runtime_error(
-        TiForthBridge::describeFailure(std::string("scheduled multi-lane COUNT failed at ") + phase, reason));
-}
+    void check(int status, const char * phase) const { origin->check(status, phase); }
+    void runIO(size_t lane) const
+    {
+        check(scheduled_count_parallel_run_io(fragment.get(), lane), "temporary file");
+    }
+    void publish() { check(scheduled_count_parallel_publish(fragment.get()), "publish"); }
+};
 
-void checkParallel(const Run & run, int status, const char * phase)
+namespace
 {
-    if (status == 0)
-        return;
-    // As in checkBridge: a quota refusal (1) leaves no bridge reason.
-    std::optional<std::string> reason;
-    if (status != 1)
-        reason = TiForthBridge::takeFailure();
-    failParallel(run, status, phase, reason);
-}
-
 // What the operator of a lane returns when the lane has not finished its call: it
 // waits for the other lanes, or for a temporary file.
 std::optional<OperatorStatus> parkedOn(int status)
@@ -515,39 +273,57 @@ std::optional<OperatorStatus> parkedOn(int status)
     }
 }
 
-// A fragment with lanes that build and merge, opened before the route is committed.
-struct OpenedLanes
+// Hand a block to `offer`, a call of the bridge that takes the page over.
+template <typename Offer>
+int offerBlock(
+    Block && block,
+    const Names & input,
+    const TiForthBound::RowHashes & hashes,
+    TiForthBound::BoundaryLane * boundary,
+    Offer && offer)
 {
-    std::shared_ptr<ParallelCountOrigin> origin;
-    // Both outlive the fragment, whose lanes use them.
-    std::unique_ptr<TiForthBridge::Barriers> barriers = std::make_unique<TiForthBridge::Barriers>();
-    std::shared_ptr<TiForthSpill::AggregateSpill> spill;
-    std::unique_ptr<ParallelCountFragment, decltype(&scheduled_count_parallel_drop)> fragment{
-        nullptr,
-        scheduled_count_parallel_drop};
-    size_t outputs = 0;
-    int status = 0;
-    std::optional<std::string> failure;
+    const UInt64 arrived = boundary ? boundary->arrival() : 0;
+    auto owner = std::make_unique<TiForthBound::NativePage>();
+    owner->block = std::move(block);
+    const auto page = owner->describe(input, hashes, boundary);
+    owner.release();
+    if (boundary)
+        boundary->beforeImport();
+    const int status = offer(&page);
+    if (boundary)
+        boundary->imported(arrived);
+    return status;
+}
 
-    // Hand it to `run`, whose route is committed, or report why it did not open.
-    void moveTo(Run & run)
+// The page that `read`, a call of the bridge, gives as a block of `header`.
+template <typename Read>
+int readBlock(const Block & header, TiForthBound::BoundaryLane * boundary, Block & block, Read && read)
+{
+    CountPage page{};
+    page.boundary = boundary ? boundary->bridge() : nullptr;
+    const int status = read(&page);
+    if (status != 0)
+        return status;
+    const std::unique_ptr<void, decltype(&scheduled_count_drop_page)> owner(page.handle, scheduled_count_drop_page);
+    require(owner && page.rows && page.width == header.columns(), "invalid aggregate result page");
+    MutableColumns columns;
+    columns.reserve(page.width);
+    for (size_t slot = 0; slot < page.width; ++slot)
     {
-        run.parallel_origin = origin.get();
-        run.barriers = std::move(barriers);
-        run.spill = std::move(spill);
-        run.parallel_fragment = std::move(fragment);
-        run.parallel_outputs = outputs;
-        if (status != 0)
-            failParallel(run, status, "initialization", failure);
-        require(run.parallel_fragment && run.parallel_outputs, "missing multi-lane HashAgg");
+        const auto & type = header.getByPosition(slot).type;
+        TiForthBound::appendResult(page.columns[slot], type, *columns.emplace_back(type->createColumn()), page.rows);
     }
-};
+    block = header.cloneWithColumns(std::move(columns));
+    if (boundary)
+        boundary->written(block.bytes(), page.rows);
+    return 0;
+}
 
 // A lane that builds: its input, and after it the merge.
 class BuildLane
 {
 public:
-    BuildLane(Run & run_, size_t lane_)
+    BuildLane(const Run & run_, size_t lane_)
         : run(run_)
         , lane(lane_)
     {}
@@ -555,27 +331,18 @@ public:
     // Without a block, the input ends.
     std::optional<OperatorStatus> offer(Block && block, TiForthBound::BoundaryLane * boundary)
     {
-        if (!block)
-        {
-            ended = true;
-            return after(scheduled_count_parallel_offer(run.parallel_fragment.get(), lane, nullptr));
-        }
-        const UInt64 arrived = boundary ? boundary->arrival() : 0;
-        auto owner = std::make_unique<TiForthBound::NativePage>();
-        owner->block = std::move(block);
-        const auto page = owner->describe(run.input_names, run.hashed_input, boundary);
-        owner.release();
-        if (boundary)
-            boundary->beforeImport();
-        const int status = scheduled_count_parallel_offer(run.parallel_fragment.get(), lane, &page);
-        if (boundary)
-            boundary->imported(arrived);
-        return after(status);
+        const auto offer = [&](const BoundFlashPage * page) {
+            return scheduled_count_parallel_offer(run.fragment.get(), lane, page);
+        };
+        if (block)
+            return after(offerBlock(std::move(block), run.input, run.plan->described.hashed_input, boundary, offer));
+        ended = true;
+        return after(offer(nullptr));
     }
     bool isParked() const { return parked; }
     std::optional<OperatorStatus> resume()
     {
-        return after(scheduled_count_parallel_resume(run.parallel_fragment.get(), lane));
+        return after(scheduled_count_parallel_resume(run.fragment.get(), lane));
     }
     bool hasEnded() const { return ended; }
 
@@ -595,38 +362,40 @@ private:
         const auto wait = parkedOn(status);
         parked = wait.has_value();
         if (!parked)
-            checkParallel(run, status, ended ? "merge" : "build input");
+            run.check(status, ended ? "merge" : "build input");
         return wait;
     }
 
-    Run & run;
+    const Run & run;
     const size_t lane;
     bool ended = false, parked = false;
 };
 
-class ParallelBuild final
+class BuildSink final
     : public SinkOp
     , public TiForthBound::Metered
 {
 public:
-    ParallelBuild(PipelineExecutorContext & exec, const String & req, Run & run_, size_t lane_)
+    BuildSink(
+        PipelineExecutorContext & exec,
+        const String & req,
+        const std::shared_ptr<const Run> & run_,
+        size_t lane_)
         : SinkOp(exec, req)
         , run(run_)
         , lane(lane_)
-        , build(run, lane)
+        , build(*run, lane)
     {
-        boundary = TiForthBound::boundaryLane(run.ctx, run.bound_executor_id, getName(), lane, log);
-        if (boundary)
-            boundary->attachFragment(run.boundary_receipt);
+        boundary = run->boundary(*this, lane, log);
     }
 
     String getName() const override { return "TiForthCountBuildSinkOp"; }
     void operatePrefixImpl() override { recordOpen(log); }
     void operateSuffixImpl() override
     {
-        const auto & origin = *static_cast<const ParallelCountOrigin *>(run.parallel_origin);
-        if (!origin.expressions.empty())
-            origin.expressions[lane].excludeFrom(profile_info);
+        const auto & expressions = run->origin->expressions;
+        if (!expressions.empty())
+            expressions[lane].excludeFrom(profile_info);
     }
 
     OperatorStatus prepareImpl() override
@@ -645,7 +414,7 @@ public:
 
     OperatorStatus executeIOImpl() override
     {
-        checkParallel(run, scheduled_count_parallel_run_io(run.parallel_fragment.get(), lane), "temporary file");
+        run->runIO(lane);
         // The pipeline goes on with `prepare`.
         return OperatorStatus::NEED_INPUT;
     }
@@ -656,71 +425,42 @@ private:
         return wait.value_or(build.hasEnded() ? OperatorStatus::FINISHED : OperatorStatus::NEED_INPUT);
     }
 
-    Run & run;
+    const std::shared_ptr<const Run> run;
     const size_t lane;
     BuildLane build;
 };
-#endif
 
-bool isProjection(const ExpressionActionsPtr & actions)
-{
-    return actions && !actions->getActions().empty()
-        && std::all_of(actions->getActions().begin(), actions->getActions().end(), [](const auto & action) {
-            return action.type == ExpressionAction::PROJECT || action.type == ExpressionAction::REMOVE_COLUMN
-                || action.type == ExpressionAction::COPY_COLUMN;
-        });
-}
-
-ColumnPtr materialize(const BoundFlashOutput & input, const DataTypePtr & type, size_t rows)
-{
-    auto result = type->createColumn();
-    TiForthBound::appendResult(input, type, *result, rows);
-    return result;
-}
-
-#ifdef TIFORTH_SERVER_ADAPTER
 // The next page of a lane's output, or an empty block after the last one, unless
 // the lane has to wait for a temporary file.
-OperatorStatus readParallel(
-    Run & run,
-    size_t lane,
-    const Block & header,
-    TiForthBound::BoundaryLane * boundary,
-    Block & block)
+OperatorStatus readLane(const Run & run, size_t lane, TiForthBound::BoundaryLane * boundary, Block & block)
 {
-    CountPage page{};
-    page.boundary = boundary ? boundary->bridge() : nullptr;
-    const int status = scheduled_count_parallel_read(run.parallel_fragment.get(), lane, &page);
+    block = {};
+    const int status = readBlock(run.plan->described.output, boundary, block, [&](CountPage * page) {
+        return scheduled_count_parallel_read(run.fragment.get(), lane, page);
+    });
     if (const auto wait = parkedOn(status))
         return *wait;
-    block = {};
-    if (status == 3)
-        return OperatorStatus::HAS_OUTPUT;
-    checkParallel(run, status, "result source");
-    std::unique_ptr<void, decltype(&scheduled_count_drop_page)> owner(page.handle, scheduled_count_drop_page);
-    require(owner && page.rows && page.width == header.columns(), "invalid parallel COUNT result page");
-    Columns columns(page.width);
-    for (size_t slot = 0; slot < page.width; ++slot)
-        columns[slot] = materialize(page.columns[slot], header.getByPosition(slot).type, page.rows);
-    block = header.cloneWithColumns(std::move(columns));
-    placeResult(boundary, block, page.rows);
+    if (status != count_lane_ended)
+        run.check(status, "result source");
     return OperatorStatus::HAS_OUTPUT;
 }
 
-class ParallelResult final
+class ResultSource final
     : public SourceOp
     , public TiForthBound::Metered
 {
 public:
-    ParallelResult(PipelineExecutorContext & exec, const String & req, Run & run_, size_t lane_)
+    ResultSource(
+        PipelineExecutorContext & exec,
+        const String & req,
+        const std::shared_ptr<const Run> & run_,
+        size_t lane_)
         : SourceOp(exec, req)
         , run(run_)
         , lane(lane_)
     {
-        header = run.aggregate_header;
-        boundary = TiForthBound::boundaryLane(run.ctx, run.bound_executor_id, getName(), lane, log);
-        if (boundary)
-            boundary->attachFragment(run.boundary_receipt);
+        header = run->plan->described.output;
+        boundary = run->boundary(*this, lane, log);
     }
 
     String getName() const override { return "TiForthCountConvergentSourceOp"; }
@@ -729,57 +469,48 @@ public:
     OperatorStatus readImpl(Block & block) override
     {
         const TiForthBound::BoundaryLane::Call call(boundary.get());
-        return readParallel(run, lane, header, boundary.get(), block);
+        return readLane(*run, lane, boundary.get(), block);
     }
 
     OperatorStatus executeIOImpl() override
     {
-        checkParallel(run, scheduled_count_parallel_run_io(run.parallel_fragment.get(), lane), "temporary file");
+        run->runIO(lane);
         // The pipeline goes on with `read`.
         return OperatorStatus::HAS_OUTPUT;
     }
 
 private:
-    Run & run;
+    const std::shared_ptr<const Run> run;
     const size_t lane;
 };
 
-// A lane of a fine-grained aggregate that may write its groups into temporary
-// files: a fragment of its own, with all of the build, the merge and the output.
-class SpillingTransform final
+// A lane of a fine-grained aggregate that is a fragment of its own, with all of the
+// build, the merge and the output: one without keys, or one that may write its groups
+// into temporary files.
+class LoneLane final
     : public TransformOp
     , public TiForthBound::Metered
 {
 public:
-    SpillingTransform(
+    LoneLane(
         PipelineExecutorContext & exec,
         const String & req,
-        const Context & ctx,
-        const Prepared & plan,
-        OpenedLanes && lane,
-        const String & executor_id,
-        size_t index,
-        const std::shared_ptr<TiForthBound::FragmentBoundaryReceipt> & receipt)
+        std::unique_ptr<Run> && run_,
+        size_t lane)
         : TransformOp(exec, req)
-        , run(ctx, true, false, 0)
-        , build(run, 0)
+        , run(std::move(run_))
+        , build(*run, 0)
     {
-        boundary = TiForthBound::boundaryLane(ctx, executor_id, getName(), index, log);
-        if (boundary)
-            boundary->attachFragment(receipt);
-        run.input_names = plan.input;
-        run.hashed_input = plan.hashed_input;
-        run.call_error = plan.error;
-        run.aggregate_header = plan.output;
-        lane.moveTo(run);
-        require(run.parallel_outputs == 1, "a lone lane with several outputs");
+        require(run->outputs == 1, "a lone lane with several outputs");
+        boundary = run->boundary(*this, lane, log);
     }
 
-    String getName() const override { return "TiForthHashAggLocal"; }
+    String getName() const override
+    { return run->plan->described.groups.empty() ? "TiForthScalarAggLocal" : "TiForthHashAggLocal"; }
     void operatePrefixImpl() override { recordOpen(log); }
 
 protected:
-    void transformHeaderImpl(Block & header_) override { header_ = run.aggregate_header; }
+    void transformHeaderImpl(Block & header_) override { header_ = run->plan->described.output; }
 
     OperatorStatus transformImpl(Block & block) override
     {
@@ -797,7 +528,7 @@ protected:
 
     OperatorStatus executeIOImpl() override
     {
-        checkParallel(run, scheduled_count_parallel_run_io(run.parallel_fragment.get(), 0), "temporary file");
+        run->runIO(0);
         // The pipeline goes on with `tryOutput`.
         return OperatorStatus::HAS_OUTPUT;
     }
@@ -809,7 +540,7 @@ private:
             return *wait;
         if (!build.hasEnded())
             return OperatorStatus::NEED_INPUT;
-        checkParallel(run, scheduled_count_parallel_publish(run.parallel_fragment.get()), "publish");
+        run->publish();
         reads = true;
         return read(block);
     }
@@ -817,342 +548,118 @@ private:
     OperatorStatus read(Block & block)
     {
         block = {};
-        if (!run.parallel_fragment)
+        if (!run->fragment)
             return OperatorStatus::HAS_OUTPUT;
-        const auto status = readParallel(run, 0, run.aggregate_header, boundary.get(), block);
+        const auto status = readLane(*run, 0, boundary.get(), block);
         if (status == OperatorStatus::HAS_OUTPUT && !block)
-            run.parallel_fragment.reset();
+            run->fragment.reset();
         return status;
     }
 
-    Run run;
+    const std::unique_ptr<Run> run;
     BuildLane build;
     bool reads = false;
-};
-#endif
-
-class Result final
-    : public SourceOp
-    , public TiForthBound::Metered
-{
-    Run & run;
-    size_t key_output = 0;
-
-public:
-    Result(PipelineExecutorContext & exec, const String & req, Run & run_)
-        : SourceOp(exec, req)
-        , run(run_)
-    {
-        // This native source is the sole owner of the bound result header.
-        header = std::move(run.aggregate_header);
-        boundary = TiForthBound::boundaryLane(run.ctx, run.bound_executor_id, getName(), 0, log);
-        if (boundary)
-            boundary->attachFragment(run.boundary_receipt);
-    }
-    // Pure column actions preserve ownership. Apply them once to the header,
-    // then emit native key and count columns in the resulting physical slots.
-    bool project(const ExpressionActionsPtr & actions)
-    {
-        if (!isProjection(actions) || !run.scalar_count_layout)
-            return false;
-        Block projected = header;
-        actions->execute(projected);
-        if (projected.columns() != 2)
-            return false;
-        const auto & key = header.getByPosition(key_output).column;
-        const auto & count = header.getByPosition(1 - key_output).column;
-        const size_t index = size_t(projected.getByPosition(0).column != key);
-        if (!key || !count || projected.getByPosition(index).column != key
-            || projected.getByPosition(1 - index).column != count)
-            return false;
-        header = std::move(projected);
-        key_output = index;
-        return true;
-    }
-    bool projectFinal(const ExpressionActionsPtr & actions)
-    {
-        if (!project(actions))
-            return false;
-        run.folded_final_projection = true;
-        return true;
-    }
-    String getName() const override { return "TiForthCountConvergentSourceOp"; }
-    void operatePrefixImpl() override { recordOpen(log); }
-    OperatorStatus readImpl(Block & block) override
-    {
-#ifdef TIFORTH_COUNT_GTEST_ACCOUNT
-        if (run.output_pressure_page == run.produced_pages + 1)
-        {
-            auto tracker = run.ctx.getProcessListElement()->getMemoryTrackerPtr();
-            run.output_pressure_limit = tracker->get() + run.output_pressure_allowance;
-            tracker->setLimit(run.output_pressure_limit);
-        }
-#endif
-        const TiForthBound::BoundaryLane::Call call(boundary.get());
-        CountPage page{};
-        page.boundary = boundary ? boundary->bridge() : nullptr;
-        const int rc = scheduled_count_read(run.fragment.get(), &page);
-        if (rc == 3)
-        {
-            require(run.final_source_page == run.produced_pages, "EOF disagrees with the final BP source page");
-            close(run);
-            return OperatorStatus::HAS_OUTPUT;
-        }
-        checkBridge(run, rc, "result source");
-        std::unique_ptr<void, decltype(&scheduled_count_drop_page)> owner(page.handle, scheduled_count_drop_page);
-        require(page.rows && owner, "empty Rust output page");
-        require(page.width == header.columns(), "native HashAgg output width changed");
-        Columns columns(page.width);
-        for (size_t slot = 0; slot < page.width; ++slot)
-        {
-            const auto native_slot = run.scalar_count_layout ? (slot == 0 ? key_output : 1 - key_output) : slot;
-            columns[native_slot] = materialize(page.columns[slot], header.getByPosition(native_slot).type, page.rows);
-        }
-        block = header.cloneWithColumns(std::move(columns));
-        placeResult(boundary.get(), block, page.rows);
-        require(!run.final_source_page, "BP produced a second terminal result page");
-        ++run.produced_pages;
-        if (page.eof_after)
-            run.final_source_page = run.produced_pages;
-        if (run.produced_pages == run.retain_page)
-        {
-#ifdef TIFORTH_COUNT_GTEST_ACCOUNT
-            run.audit->producer = std::this_thread::get_id();
-#endif
-            require(run.scalar_count_layout, "retained probe requires a scalar grouping key and COUNT");
-            run.retained.reset(scheduled_count_retain(page.handle));
-            if (!run.retained)
-                throw std::runtime_error(TiForthBridge::failureMessage("retained Arrow output missing"));
-        }
-        return OperatorStatus::HAS_OUTPUT;
-    }
 };
 
 using FragmentPtr = std::unique_ptr<CountFragment, decltype(&scheduled_count_drop)>;
 
-// One lane's local fragment, constructed before the transform's route is
-// committed, with the audit its native allocator charges.
-struct TransformLane
-{
-    FragmentPtr fragment{nullptr, scheduled_count_drop};
-    std::shared_ptr<Audit> audit = std::make_shared<Audit>();
-};
-
-class AggregateTransform final
+// A lane that hands on groups while it reads its input, or at the end of it.
+class TransformLane final
     : public TransformOp
     , public TiForthBound::Metered
 {
-    Run run;
-    CountExecution execution;
-    bool scalar;
-
 public:
-    AggregateTransform(
+    TransformLane(
         PipelineExecutorContext & exec,
         const String & req,
-        const Context & ctx,
-        const Prepared & plan,
-        TransformLane && lane,
-        CountExecution execution_,
-        bool scalar_,
         const String & executor_id,
-        size_t index,
+        const std::shared_ptr<const PreparedCount> & plan_,
+        const OriginPtr & origin_,
+        FragmentPtr && fragment_,
+        size_t lane,
         const std::shared_ptr<TiForthBound::FragmentBoundaryReceipt> & receipt)
         : TransformOp(exec, req)
-        , run(ctx, true, false, 0)
-        , execution(execution_)
-        , scalar(scalar_)
+        , plan(plan_)
+        , origin(origin_)
+        , fragment(std::move(fragment_))
     {
-        boundary = TiForthBound::boundaryLane(ctx, executor_id, getName(), index, log);
+        boundary = TiForthBound::boundaryLane(origin->ctx, executor_id, getName(), lane, log);
         if (boundary)
             boundary->attachFragment(receipt);
-        run.input_names = plan.input;
-        run.hashed_input = plan.hashed_input;
-        run.call_error = plan.error;
-        run.aggregate_header = plan.output;
-        run.audit = std::move(lane.audit);
-        run.fragment = std::move(lane.fragment);
     }
-
-    void operatePrefixImpl() override { recordOpen(log); }
 
     String getName() const override
     {
-        if (scalar)
-            return "TiForthScalarAggLocal";
-        if (execution == CountExecution::Auto)
+        switch (plan->execution)
+        {
+        case CountExecution::Auto:
             return "TiForthHashAggAuto";
-        return execution == CountExecution::Streaming ? "TiForthHashAggForceStreaming" : "TiForthHashAggLocal";
+        case CountExecution::Streaming:
+            return "TiForthHashAggForceStreaming";
+        default:
+            return "TiForthHashAggLocal";
+        }
     }
+    void operatePrefixImpl() override { recordOpen(log); }
 
 protected:
-    void transformHeaderImpl(Block & header_) override { header_ = run.aggregate_header; }
+    void transformHeaderImpl(Block & header_) override { header_ = plan->described.output; }
 
     OperatorStatus transformImpl(Block & block) override
     {
         const TiForthBound::BoundaryLane::Call call(boundary.get());
+        const auto & described = plan->described;
+        const auto offer
+            = [&](const BoundFlashPage * page) { return scheduled_count_transform(fragment.get(), page); };
         if (block)
-        {
-            writeInput(run, std::move(block), !scalar, boundary.get());
-            if (scalar)
-                return OperatorStatus::NEED_INPUT;
-        }
-        else if (scalar)
-        {
-            checkBridge(run, scheduled_count_seal(run.fragment.get()), "local scalar EOF");
-            checkBridge(run, scheduled_count_merge(run.fragment.get()), "local scalar convergence");
-            scalar_reading = true;
-        }
+            origin->check(
+                offerBlock(std::move(block), described.input, described.hashed_input, boundary.get(), offer),
+                "transform input");
         else
-            checkBridge(run, scheduled_count_transform(run.fragment.get(), nullptr), "transform EOF");
-        return tryOutputImpl(block);
+            origin->check(offer(nullptr), "transform EOF");
+        return read(block);
     }
 
     OperatorStatus tryOutputImpl(Block & block) override
     {
-        if (!run.fragment)
-        {
-            block = {};
-            return OperatorStatus::HAS_OUTPUT;
-        }
-        if (scalar && !scalar_reading)
-            return OperatorStatus::NEED_INPUT;
         const TiForthBound::BoundaryLane::Call call(boundary.get());
-        CountPage page{};
-        page.boundary = boundary ? boundary->bridge() : nullptr;
-        const auto status = scheduled_count_read(run.fragment.get(), &page);
-        if (status == 4)
-            return OperatorStatus::NEED_INPUT;
-        if (status == count_transform_cancelled)
-        {
-            block = {};
-            close(run);
-            return OperatorStatus::CANCELLED;
-        }
-        if (status == 3)
-        {
-            block = {};
-            close(run);
-            return OperatorStatus::HAS_OUTPUT;
-        }
-        checkBridge(run, status, "transform result");
-        std::unique_ptr<void, decltype(&scheduled_count_drop_page)> owner(page.handle, scheduled_count_drop_page);
-        const auto & header_ = run.aggregate_header;
-        require(owner && page.rows && page.width == header_.columns(), "invalid native aggregation transform page");
-        Columns columns(page.width);
-        for (size_t slot = 0; slot < page.width; ++slot)
-            columns[slot] = materialize(page.columns[slot], header_.getByPosition(slot).type, page.rows);
-        block = header_.cloneWithColumns(std::move(columns));
-        placeResult(boundary.get(), block, page.rows);
-        if (exec_context.isCancelled())
-        {
-            block = {};
-            close(run);
-            return OperatorStatus::CANCELLED;
-        }
-        return OperatorStatus::HAS_OUTPUT;
+        return read(block);
     }
 
 private:
-    bool scalar_reading = false;
+    OperatorStatus read(Block & block)
+    {
+        block = {};
+        if (!fragment)
+            return OperatorStatus::HAS_OUTPUT;
+        const int status = readBlock(plan->described.output, boundary.get(), block, [&](CountPage * page) {
+            return scheduled_count_read(fragment.get(), page);
+        });
+        switch (status)
+        {
+        case count_lane_needs_input:
+            return OperatorStatus::NEED_INPUT;
+        case count_lane_ended:
+            fragment.reset();
+            return OperatorStatus::HAS_OUTPUT;
+        case count_lane_cancelled:
+            fragment.reset();
+            return OperatorStatus::CANCELLED;
+        default:
+            origin->check(status, "transform result");
+            return OperatorStatus::HAS_OUTPUT;
+        }
+    }
+
+    const std::shared_ptr<const PreparedCount> plan;
+    const OriginPtr origin;
+    FragmentPtr fragment;
 };
 
-Run * bound(PipelineExecutorContext & exec, const AggregateContext * aggregate)
+// Bind `plan.described`. A plan that TiForth does not take fails the query.
+void bindBridgePlan(const Context & ctx, PreparedCount & prepared, bool final)
 {
-    auto * run = registeredExecutor(exec);
-    if (!run)
-        run = active.load();
-    if (!run)
-        return nullptr;
-    if (run->exec == &exec && run->aggregate == aggregate)
-        return run;
-    std::lock_guard lock(run->branches_mutex);
-    const auto it = run->branches.find(aggregate);
-    return it != run->branches.end() && it->second->exec == &exec ? it->second.get() : nullptr;
-}
-std::optional<size_t> projectBuildKey(
-    const Run * run, const Context & ctx, PipelineExecGroupBuilder & group,
-    const ExpressionActionsPtr & actions, const Names & keys, Block & projected)
-{
-    if (!run || &run->ctx != &ctx || !run->enabled || keys.size() != 1 || !isProjection(actions))
-        return {};
-    const Block input = group.getCurrentHeader();
-    if (!input.has(keys.front()))
-        return {};
-    const auto slot = input.getPositionByName(keys.front());
-    projected = input;
-    actions->execute(projected);
-    if (projected.columns() != 1 || !projected.has(keys.front()))
-        return {};
-    const auto & from = input.getByPosition(slot);
-    const auto & to = projected.getByName(keys.front());
-    if (!from.column || from.column != to.column || !from.type->equals(*to.type))
-        return {};
-    return slot;
-}
-// An aggregate that TiForth has no service for. TiFlash runs it, and its route
-// record names the inventory code and the cause.
-struct RouteDecline
-{
-    const char * code;
-    String text;
-};
-
-const tipb::Aggregation & originalAggregation(const Context & ctx, const String & executor_id)
-{
-    const tipb::Aggregation * original = nullptr;
-    ctx.getDAGContext()->dag_request.traverse([&](const tipb::Executor & node) {
-        if (node.executor_id() == executor_id && node.has_aggregation())
-            original = &node.aggregation();
-        return true;
-    });
-    bindingInvariant(original != nullptr, "missing original aggregate executor");
-    return *original;
-}
-
-// Pending failure reasons belong to the calling thread. Read them before
-// another bridge operation. A quota refusal carries the host's own exception.
-std::optional<TiForthBridge::ClassifiedFailure> takeFailureForStatus(int status)
-{
-    if (status == 0 || status == 1)
-        return {};
-    return TiForthBridge::takeClassifiedFailure();
-}
-
-std::optional<std::string> takeBindingFailure(int status)
-{
-    auto failure = takeFailureForStatus(status);
-    if (!failure)
-        return {};
-    if (failure->kind == TiForthBridge::FailureKind::Mismatch)
-        throw std::logic_error(
-            "internal error: TiForth aggregate bridge contract mismatch at binding: " + failure->reason);
-    return std::move(failure->reason);
-}
-
-// Opening a prepared plan can fail due to quota, cancellation or a broken
-// bridge contract. It cannot change the planner's choice of route.
-std::optional<std::string> takeOpenFailure(int status, bool host_error, const char * phase)
-{
-    auto failure = takeFailureForStatus(status);
-    if (!failure)
-        return {};
-    if (!host_error && failure->kind == TiForthBridge::FailureKind::Mismatch)
-        throw std::logic_error(
-            "internal error: TiForth aggregate bridge contract mismatch at " + std::string(phase) + ": "
-            + failure->reason);
-    return std::move(failure->reason);
-}
-
-using BoundCountPtr = std::unique_ptr<BoundCountPlan, decltype(&scheduled_count_drop_plan)>;
-
-BoundCountPtr bindBridgePlan(
-    const Context & ctx,
-    const Prepared & plan,
-    CountExecution execution,
-    bool final,
-    int & status)
-{
+    const auto & plan = prepared.described;
     const NativeCountPlan declarations{
         ctx.getSettingsRef().max_block_size,
         plan.fields.data(),
@@ -1163,87 +670,26 @@ BoundCountPtr bindBridgePlan(
         plan.output_groups.size(),
         plan.calls.data(),
         plan.calls.size(),
-        execution,
+        prepared.execution,
         final,
     };
     BoundCountPlan * bound = nullptr;
-    status = scheduled_count_bind(&declarations, &bound);
-    require(status != 0 || bound != nullptr, "missing bound aggregate plan");
-    return BoundCountPtr(bound, scheduled_count_drop_plan);
-}
-
-// Record a decline found before the route was committed. The aggregate runs
-// natively, and its route record carries the inventory code and the cause
-// (RouteLog.cpp, routes.md).
-void declineRoute(
-    Run & run, const Context & ctx, const LoggerPtr & log, const String & executor_id, const RouteDecline & decline)
-{
-    const String source = "tiflash_aggregate_binding";
-    const auto cause = TiForthBound::declineCause(source, decline.text);
-    TiForthBound::declineStage(ctx, executor_id, source, decline.text, decline.code);
-    ++run.native_aggregates;
-    run.native_aggregate_ids.push_back(executor_id);
-    run.declines.push_back({executor_id, decline.code, cause});
-    if (!TiForthBound::routeReceipt(ctx))
-        return;
-    Json record;
-    record.set("host", "tiflash");
-    record.set("stmt", TiForthBound::routeStatement(ctx));
-    record.set("plan_id", executor_id);
-    record.set("operator", "Aggregation");
-    record.set("switch", "on");
-    record.set("reason", decline.code);
-    record.set("cause", cause);
-    std::ostringstream line;
-    record.stringify(line);
-    TiForthBound::probeRecord(line.str());
-    LOG_INFO(log, "TiForth executor decline {}", line.str());
-}
-
-#ifndef TIFORTH_SERVER_ADAPTER
-// The classic driver has no temporary files, so TiFlash runs an aggregate that may
-// spill. TiDB sends a spill ratio with every request, but the query is in auto spill
-// mode only when it also has a memory limit (prepareQueryLevelMemoryTracker).
-std::optional<RouteDecline> declineSpill(const Context & ctx, CountExecution execution)
-{
-    const bool automatic = ctx.getDAGContext()->isInAutoSpillMode();
-    if (ctx.getSettingsRef().max_bytes_before_external_group_by != 0
-        || (automatic && execution == CountExecution::Breaker))
-        return RouteDecline{"F21", "native aggregation spill without a bound spill service"};
-    if (automatic && execution != CountExecution::Streaming)
-        return RouteDecline{"F21", "local native automatic spill without a bound spill service"};
-    return {};
-}
-#endif
-} // namespace
-
-struct PreparedCount
-{
-    explicit PreparedCount(CountExecution execution_)
-        : execution(execution_)
-    {}
-
-    struct Prefix
+    const int status = scheduled_count_bind(&declarations, &bound);
+    prepared.bound.reset(bound);
+    if (status == 0)
+        return require(bound != nullptr, "missing bound aggregate plan");
+    std::optional<std::string> reason;
+    if (auto failure = TiForthBridge::takeClassifiedFailure())
     {
-        TiForthBound::ExpressionInput expressions;
-        Block aggregate_input;
-    };
-    const CountExecution execution;
-    std::optional<Prepared> descriptor;
-    BoundCountPtr bound{nullptr, scheduled_count_drop_plan};
-    std::optional<RouteDecline> decline;
-    std::optional<Prefix> prefix;
-};
+        if (failure->kind == TiForthBridge::FailureKind::Mismatch)
+            throw std::logic_error(
+                "internal error: TiForth aggregate bridge contract mismatch at binding: " + failure->reason);
+        reason = std::move(failure->reason);
+    }
+    throw std::runtime_error(TiForthBridge::describeFailure("scheduled multi-lane COUNT failed at binding", reason));
+}
 
-PhysicalPlanNodePtr fragmentSource(const PreparedCount * prepared)
-{ return prepared && prepared->prefix ? prepared->prefix->expressions.source : nullptr; }
-
-Names aggregateInputs(const PreparedCount * prepared)
-{ return prepared && prepared->descriptor ? prepared->descriptor->input : Names{}; }
-
-namespace
-{
-std::optional<PreparedCount::Prefix> preparePrefix(
+std::optional<TiForthBound::ExpressionInput> preparePrefix(
     const BoundCountPlan * bound,
     const Prepared & aggregate,
     const PhysicalPlanNodePtr & child,
@@ -1298,17 +744,15 @@ std::optional<PreparedCount::Prefix> preparePrefix(
             exports.size()))
         return {};
 
-    return PreparedCount::Prefix{std::move(*expressions), actions->getSampleBlock()};
+    return expressions;
 }
 } // namespace
 
-// Only the server's driver runs the expressions in front of an aggregate as its
-// input. The classic one opens the aggregate alone, so they keep their own stage.
-#ifdef TIFORTH_SERVER_ADAPTER
-constexpr bool folds_input = true;
-#else
-constexpr bool folds_input = false;
-#endif
+PhysicalPlanNodePtr fragmentSource(const PreparedCount * plan)
+{ return plan && plan->prefix ? plan->prefix->source : nullptr; }
+
+Names aggregateInputs(const PreparedCount * plan)
+{ return plan ? plan->described.input : Names{}; }
 
 std::shared_ptr<const PreparedCount> prepareAggregate(
     const Context & ctx,
@@ -1323,53 +767,27 @@ std::shared_ptr<const PreparedCount> prepareAggregate(
     const std::unordered_map<String, TiDB::TiDBCollatorPtr> & collators,
     const KeyRefAggFuncMap & key_ref_agg_func,
     const AggFuncRefKeyMap & agg_func_ref_key,
-    const Names & planner_call_names)
+    const Names & call_names)
 {
-    const auto * dag = ctx.getDAGContext();
-#ifdef TIFORTH_SERVER_ADAPTER
-    if (!dag || !dag->tiforth.enabled || dag->getExecutionMode() != ExecutionMode::Pipeline)
+    if (!TiForthBound::enabled(ctx) || ctx.getDAGContext()->getExecutionMode() != ExecutionMode::Pipeline)
         return {};
-#else
-    // The classic fixture builds against stock TiFlash, whose DAGContext has no
-    // TiForth switch; its registration below decides instead.
-    if (!dag || dag->getExecutionMode() != ExecutionMode::Pipeline)
-        return {};
-#endif
-    const auto * fixture = active.load();
-    const bool classic = fixture && &fixture->ctx == &ctx;
-    if (classic ? !fixture->enabled : !TiForthBound::registered(ctx))
-        return {};
-
-    const Names * call_names = &planner_call_names;
-#ifdef TIFORTH_COUNT_GTEST_ACCOUNT
-    if (classic && fixture->planner_call_names)
-        call_names = &*fixture->planner_call_names;
-#endif
-    const auto & aggregate_call_names = *call_names;
-    auto plan = std::make_shared<PreparedCount>(execution);
-#ifndef TIFORTH_SERVER_ADAPTER
-    plan->decline = declineSpill(ctx, execution);
-    if (plan->decline)
-        return plan;
-#endif
     // TiDB marks no phase on an aggregate without functions. Its groups are
     // the same rows in either phase, and only a partial one passes them through.
     const bool final_calls = final && aggregation.agg_func_size() != 0;
     auto numbered = aggregates;
     AggregationInterpreterHelper::fillArgColumnNumbers(numbered, before_aggregate->getSampleBlock());
-    plan->descriptor.emplace(
-        Binder(ctx, executor_id, aggregation, child->getSampleBlock(), *before_aggregate, numbered, final_calls)
-            .bind(execution, keys, collators, key_ref_agg_func, agg_func_ref_key, aggregate_call_names));
-    int status = 0;
-    plan->bound = bindBridgePlan(ctx, *plan->descriptor, execution, final_calls, status);
-    if (status != 0)
-        failBridge(Audit{}, status, "binding", takeBindingFailure(status));
-    if (execution == CountExecution::Breaker && !classic)
+    auto plan = std::make_shared<PreparedCount>(PreparedCount{
+        .execution = execution,
+        .described
+        = Binder(ctx, executor_id, aggregation, child->getSampleBlock(), *before_aggregate, numbered, final_calls)
+              .bind(execution, keys, collators, key_ref_agg_func, agg_func_ref_key, call_names),
+    });
+    bindBridgePlan(ctx, *plan, final_calls);
+    if (execution == CountExecution::Breaker)
     {
-        if (folds_input)
-            plan->prefix = preparePrefix(plan->bound.get(), *plan->descriptor, child, before_aggregate);
+        plan->prefix = preparePrefix(plan->bound.get(), plan->described, child, before_aggregate);
         if (plan->prefix)
-            TiForthBound::recordFoldedInput(ctx, executor_id, plan->prefix->expressions.members);
+            TiForthBound::recordFoldedInput(ctx, executor_id, plan->prefix->members);
         else
             TiForthBound::recordSegmentCut(ctx, executor_id, child);
     }
@@ -1378,82 +796,6 @@ std::shared_ptr<const PreparedCount> prepareAggregate(
 
 namespace
 {
-struct StartedTransforms
-{
-    std::vector<TransformLane> lanes;
-    // The first lane whose construction failed for a reason reported once
-    // the route is committed.
-    int status = 0;
-    std::optional<std::string> reason;
-    std::shared_ptr<Audit> audit;
-};
-
-// Construct the fragment before the transform's route is committed. The
-// same SQL plan opens every scalar lane or one grouped task group; actual
-// task counts affect execution state only.
-StartedTransforms startTransforms(
-    PipelineExecutorContext & exec,
-    const Prepared & plan,
-    const BoundCountPlan * bound,
-    size_t lanes,
-    [[maybe_unused]] const std::shared_ptr<Audit> & fixture_grants)
-{
-    StartedTransforms started;
-    require(lanes && bound, "missing native aggregate transform plan or lanes");
-    started.lanes.resize(lanes);
-    const auto & tracker = exec.getMemoryTracker();
-    if (!plan.groups.empty())
-    {
-        std::vector<std::unique_ptr<Origin>> owners;
-        std::vector<FlashCountHost> hosts;
-        std::vector<CountFragment *> fragments(lanes);
-        owners.reserve(lanes);
-        hosts.reserve(lanes);
-        for (auto & lane : started.lanes)
-        {
-            auto owner = std::make_unique<Origin>(tracker, lane.audit, exec, false);
-#ifdef TIFORTH_COUNT_GTEST_ACCOUNT
-            owner->fixture_grants = fixture_grants;
-#endif
-            owners.push_back(std::move(owner));
-            hosts.push_back({owners.back().get(), allocate, release, dropOrigin});
-        }
-        for (auto & owner : owners)
-            owner.release();
-        started.status = scheduled_count_transform_group_open(bound, hosts.data(), lanes, cancelled, fragments.data());
-        for (size_t lane = 0; lane < lanes; ++lane)
-            started.lanes[lane].fragment.reset(fragments[lane]);
-        if (started.status != 0)
-        {
-            const auto failed = std::find_if(started.lanes.begin(), started.lanes.end(), [](const auto & lane) {
-                return static_cast<bool>(lane.audit->error);
-            });
-            const bool host_error = failed != started.lanes.end();
-            started.audit = host_error ? failed->audit : started.lanes.front().audit;
-            started.reason = takeOpenFailure(started.status, host_error, "transform initialization");
-        }
-        return started;
-    }
-    // Scalar Local has its own per-lane build/merge/result lifecycle.
-    for (auto & lane : started.lanes)
-    {
-        auto origin = std::make_unique<Origin>(tracker, lane.audit, exec, false);
-        CountFragment * fragment = nullptr;
-        const auto status
-            = scheduled_count_open(bound, {origin.release(), allocate, release, dropOrigin}, cancelled, &fragment);
-        lane.fragment.reset(fragment);
-        if (status != 0)
-        {
-            started.reason = takeOpenFailure(status, static_cast<bool>(lane.audit->error), "transform initialization");
-            started.status = status;
-            started.audit = lane.audit;
-            break;
-        }
-    }
-    return started;
-}
-
-#ifdef TIFORTH_SERVER_ADAPTER
 // Where and when the lanes of a keyed aggregate write their groups: one for all lanes
 // that build together, and one for each lane of a fine-grained aggregate. Empty when
 // TiFlash keeps the groups in memory, as it always does those of an aggregate that
@@ -1461,16 +803,16 @@ StartedTransforms startTransforms(
 std::vector<std::shared_ptr<TiForthSpill::AggregateSpill>> aggregateSpills(
     const Context & ctx,
     PipelineExecutorContext & exec,
-    const PreparedCount & prepared,
+    const PreparedCount & plan,
     size_t lanes,
     const String & executor_id,
     const LoggerPtr & log)
 {
     const size_t threshold = ctx.getSettingsRef().max_bytes_before_external_group_by;
     const bool automatic = ctx.getDAGContext()->isInAutoSpillMode();
-    const bool fine_grained = prepared.execution == CountExecution::Local;
-    if ((!threshold && !automatic) || prepared.descriptor->groups.empty()
-        || !(fine_grained || prepared.execution == CountExecution::Breaker))
+    const bool fine_grained = plan.execution == CountExecution::Local;
+    if ((!threshold && !automatic) || plan.described.groups.empty()
+        || !(fine_grained || plan.execution == CountExecution::Breaker))
         return {};
     const auto files
         = TiForthSpill::openFiles(ctx, fmt::format("{}_{}_aggregation", log->identifier(), executor_id), log);
@@ -1497,474 +839,218 @@ std::vector<std::shared_ptr<TiForthSpill::AggregateSpill>> aggregateSpills(
     return spills;
 }
 
-OpenedLanes openLanes(
+// Open the lanes of a fragment that builds and merges.
+std::unique_ptr<Run> openLanes(
     const Context & ctx,
     PipelineExecutorContext & exec,
-    const PreparedCount & prepared,
+    const std::shared_ptr<const PreparedCount> & plan,
     size_t lanes,
-    std::shared_ptr<TiForthSpill::AggregateSpill> spill)
+    std::shared_ptr<TiForthSpill::AggregateSpill> spill,
+    const String & executor_id,
+    const std::shared_ptr<TiForthBound::FragmentBoundaryReceipt> & receipt)
 {
-    OpenedLanes opened{
-        .origin = std::make_shared<ParallelCountOrigin>(exec, ctx),
+    std::unique_ptr<Run> run(new Run{
+        .plan = plan,
+        .origin = std::make_shared<Origin>(exec, ctx, *plan),
+        .executor_id = executor_id,
+        .receipt = receipt,
+        .input = plan->prefix ? plan->prefix->columns->input_names : plan->described.input,
         .spill = std::move(spill),
-    };
-    auto & origin = opened.origin;
+    });
+    auto & origin = *run->origin;
     std::optional<NativeCountPrefix> prefix;
-    if (prepared.prefix)
+    if (plan->prefix)
     {
-        const auto & input = prepared.prefix->expressions;
+        const auto & input = *plan->prefix;
         prefix.emplace(NativeCountPrefix{
             input.pipes.data(),
             input.pipes.size(),
             input.columns->input_names.size(),
             input.columns->exports.data(),
             input.columns->exports.size(),
-            {origin.get(), reportParallelCondition, calledParallelExpression},
+            {&origin, reportCondition, calledExpression},
         });
-        origin->expressions.reserve(lanes);
+        origin.expressions.reserve(lanes);
         for (size_t lane = 0; lane < lanes; ++lane)
-            origin->expressions.emplace_back(input.members.size());
+            origin.expressions.emplace_back(input.members.size());
     }
     std::optional<CountSpill> files;
-    if (opened.spill)
+    if (run->spill)
+    {
+        origin.files = run->spill->files;
         files.emplace(CountSpill{
-            TiForthSpill::bridge(opened.spill->files),
-            opened.spill.get(),
+            TiForthSpill::bridge(run->spill->files),
+            run->spill.get(),
             TiForthSpill::AggregateSpill::requested,
         });
-    // Keep an owner in C++ through initialization so a Rust bind error
-    // can still propagate the originating tracker exception.
-    auto * owner = new std::shared_ptr<ParallelCountOrigin>(origin);
-    ParallelCountFragment * started = nullptr;
+    }
+    ParallelCountFragment * fragment = nullptr;
     size_t stages = 0;
-    opened.status = scheduled_count_parallel_open(
-        prepared.bound.get(),
+    const int status = scheduled_count_parallel_open(
+        plan->bound.get(),
         prefix ? &*prefix : nullptr,
         files ? &*files : nullptr,
-        {owner, allocateParallel, releaseParallel, dropParallelHandle},
+        exportHost(run->origin),
         lanes,
-        cancelledParallel,
-        opened.barriers->exports(),
-        &started,
+        cancelled,
+        run->barriers.exports(),
+        &fragment,
         &stages,
-        &opened.outputs);
-    opened.fragment.reset(started);
-    opened.barriers->expect(exec, stages);
-    opened.failure = takeOpenFailure(opened.status, static_cast<bool>(parallelError(*origin)), "initialization");
-    return opened;
+        &run->outputs);
+    run->fragment.reset(fragment);
+    origin.checkOpen(status);
+    require(run->fragment && run->outputs, "missing multi-lane HashAgg");
+    run->barriers.expect(exec, stages);
+    return run;
 }
-#endif
 
-bool installBuild(
-    Run * run,
-    const Context & ctx,
-    PipelineExecutorContext & exec,
-    PipelineExecGroupBuilder & group,
-    const LoggerPtr & log,
-    const String & executor_id,
-    const AggregateContext * aggregate,
-    const Block & input_header,
-    const Names & keys,
-    const AggregateDescriptions & aggregates,
-    const std::optional<size_t> & projected_key,
-    const PreparedCount * prepared)
+// Whether `actions` only drop columns, all but the key `key`. The aggregate then
+// reads the key from the blocks as they are.
+bool onlyKeepsKey(const ExpressionActionsPtr & actions, const Block & input, const String & key)
 {
-    if (!run || &run->ctx != &ctx)
+    const auto positions = [](const auto & action) {
+        return action.type == ExpressionAction::PROJECT || action.type == ExpressionAction::REMOVE_COLUMN
+            || action.type == ExpressionAction::COPY_COLUMN;
+    };
+    if (!actions || !input.has(key)
+        || !std::all_of(actions->getActions().begin(), actions->getActions().end(), positions))
         return false;
-    require(!run->exec, "duplicate physical aggregate binding");
-#ifdef TIFORTH_COUNT_GTEST_ACCOUNT
-    run->mock_scan_buffer_bytes = observeMockScan(*group.getCurBuilder(0).source_op, run->mock_scan_page_rows);
-    if (run->mock_scan_page_rows)
-    {
-        auto tracker = ctx.getProcessListElement()->getMemoryTrackerPtr();
-        tracker->setLimit(tracker->getLimit() + run->mock_scan_buffer_bytes);
-    }
-#endif
-    if (run->traced)
-    {
-        run->input_header = input_header;
-        if (keys.size() == 1)
-            run->key = input_header.getByName(keys.front()).name;
-        if (aggregates.size() == 1)
-            run->args = aggregates.front().arguments.size();
-    }
-    if (!run->enabled)
-    {
-        run->exec = &exec;
-        ++run->native_aggregates;
-        run->native_aggregate_ids.push_back(executor_id);
+    auto kept = input;
+    actions->execute(kept);
+    if (kept.columns() != 1 || !kept.has(key))
         return false;
-    }
-    if (!prepared)
-        return false;
-    const size_t build_lanes = group.concurrency();
-    bindingInvariant(build_lanes > 0, "a native aggregate without a build lane");
-    bool parallel = false;
-#ifdef TIFORTH_SERVER_ADAPTER
-    // The server opens the same build and merge phases at any DOP. The
-    // fixture trace still needs its dedicated queue and audit hooks.
-    parallel = !run->traced;
-#endif
-    // Only the classic driver lacks multiple build lanes. This execution
-    // constraint does not cause a second SQL binding.
-    if (!parallel && build_lanes != 1)
-    {
-        declineRoute(
-            *run,
-            ctx,
-            log,
-            executor_id,
-            {"F19", "a native concurrency that requires multiple build lanes"});
-        return false;
-    }
-    if (prepared->decline)
-    {
-        declineRoute(*run, ctx, log, executor_id, *prepared->decline);
-        return false;
-    }
-
-    require(prepared->execution == CountExecution::Breaker, "expected a planned blocking aggregate");
-    const auto & plan = *prepared->descriptor;
-    const auto * bound = prepared->bound.get();
-    for (const auto & name : plan.input)
-        bindingInvariant(input_header.has(name), "a planned aggregate input was pruned");
-
-    FragmentPtr fragment{nullptr, scheduled_count_drop};
-    int status = 0;
-    std::optional<std::string> failure;
-#ifdef TIFORTH_SERVER_ADAPTER
-    OpenedLanes opened;
-    if (parallel)
-    {
-        auto spills = aggregateSpills(ctx, exec, *prepared, build_lanes, executor_id, log);
-        opened = openLanes(ctx, exec, *prepared, build_lanes, spills.empty() ? nullptr : std::move(spills.front()));
-    }
-    else
-#endif
-    {
-        require(!prepared->prefix, "this driver does not run the expressions in front of an aggregate");
-        const auto & tracker = exec.getMemoryTracker();
-        auto origin = std::make_unique<Origin>(tracker, run->audit, exec, run->retain_page != 0);
-        CountFragment * started = nullptr;
-        status = scheduled_count_open(bound, {origin.release(), allocate, release, dropOrigin}, cancelled, &started);
-        fragment.reset(started);
-        failure = takeOpenFailure(status, static_cast<bool>(run->audit->error), "build initialization");
-    }
-
-    // Commit the route.
-    run->exec = &exec;
-    run->route = Route::Unsupported;
-    ++run->bind_attempts;
-    run->bound_executor_id = executor_id;
-    run->submitted_aggregations.push_back(originalAggregation(ctx, executor_id).SerializeAsString());
-    run->boundary_receipt = TiForthBound::fragmentBoundaryReceipt(ctx, executor_id, log->identifier());
-    run->aggregate_header = plan.output;
-    run->input_names = plan.input;
-    run->hashed_input = plan.hashed_input;
-    run->call_error = plan.error;
-    run->scalar_count_layout = plan.groups.size() == 1 && plan.output_groups.size() == 1 && plan.calls.size() == 1
-        && removeNullable(input_header.getByName(run->input_names[plan.groups[0]]).type)->getTypeId()
-            == TypeIndex::Int64;
-    if (projected_key)
-        run->input_names[plan.groups.front()] = group.getCurrentHeader().getByPosition(*projected_key).name;
-    if (prepared->prefix)
-        run->input_names = prepared->prefix->expressions.columns->input_names;
-#ifdef TIFORTH_SERVER_ADAPTER
-    if (parallel)
-    {
-        opened.moveTo(*run);
-        if (prepared->prefix)
-        {
-            Names ids;
-            for (const auto & [id, op] : prepared->prefix->expressions.members)
-                ids.push_back(id);
-            std::vector<const TiForthBound::FoldedProfile *> profiles;
-            for (const auto & profile : opened.origin->expressions)
-                profiles.push_back(&profile);
-            TiForthBound::FoldedProfile::publish(*ctx.getDAGContext(), ids, profiles);
-        }
-        run->route = Route::Selected;
-        run->aggregate = aggregate;
-        run->folded_input_projection = projected_key.has_value() || prepared->prefix.has_value();
-        size_t lane = 0;
-        group.transform([&](auto & builder) {
-            auto sink = std::make_unique<ParallelBuild>(exec, log->identifier(), *run, lane++);
-            TiForthBound::linkLane(builder, *sink);
-            builder.setSinkOp(std::move(sink));
-        });
-        return true;
-    }
-#endif
-    run->fragment = std::move(fragment);
-    run->route = Route::Selected;
-    if (status != 0)
-        failBridge(*run, status, "build initialization", failure);
-    require(static_cast<bool>(run->fragment), "missing bound HashAgg");
-    run->aggregate = aggregate;
-    run->folded_input_projection = projected_key.has_value();
-    auto & builder = group.getCurBuilder(0);
-    auto sink = std::make_unique<Build>(exec, log->identifier(), *run);
-    TiForthBound::linkLane(builder, *sink);
-    builder.setSinkOp(std::move(sink));
-    return true;
+    const auto & from = input.getByName(key).column;
+    return from && from == kept.getByName(key).column;
 }
 } // namespace
 
-void registerQuery(Run & run)
-{
-    std::lock_guard lock(queries_mutex);
-    require(queries.emplace(&run.ctx, QueryRun{run}).second, "duplicate grouped aggregate registration");
-}
-
-void unregisterQuery(Run & run)
-{
-    std::lock_guard lock(queries_mutex);
-    const auto query = queries.find(&run.ctx);
-    if (query->second.executor)
-        executors.erase(query->second.executor);
-    queries.erase(query);
-}
-
-bool bindBuild(
+std::shared_ptr<Run> bindBuild(
     const Context & ctx,
     PipelineExecutorContext & exec,
     PipelineExecGroupBuilder & group,
     const LoggerPtr & log,
     const String & executor_id,
-    const AggregateContext * aggregate,
     const ExpressionActionsPtr & actions,
-    Block & input_header,
     const Names & keys,
-    AggregateDescriptions & aggregates,
-    const PreparedCount * prepared)
+    const std::shared_ptr<const PreparedCount> & plan)
 {
-    auto * query = registeredQuery(ctx, exec);
-    auto * run = query ? query : active.load();
-    const auto * prefix = prepared && prepared->prefix ? &*prepared->prefix : nullptr;
-    if (prefix)
-        require(query && query->enabled, "a folded aggregate input requires the Pipeline query registration");
-    // Each build and convergence pair owns its fragment. The older fixture
-    // uses the root Run for its traced single-aggregate contract.
-    if (run && &run->ctx == &ctx
-        && (query || (!run->traced && ctx.getDAGContext()->dag_request.rootExecutor().has_join())))
-    {
-        std::lock_guard lock(run->branches_mutex);
-        if (!run->enabled)
-        {
-            ++run->native_aggregates;
-            run->native_aggregate_ids.push_back(executor_id);
-#ifdef TIFORTH_COUNT_GTEST_ACCOUNT
-            ++run->native_nested_aggregates;
-#endif
-            run = nullptr;
-        }
-        else
-        {
-            auto & branch = run->branches[aggregate];
-            require(!branch, "duplicate aggregate in branch");
-            branch = std::make_unique<Run>(ctx, true, false, 0);
-            run = branch.get();
-        }
-    }
-    const auto projected_key = !prepared || prepared->decline || prefix
-        ? std::optional<size_t>{}
-        : projectBuildKey(run, ctx, group, actions, keys, input_header);
-    if (prefix)
-    {
-        input_header = prefix->aggregate_input;
-    }
-    else if (!projected_key)
-    {
+    require(plan->execution == CountExecution::Breaker, "expected a planned blocking aggregate");
+    if (!plan->prefix && !(keys.size() == 1 && onlyKeepsKey(actions, group.getCurrentHeader(), keys.front())))
         executeExpression(exec, group, actions, log);
-        input_header = group.getCurrentHeader();
-    }
-    AggregationInterpreterHelper::fillArgColumnNumbers(aggregates, input_header);
-    // A declined route returns false like any native one: the host then
-    // applies the projection it left unapplied.
-    const bool selected = installBuild(
-        run,
+    const auto header = group.getCurrentHeader();
+
+    const size_t lanes = group.concurrency();
+    bindingInvariant(lanes > 0, "a native aggregate without a build lane");
+    auto spills = aggregateSpills(ctx, exec, *plan, lanes, executor_id, log);
+    const std::shared_ptr<Run> run = openLanes(
         ctx,
         exec,
-        group,
-        log,
+        plan,
+        lanes,
+        spills.empty() ? nullptr : std::move(spills.front()),
         executor_id,
-        aggregate,
-        input_header,
-        keys,
-        aggregates,
-        projected_key,
-        prepared);
-    if (projected_key && !selected)
-        executeExpression(exec, group, actions, log);
-    return selected;
-}
-
-bool bindTransform(
-    const Context & ctx,
-    PipelineExecutorContext & exec,
-    PipelineExecGroupBuilder & group,
-    const LoggerPtr & log,
-    const String & executor_id,
-    const Block & input,
-    const PreparedCount * prepared)
-{
-    auto * query = registeredQuery(ctx, exec);
-    auto * run = query ? query : active.load();
-    if (!run || &run->ctx != &ctx)
-        return false;
-    if (!run->enabled || !prepared)
+        TiForthBound::fragmentBoundaryReceipt(ctx, executor_id, log->identifier()));
+    for (const auto & name : run->input)
+        bindingInvariant(header.has(name), "a planned aggregate input was pruned");
+    if (plan->prefix)
     {
-        std::lock_guard lock(run->branches_mutex);
-        ++run->native_aggregates;
-        run->native_aggregate_ids.push_back(executor_id);
-        return false;
+        Names ids;
+        for (const auto & [id, op] : plan->prefix->members)
+            ids.push_back(id);
+        std::vector<const TiForthBound::FoldedProfile *> profiles;
+        for (const auto & profile : run->origin->expressions)
+            profiles.push_back(&profile);
+        TiForthBound::FoldedProfile::publish(*ctx.getDAGContext(), ids, profiles);
     }
-    if (prepared->decline)
-    {
-        std::lock_guard lock(run->branches_mutex);
-        declineRoute(*run, ctx, log, executor_id, *prepared->decline);
-        return false;
-    }
-    const auto execution = prepared->execution;
-    require(execution != CountExecution::Breaker, "expected a planned aggregate transform");
-    const auto & plan = *prepared->descriptor;
-    for (const auto & name : plan.input)
-        bindingInvariant(input.has(name), "a planned aggregate input was pruned");
-    StartedTransforms started;
-#ifdef TIFORTH_SERVER_ADAPTER
-    std::vector<OpenedLanes> spilling;
-    for (auto & spill : aggregateSpills(ctx, exec, *prepared, group.concurrency(), executor_id, log))
-        spilling.push_back(openLanes(ctx, exec, *prepared, 1, std::move(spill)));
-    if (spilling.empty())
-#endif
-        // Each task keeps its own input and allocator error state.
-        started = startTransforms(
-            exec,
-            plan,
-            prepared->bound.get(),
-            group.concurrency(),
-#ifdef TIFORTH_COUNT_GTEST_ACCOUNT
-            query ? nullptr : run->audit
-#else
-        nullptr
-#endif
-        );
-
-    // Commit the route.
-    if (query)
-    {
-        auto transform = std::make_unique<Run>(ctx, true, false, 0);
-        run = transform.get();
-        std::lock_guard lock(query->branches_mutex);
-        query->transforms.push_back(std::move(transform));
-    }
-    run->exec = &exec;
-    run->route = Route::Selected;
-    ++run->bind_attempts;
-    run->bound_executor_id = executor_id;
-    run->submitted_aggregations.push_back(originalAggregation(ctx, executor_id).SerializeAsString());
-    if (started.status != 0)
-    {
-        started.audit->failure_phase = "transform initialization";
-        failBridge(*started.audit, started.status, "transform initialization", started.reason);
-    }
-    const auto receipt = TiForthBound::fragmentBoundaryReceipt(ctx, executor_id, log->identifier());
     size_t lane = 0;
     group.transform([&](auto & builder) {
-        const size_t index = lane++;
-        const auto append = [&](auto transform) {
-            TiForthBound::linkLane(builder, *transform);
-            builder.appendTransformOp(std::move(transform));
-            ++run->pipe_transforms;
-        };
-#ifdef TIFORTH_SERVER_ADAPTER
-        if (!spilling.empty())
-            return append(std::make_unique<SpillingTransform>(
-                exec,
-                log->identifier(),
-                ctx,
-                plan,
-                std::move(spilling.at(index)),
-                executor_id,
-                index,
-                receipt));
-#endif
-        append(std::make_unique<AggregateTransform>(
-            exec,
-            log->identifier(),
-            ctx,
-            plan,
-            std::move(started.lanes.at(index)),
-            execution,
-            plan.groups.empty(),
-            executor_id,
-            index,
-            receipt));
+        auto sink = std::make_unique<BuildSink>(exec, log->identifier(), run, lane++);
+        TiForthBound::linkLane(builder, *sink);
+        builder.setSinkOp(std::move(sink));
     });
-    return true;
+    return run;
 }
 
-bool finishBuild(PipelineExecutorContext & exec, const AggregateContext * aggregate)
+void finishBuild(PipelineExecutorContext & exec, Run & run)
 {
-    auto * run = bound(exec, aggregate);
-    if (!run)
-        return false;
-    if (exec.isCancelled())
-        return true;
-#ifdef TIFORTH_SERVER_ADAPTER
-    if (run->parallel_fragment)
-    {
-        checkParallel(*run, scheduled_count_parallel_publish(run->parallel_fragment.get()), "publish");
-        return true;
-    }
-#endif
-    require(run->seals == 1 && run->fragment, "build-complete event before native EOF");
-    checkBridge(*run, scheduled_count_merge(run->fragment.get()), "frontend");
-    ++run->merges;
-    if (run->traced)
-        run->merge_thread = threadId();
-    return true;
+    if (!exec.isCancelled())
+        run.publish();
 }
 
-bool bindResult(
+void bindResult(
     PipelineExecutorContext & exec,
     PipelineExecGroupBuilder & group,
     const String & req,
-    const AggregateContext * aggregate,
-    const ExpressionActionsPtr & actions,
-    bool & folded_projection)
+    const std::shared_ptr<const Run> & run)
 {
-    auto * run = bound(exec, aggregate);
-    if (!run)
-        return false;
-#ifdef TIFORTH_SERVER_ADAPTER
-    if (run->parallel_fragment)
-    {
-        require(group.empty(), "unexpected input before COUNT convergence");
-        run->folded_result_projection = folded_projection = false;
-        for (size_t lane = 0; lane < run->parallel_outputs; ++lane)
-            group.addConcurrency(std::make_unique<ParallelResult>(exec, req, *run, lane));
-        return true;
-    }
-#endif
-    require(run->merges == 1 && run->fragment && group.empty(), "convergence before merge");
-    auto source = std::make_unique<Result>(exec, req, *run);
-    run->folded_result_projection = folded_projection = source->project(actions);
-    group.addConcurrency(std::move(source));
-    return true;
+    require(group.empty(), "unexpected input before COUNT convergence");
+    for (size_t lane = 0; lane < run->outputs; ++lane)
+        group.addConcurrency(std::make_unique<ResultSource>(exec, req, run, lane));
 }
 
-bool projectResult(PipelineExecutorContext & exec, PipelineExecGroupBuilder & group, const ExpressionActionsPtr & actions)
+void bindTransform(
+    const Context & ctx,
+    PipelineExecutorContext & exec,
+    PipelineExecGroupBuilder & group,
+    const LoggerPtr & log,
+    const String & executor_id,
+    const std::shared_ptr<const PreparedCount> & plan)
 {
-    auto * fixture = active.load();
-    if (!registeredExecutor(exec) && (!fixture || fixture->exec != &exec || fixture->route != Route::Selected))
-        return false;
-    if (group.concurrency() != 1)
-        return false;
-    auto & builder = group.getCurBuilder(0);
-    if (!builder.transform_ops.empty() || builder.sink_op)
-        return false;
-    auto * source = dynamic_cast<Result *>(builder.source_op.get());
-    return source && source->projectFinal(actions);
+    require(plan->execution != CountExecution::Breaker, "expected a planned aggregate transform");
+    const auto & described = plan->described;
+    const auto input = group.getCurrentHeader();
+    for (const auto & name : described.input)
+        bindingInvariant(input.has(name), "a planned aggregate input was pruned");
+    const size_t lanes = group.concurrency();
+    const auto receipt = TiForthBound::fragmentBoundaryReceipt(ctx, executor_id, log->identifier());
+    const auto append = [&](auto op, auto & builder) {
+        TiForthBound::linkLane(builder, *op);
+        builder.appendTransformOp(std::move(op));
+    };
+
+    auto spills = aggregateSpills(ctx, exec, *plan, lanes, executor_id, log);
+    if (described.groups.empty())
+        spills.resize(lanes);
+    size_t lane = 0;
+    if (!spills.empty())
+    {
+        std::vector<std::unique_ptr<Run>> runs;
+        runs.reserve(lanes);
+        for (auto & spill : spills)
+            runs.push_back(openLanes(ctx, exec, plan, 1, std::move(spill), executor_id, receipt));
+        group.transform([&](auto & builder) {
+            append(std::make_unique<LoneLane>(exec, log->identifier(), std::move(runs[lane]), lane), builder);
+            ++lane;
+        });
+        return;
+    }
+
+    const auto origin = std::make_shared<Origin>(exec, ctx, *plan);
+    std::vector<FlashCountHost> hosts;
+    hosts.reserve(lanes);
+    std::vector<CountFragment *> opened(lanes);
+    for (size_t i = 0; i < lanes; ++i)
+        hosts.push_back(exportHost(origin));
+    const int status
+        = scheduled_count_transform_group_open(plan->bound.get(), hosts.data(), lanes, cancelled, opened.data());
+    std::vector<FragmentPtr> fragments;
+    fragments.reserve(lanes);
+    for (auto * fragment : opened)
+        fragments.emplace_back(fragment, scheduled_count_drop);
+    origin->checkOpen(status);
+    group.transform([&](auto & builder) {
+        append(
+            std::make_unique<TransformLane>(
+                exec,
+                log->identifier(),
+                executor_id,
+                plan,
+                origin,
+                std::move(fragments[lane]),
+                lane,
+                receipt),
+            builder);
+        ++lane;
+    });
 }
 } // namespace DB::TiForthCount

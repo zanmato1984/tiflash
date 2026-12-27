@@ -58,7 +58,6 @@ use tiforth_types::{
 };
 
 use crate::stages::{Stages, Turn};
-use driver::Stage;
 use spill::NativeCountSpill;
 type ResultCode = Result<i32, Error>;
 const FAILED: i32 = 2;
@@ -262,7 +261,6 @@ struct Slot {
     page: Option<Batch>,
     wait: Option<SharedResumer>,
     eof: bool,
-    calls: usize,
 }
 struct Terminals {
     input: Box<[Mutex<Slot>]>,
@@ -346,23 +344,13 @@ impl NativeInput {
     }
 }
 
+/// One lane of an aggregate that hands results on while it reads its input.
 pub struct Fragment {
     lane: usize,
     input: NativeInput,
     terminals: Arc<Terminals>,
-    stage: Stage,
-    borrowed: usize,
-    merges: usize,
-    runnable_inputs: usize,
-}
-
-#[repr(C)]
-#[derive(Default)]
-pub struct Stats {
-    borrowed: usize,
-    merges: usize,
-    reads: usize,
-    runnable_inputs: usize,
+    /// Shared by all lanes.
+    stages: Arc<Stages<Types>>,
 }
 
 #[repr(C)]
@@ -371,13 +359,27 @@ pub struct Page {
     width: usize,
     rows: usize,
     handle: *mut c_void,
-    eof_after: bool,
     /// In: the host lane's receipt boundary, kept in the page; null without
     /// the route receipt.
     boundary: *mut Boundary,
 }
 
+#[cfg(test)]
+impl Page {
+    fn empty() -> Self {
+        Self {
+            columns: std::ptr::null(),
+            width: 0,
+            rows: 0,
+            handle: std::ptr::null_mut(),
+            boundary: std::ptr::null_mut(),
+        }
+    }
+}
+
 struct OutputPage {
+    /// Holds the buffers that `columns` point to.
+    #[cfg_attr(not(test), expect(dead_code))]
     batch: Arc<RecordBatch>,
     columns: Vec<arrays::Output>,
 }
@@ -442,11 +444,6 @@ fn construct(f: impl FnOnce() -> ResultCode) -> i32 {
     }
 }
 
-enum CountOperator {
-    Breaker(SharedSinkOp<Types>),
-    Pipe(SharedPipeOp<Types>),
-}
-
 enum BoundCountPlan {
     Scalar(BoundScalarAggPlan),
     Hash(BoundHashAggPlan, HashAggRoute),
@@ -484,8 +481,18 @@ fn shape_hash(
 }
 
 impl BoundCount {
-    /// With `spill`, a plan of complete groups is one breaker for all lanes that
-    /// may put them into temporary files.
+    fn input(&self, memory: HostMemory) -> NativeInput {
+        NativeInput {
+            schema: self.schema.clone(),
+            declared_output: self.declared_output.clone(),
+            fsp: self.fsp.clone(),
+            memory,
+            fit_decimal_results: self.fit_decimal_results,
+        }
+    }
+
+    /// One breaker for all lanes. With `spill`, it may put its groups into
+    /// temporary files.
     fn open(
         &self,
         host: FlashCountHost,
@@ -493,12 +500,12 @@ impl BoundCount {
         input_lanes: NonZeroUsize,
         merge_lanes: NonZeroUsize,
         spill: Option<NativeCountSpill>,
-    ) -> Result<(NativeInput, CountOperator, NonZeroUsize), Error> {
+    ) -> Result<(NativeInput, SharedSinkOp<Types>, NonZeroUsize), Error> {
         let host = Arc::new(host);
         let check_host = host.clone();
         let memory = HostMemory::new(host.clone());
         let check = move || check_cancelled(&check_host, cancelled);
-        let (operator, outputs) = match (&self.plan, spill) {
+        let (sink, outputs) = match (&self.plan, spill) {
             (
                 BoundCountPlan::Hash(plan, HashAggRoute::Resident | HashAggRoute::Local),
                 Some(spill),
@@ -511,7 +518,7 @@ impl BoundCount {
                     spill,
                     check,
                 )?;
-                (CountOperator::Breaker(sink), bound.output_tasks())
+                (sink, bound.output_tasks())
             }
             (_, Some(_)) => {
                 return Err(Error::InvalidInput(
@@ -522,47 +529,18 @@ impl BoundCount {
                 let bound = plan.with_input_tasks(input_lanes);
                 let outputs = bound.output_tasks();
                 let sink = bound.sink_with_cancel::<Types>(memory.clone(), check)?;
-                (CountOperator::Breaker(sink), outputs)
+                (sink, outputs)
             }
-            (BoundCountPlan::Hash(plan, route), None) => {
-                let bound = shape_hash(plan, *route, input_lanes, merge_lanes)?;
-                match route {
-                    HashAggRoute::Resident => {
-                        let outputs = bound.output_tasks();
-                        let sink = bound.sink_with_cancel::<Types>(memory.clone(), check)?;
-                        (CountOperator::Breaker(sink), outputs)
-                    }
-                    HashAggRoute::Local => {
-                        let pipe = self.local_pipe(
-                            &bound,
-                            std::iter::repeat_n(memory.clone(), input_lanes.get()),
-                            check,
-                        )?;
-                        (CountOperator::Pipe(pipe), NonZeroUsize::MIN)
-                    }
-                    HashAggRoute::ForceStreaming => {
-                        let pipe = bound.force_streaming::<Types>(memory.clone(), check)?;
-                        (CountOperator::Pipe(pipe), NonZeroUsize::MIN)
-                    }
-                    _ => {
-                        return Err(Error::Protocol(format!(
-                            "unhandled scheduled aggregation route {route:?}"
-                        )));
-                    }
-                }
+            (BoundCountPlan::Hash(plan, HashAggRoute::Resident), None) => {
+                let bound = shape_hash(plan, HashAggRoute::Resident, input_lanes, merge_lanes)?;
+                let sink = bound.sink_with_cancel::<Types>(memory.clone(), check)?;
+                (sink, bound.output_tasks())
+            }
+            (BoundCountPlan::Hash(..), None) => {
+                return Err(Error::InvalidState("COUNT requires a blocking sink"));
             }
         };
-        Ok((
-            NativeInput {
-                schema: self.schema.clone(),
-                declared_output: self.declared_output.clone(),
-                fsp: self.fsp.clone(),
-                memory,
-                fit_decimal_results: self.fit_decimal_results,
-            },
-            operator,
-            outputs,
-        ))
+        Ok((self.input(memory), sink, outputs))
     }
 
     fn local_pipe(
@@ -615,23 +593,15 @@ impl BoundCount {
             }
         }?;
         let terminals = Arc::new(Terminals::new(lanes, lanes));
-        let tasks = Arc::new(driver::transform(pipe, terminals.clone())?);
+        let stages = Arc::new(driver::transform(pipe, terminals.clone())?);
         Ok(memories
             .into_iter()
             .enumerate()
-            .map(|(lane, memory)| {
-                Fragment::new(
-                    lane,
-                    NativeInput {
-                        schema: self.schema.clone(),
-                        declared_output: self.declared_output.clone(),
-                        fsp: self.fsp.clone(),
-                        memory,
-                        fit_decimal_results: self.fit_decimal_results,
-                    },
-                    terminals.clone(),
-                    Stage::Piping(tasks.clone()),
-                )
+            .map(|(lane, memory)| Fragment {
+                lane,
+                input: self.input(memory),
+                terminals: terminals.clone(),
+                stages: stages.clone(),
             })
             .collect())
     }
@@ -883,29 +853,10 @@ impl NativeCountPlan {
 }
 
 #[cfg(test)]
-impl NativeCountPlan {
-    unsafe fn with_test_plan(self, run: impl FnOnce(&BoundCount) -> i32) -> i32 {
-        let mut plan = std::ptr::null_mut();
-        let status = unsafe { scheduled_count_bind(&self, &mut plan) };
-        if status != 0 {
-            return status;
-        }
-        let plan = unsafe { Box::from_raw(plan) };
-        run(&plan)
-    }
-
-    unsafe fn test_open(
-        self,
-        host: FlashCountHost,
-        cancelled: unsafe extern "C" fn(*mut c_void) -> bool,
-        out: *mut *mut Fragment,
-    ) -> i32 {
-        unsafe { self.with_test_plan(|plan| scheduled_count_open(plan, host, cancelled, out)) }
-    }
-
+impl BoundCount {
     /// The open fragment and the number of its output lanes.
-    unsafe fn test_open_parallel(
-        self,
+    unsafe fn test_open(
+        &self,
         host: FlashCountHost,
         lanes: usize,
         cancelled: unsafe extern "C" fn(*mut c_void) -> bool,
@@ -915,26 +866,45 @@ impl NativeCountPlan {
         let spill = std::mem::ManuallyDrop::new(spill);
         let (mut fragment, mut outputs) = (std::ptr::null_mut(), 0);
         let status = unsafe {
-            self.with_test_plan(|plan| {
-                parallel::scheduled_count_parallel_open(
-                    plan,
-                    std::ptr::null(),
-                    spill.as_ref().map_or(std::ptr::null(), std::ptr::from_ref),
-                    host,
-                    lanes,
-                    cancelled,
-                    barriers,
-                    &mut fragment,
-                    &mut 0,
-                    &mut outputs,
-                )
-            })
+            parallel::scheduled_count_parallel_open(
+                self,
+                std::ptr::null(),
+                spill.as_ref().map_or(std::ptr::null(), std::ptr::from_ref),
+                host,
+                lanes,
+                cancelled,
+                barriers,
+                &mut fragment,
+                &mut 0,
+                &mut outputs,
+            )
         };
         assert_eq!(status == 0, !fragment.is_null());
         if status != 0 {
             return Err(status);
         }
         Ok((unsafe { Box::from_raw(fragment) }, outputs))
+    }
+}
+
+#[cfg(test)]
+impl NativeCountPlan {
+    /// [`BoundCount::test_open`] for the plan these declarations bind.
+    unsafe fn test_open_parallel(
+        self,
+        host: FlashCountHost,
+        lanes: usize,
+        cancelled: unsafe extern "C" fn(*mut c_void) -> bool,
+        barriers: crate::stages::HostBarriers,
+        spill: Option<NativeCountSpill>,
+    ) -> Result<(Box<parallel::ParallelFragment>, usize), i32> {
+        let mut plan = std::ptr::null_mut();
+        let status = unsafe { scheduled_count_bind(&self, &mut plan) };
+        if status != 0 {
+            return Err(status);
+        }
+        let plan = unsafe { Box::from_raw(plan) };
+        unsafe { plan.test_open(host, lanes, cancelled, barriers, spill) }
     }
 }
 
@@ -953,28 +923,6 @@ pub unsafe extern "C" fn scheduled_count_bind(
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn scheduled_count_drop_plan(plan: *mut BoundCount) {
     unsafe { drop(Box::from_raw(plan)) };
-}
-
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn scheduled_count_open(
-    plan: &BoundCount,
-    host: FlashCountHost,
-    cancelled: unsafe extern "C" fn(*mut c_void) -> bool,
-    out: *mut *mut Fragment,
-) -> i32 {
-    construct(|| {
-        let out = NonNull::new(out).ok_or(Error::InvalidInput("missing fragment destination"))?;
-        let (input, operator, _) =
-            plan.open(host, cancelled, NonZeroUsize::MIN, NonZeroUsize::MIN, None)?;
-        let terminals = Arc::new(Terminals::new(1, 1));
-        let stage = match operator {
-            CountOperator::Breaker(sink) => Stage::new(sink, terminals.clone())?,
-            CountOperator::Pipe(pipe) => Stage::new_pipe(pipe, terminals.clone())?,
-        };
-        let fragment = Box::new(Fragment::new(0, input, terminals, stage));
-        unsafe { out.as_ptr().write(Box::into_raw(fragment)) };
-        Ok(0)
-    })
 }
 
 /// Transfer all of the native lane allocators and return one independent
@@ -1013,24 +961,6 @@ pub unsafe extern "C" fn scheduled_count_transform_group_open(
 }
 
 impl Fragment {
-    fn new(lane: usize, input: NativeInput, terminals: Arc<Terminals>, stage: Stage) -> Self {
-        Self {
-            lane,
-            input,
-            terminals,
-            stage,
-            borrowed: 0,
-            merges: 0,
-            runnable_inputs: 0,
-        }
-    }
-
-    fn import(&mut self, page: NonNull<arrays::Page>) -> Result<Batch, Error> {
-        let batch = self.input.import(page)?;
-        self.borrowed += 1;
-        Ok(batch)
-    }
-
     fn supply_input(slot: &Mutex<Slot>, page: Option<Batch>) -> Result<(), Error> {
         let mut slot = slot.lock().unwrap();
         if slot.eof || slot.page.is_some() {
@@ -1045,72 +975,21 @@ impl Fragment {
         }
         Ok(())
     }
-
-    fn offer(&mut self, page: Option<Batch>) -> ResultCode {
-        let eof = page.is_none();
-        let Stage::Building(build) = &self.stage else {
-            return Err(Error::InvalidState("build closed"));
-        };
-        Self::supply_input(&self.terminals.input[0], page)?;
-        loop {
-            match build.stages.step(0)? {
-                Turn::Ran => {
-                    if !eof && self.terminals.input[0].lock().unwrap().page.is_none() {
-                        self.runnable_inputs += 1;
-                        return Ok(0);
-                    }
-                }
-                Turn::Blocked if !eof => {
-                    let slot = self.terminals.input[0].lock().unwrap();
-                    if slot.page.is_none() && slot.wait.is_some() {
-                        return Ok(0);
-                    }
-                    return Err(Error::InvalidState(
-                        "COUNT build parked outside native input",
-                    ));
-                }
-                Turn::Finished if eof => {
-                    self.stage.seal()?;
-                    return Ok(0);
-                }
-                Turn::Cancelled => return Err(Error::Cancelled),
-                _ => return Err(Error::InvalidState("unexpected COUNT build boundary")),
-            }
-        }
-    }
-}
-
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn scheduled_count_offer(
-    fragment: &mut Fragment,
-    input: *const arrays::Page,
-) -> i32 {
-    ffi(|| {
-        let input = NonNull::new(input.cast_mut())
-            .ok_or(Error::InvalidInput("missing native Block owner"))?;
-        let page = fragment.import(input)?;
-        fragment.offer(Some(page))
-    })
 }
 
 /// Offer one native transform page or its EOF. Read drives the compiled BP
 /// data task to the next native terminal, keeping independent output demand.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn scheduled_count_transform(
-    fragment: &mut Fragment,
+    fragment: &Fragment,
     input: *const arrays::Page,
 ) -> i32 {
     ffi(|| {
         let page = NonNull::new(input.cast_mut())
-            .map(|input| fragment.import(input))
+            .map(|input| fragment.input.import(input))
             .transpose()?;
-        if !matches!(fragment.stage, Stage::Piping(_))
-            || fragment.terminals.output[fragment.lane]
-                .lock()
-                .unwrap()
-                .wait
-                .is_some()
-        {
+        let output = &fragment.terminals.output[fragment.lane];
+        if output.lock().unwrap().wait.is_some() {
             return Err(Error::InvalidState("unexpected native transform input"));
         }
         Fragment::supply_input(&fragment.terminals.input[fragment.lane], page)?;
@@ -1118,75 +997,34 @@ pub unsafe extern "C" fn scheduled_count_transform(
     })
 }
 
+/// Run a lane until its next page, or until it needs input.
 #[unsafe(no_mangle)]
-pub extern "C" fn scheduled_count_seal(fragment: &mut Fragment) -> i32 {
-    ffi(|| fragment.offer(None))
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn scheduled_count_merge(fragment: &mut Fragment) -> i32 {
+pub unsafe extern "C" fn scheduled_count_read(fragment: &Fragment, page: &mut Page) -> i32 {
     ffi(|| {
-        fragment.stage.publish(fragment.terminals.clone())?;
-        fragment.merges += 1;
-        Ok(0)
-    })
-}
-
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn scheduled_count_read(fragment: &mut Fragment, page: &mut Page) -> i32 {
-    ffi(|| {
-        let transform = matches!(fragment.stage, Stage::Piping(_));
         let lane = fragment.lane;
-        if transform
-            && fragment.terminals.input[lane]
-                .lock()
-                .unwrap()
-                .wait
-                .is_some()
-        {
+        let needs_input = || {
+            let input = fragment.terminals.input[lane].lock().unwrap();
+            input.wait.is_some()
+        };
+        if needs_input() {
             return Ok(NEED_INPUT);
         }
-        let stages: &Stages<Types> = match &fragment.stage {
-            Stage::Reading(stages) => stages,
-            Stage::Piping(stages) => stages,
-            Stage::Done => return Ok(EOF),
-            _ => return Err(Error::InvalidState("output unavailable")),
-        };
-        let waiter = fragment.terminals.output[lane].lock().unwrap().wait.take();
+        let output = &fragment.terminals.output[lane];
+        let waiter = output.lock().unwrap().wait.take();
         if let Some(waiter) = waiter {
             waiter.resume();
         }
         loop {
-            match stages.step(lane)? {
-                Turn::Ran => continue,
-                Turn::Cancelled if transform => return Ok(CANCELLED),
-                Turn::Cancelled => return Err(Error::Cancelled),
+            match fragment.stages.step(lane)? {
+                Turn::Ran => (),
+                Turn::Cancelled => return Ok(CANCELLED),
                 Turn::Waits => return Err(Error::InvalidState("COUNT output lanes wait")),
-                Turn::Finished => {
-                    fragment.stage = Stage::Done;
-                    return Ok(EOF);
-                }
-                Turn::Blocked
-                    if transform
-                        && fragment.terminals.input[lane]
-                            .lock()
-                            .unwrap()
-                            .wait
-                            .is_some() =>
-                {
-                    return Ok(NEED_INPUT);
-                }
+                Turn::Finished => return Ok(EOF),
+                Turn::Blocked if needs_input() => return Ok(NEED_INPUT),
                 Turn::Blocked => {
-                    let (batch, eof_after) = {
-                        let mut output = fragment.terminals.output[lane].lock().unwrap();
-                        output.calls += usize::from(transform);
-                        let batch = output
-                            .page
-                            .take()
-                            .ok_or(Error::InvalidState("output parked without a page"))?;
-                        (batch, output.eof)
-                    };
-                    export_page(page, batch, eof_after, &fragment.input)?;
+                    let batch = (output.lock().unwrap().page.take())
+                        .ok_or(Error::InvalidState("output parked without a page"))?;
+                    export_page(page, batch, &fragment.input)?;
                     return Ok(0);
                 }
             }
@@ -1194,12 +1032,7 @@ pub unsafe extern "C" fn scheduled_count_read(fragment: &mut Fragment, page: &mu
     })
 }
 
-fn export_page(
-    page: &mut Page,
-    batch: Batch,
-    eof_after: bool,
-    input: &NativeInput,
-) -> Result<(), Error> {
+fn export_page(page: &mut Page, batch: Batch, input: &NativeInput) -> Result<(), Error> {
     // Gathering the rows the batch carries is TiForth's execution, timed
     // apart; the output boundary starts after it.
     let boundary = page.boundary;
@@ -1232,33 +1065,9 @@ fn export_page(
         width: owner.columns.len(),
         rows,
         handle: Box::into_raw(owner).cast(),
-        eof_after,
         boundary,
     };
     Ok(())
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn scheduled_count_stats(fragment: &Fragment, out: &mut Stats) {
-    *out = Stats {
-        borrowed: fragment.borrowed,
-        merges: fragment.merges,
-        reads: fragment.terminals.output[fragment.lane]
-            .lock()
-            .unwrap()
-            .calls,
-        runnable_inputs: fragment.runnable_inputs,
-    };
-}
-
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn scheduled_count_retain(page: *const c_void) -> *mut c_void {
-    // The previous experiment's slice-read/drop pair owns exactly Box<RecordBatch>.
-    catch_unwind(AssertUnwindSafe(|| {
-        let batch = &unsafe { &*page.cast::<OutputPage>() }.batch;
-        Box::into_raw(Box::new(batch.slice(0, 1))).cast()
-    }))
-    .unwrap_or_else(|panic| failure::panicked(&*panic, std::ptr::null_mut()))
 }
 
 #[unsafe(no_mangle)]
@@ -1465,14 +1274,10 @@ mod tests {
         };
         assert_eq!((first.lane, second.lane), (0, 1));
         assert!(Arc::ptr_eq(&first.terminals, &second.terminals));
-        let (Stage::Piping(tasks), Stage::Piping(other_tasks)) = (&first.stage, &second.stage)
-        else {
-            panic!("Local should compile to one pipe stage");
-        };
-        assert!(Arc::ptr_eq(tasks, other_tasks));
+        assert!(Arc::ptr_eq(&first.stages, &second.stages));
         let terminals = &first.terminals;
         let step_to_terminal = |lane| loop {
-            let turn = tasks.step(lane).unwrap();
+            let turn = first.stages.step(lane).unwrap();
             if turn != Turn::Ran {
                 break turn;
             }
@@ -1538,23 +1343,16 @@ mod tests {
             )
         }
         .unwrap();
-        let mut fragment = bound
+        let fragment = bound
             .open_transform_group(vec![FlashCountHost::granting()], running)
             .unwrap()
             .pop()
             .unwrap();
         let mut merged = BTreeMap::new();
-        let mut read = |fragment: &mut Fragment, terminal| -> usize {
+        let mut read = |fragment: &Fragment, terminal| -> usize {
             let mut pages = 0;
             loop {
-                let mut page = Page {
-                    columns: std::ptr::null(),
-                    width: 0,
-                    rows: 0,
-                    handle: std::ptr::null_mut(),
-                    eof_after: false,
-                    boundary: std::ptr::null_mut(),
-                };
+                let mut page = Page::empty();
                 let status = unsafe { scheduled_count_read(fragment, &mut page) };
                 if status == terminal {
                     return pages;
@@ -1583,10 +1381,10 @@ mod tests {
                 Some(Batch::all(Arc::new(input))),
             )
             .unwrap();
-            assert_eq!(read(&mut fragment, NEED_INPUT), expected_pages);
+            assert_eq!(read(&fragment, NEED_INPUT), expected_pages);
         }
         Fragment::supply_input(&fragment.terminals.input[0], None).unwrap();
-        assert_eq!(read(&mut fragment, EOF), 1);
+        assert_eq!(read(&fragment, EOF), 1);
         assert_eq!(merged, BTreeMap::from([(7, 5), (9, 1), (11, 1)]));
     }
 
@@ -1622,25 +1420,23 @@ mod tests {
             )
         }
         .unwrap();
-        let (input, operator, _) = bound
-            .open(
-                FlashCountHost::granting(),
-                running,
-                NonZeroUsize::MIN,
-                NonZeroUsize::MIN,
-                None,
-            )
-            .unwrap();
-        let terminals = Arc::new(Terminals::new(1, 1));
-        let stage = match operator {
-            CountOperator::Breaker(sink) => Stage::new(sink, terminals.clone()),
-            CountOperator::Pipe(pipe) => Stage::new_pipe(pipe, terminals.clone()),
-        }
-        .unwrap();
-        let fragment = &mut Fragment::new(0, input, terminals, stage);
+        // A plan with keys hands on what it has, as TiFlash's Local does.
+        let (lane, mut blocking);
+        let input = if grouped {
+            let group = bound.open_transform_group(vec![FlashCountHost::granting()], running);
+            lane = group.unwrap().pop();
+            blocking = None;
+            &lane.as_ref().unwrap().input
+        } else {
+            let barriers = crate::stages::HostBarriers::for_one_thread();
+            let host = FlashCountHost::granting();
+            let opened = unsafe { bound.test_open(host, 1, running, barriers, None) };
+            lane = None;
+            blocking = Some(opened.unwrap().0);
+            blocking.as_ref().unwrap().input()
+        };
         let page = arrays::testing::page(columns, 2);
-        let mut batch = fragment
-            .input
+        let mut batch = input
             .import(NonNull::from(&page))
             .unwrap_or_else(|error| panic!("native ingest rejected the physical NULL: {error}"));
         assert!(
@@ -1673,8 +1469,7 @@ mod tests {
             )
             .unwrap();
             let selection =
-                SelectionPipe::try_new(&[predicate], logical, fragment.input.memory.clone())
-                    .unwrap();
+                SelectionPipe::try_new(&[predicate], logical, input.memory.clone()).unwrap();
             let context = TaskContext::<TiForthTypes>::new(
                 (),
                 Arc::new(|| panic!("the filter cannot block")),
@@ -1687,30 +1482,25 @@ mod tests {
             assert_eq!(survivors.len(), 1);
             batch = survivors;
         }
-        let mut output = Page {
-            columns: std::ptr::null(),
-            width: 0,
-            rows: 0,
-            handle: std::ptr::null_mut(),
-            eof_after: false,
-            boundary: std::ptr::null_mut(),
-        };
-        if grouped {
-            Fragment::supply_input(&fragment.terminals.input[0], Some(batch)).unwrap();
+        let mut output = Page::empty();
+        let status = if let Some(lane) = &lane {
+            Fragment::supply_input(&lane.terminals.input[0], Some(batch)).unwrap();
             assert_eq!(
-                unsafe { scheduled_count_read(fragment, &mut output) },
+                unsafe { scheduled_count_read(lane, &mut output) },
                 NEED_INPUT
             );
             assert_eq!(
-                unsafe { scheduled_count_transform(fragment, std::ptr::null()) },
+                unsafe { scheduled_count_transform(lane, std::ptr::null()) },
                 0
             );
+            unsafe { scheduled_count_read(lane, &mut output) }
         } else {
-            assert_eq!(fragment.offer(Some(batch)).unwrap(), 0);
-            assert_eq!(scheduled_count_seal(fragment), 0);
-            assert_eq!(scheduled_count_merge(fragment), 0);
-        }
-        let status = unsafe { scheduled_count_read(fragment, &mut output) };
+            let fragment = blocking.as_mut().unwrap();
+            assert_eq!(fragment.feed(0, Some(batch)).unwrap(), 0);
+            parallel::end_build(fragment, 1);
+            assert_eq!(parallel::scheduled_count_parallel_publish(fragment), 0);
+            parallel::scheduled_count_parallel_read(fragment, 0, &mut output)
+        };
         if status != 0 {
             assert_eq!(status, FAILED);
             assert!(output.handle.is_null());
@@ -1859,29 +1649,7 @@ mod tests {
     }
 
     #[test]
-    fn a_failed_count_call_leaves_its_reason() {
-        let calls = [count_test_call(0, &[])];
-        let status = unsafe {
-            NativeCountPlan {
-                result_page_rows: 1,
-                input: std::ptr::null(),
-                input_width: 0,
-                groups: std::ptr::null(),
-                group_count: 0,
-                output_groups: std::ptr::null(),
-                output_group_count: 0,
-                calls: calls.as_ptr(),
-                call_count: calls.len(),
-                execution: 0,
-                final_agg: true,
-            }
-            .test_open(FlashCountHost::refusing(), running, std::ptr::null_mut())
-        };
-        assert_eq!(status, FAILED);
-        assert_failed_as(
-            FailureKind::Mismatch,
-            "scheduled COUNT: missing fragment destination",
-        );
+    fn a_panic_in_a_count_call_leaves_its_reason() {
         assert_eq!(ffi(|| panic!("lost lane {}", 3)), FAILED);
         assert_failed("Rust panic at the TiFlash boundary: lost lane 3");
     }
@@ -1957,8 +1725,7 @@ mod tests {
             (&[], false),
         ] {
             crate::failure::take();
-            let mut fragment = std::ptr::null_mut();
-            let status = unsafe {
+            let opened = unsafe {
                 NativeCountPlan {
                     result_page_rows: 1,
                     input: input.as_ptr(),
@@ -1972,14 +1739,19 @@ mod tests {
                     execution: 0,
                     final_agg,
                 }
-                .test_open(FlashCountHost::granting(), running, &mut fragment)
+                .test_open_parallel(
+                    FlashCountHost::granting(),
+                    1,
+                    running,
+                    crate::stages::HostBarriers::for_one_thread(),
+                    None,
+                )
             };
             assert_eq!(
-                (status, take_through_abi()),
-                (0, None),
+                (opened.err(), take_through_abi()),
+                (None, None),
                 "groups {groups:?} final {final_agg}"
             );
-            unsafe { scheduled_count_drop(fragment) };
         }
     }
 
@@ -2011,17 +1783,13 @@ mod tests {
             ))
         };
         let page = |boundary: *mut Boundary| Page {
-            columns: std::ptr::null(),
-            width: 0,
-            rows: 0,
-            handle: std::ptr::null_mut(),
-            eof_after: false,
             boundary,
+            ..Page::empty()
         };
         let live = Arc::new(crate::boundary::Live::default());
         let mut metered = Boundary::new(crate::boundary::testing::tick, &live);
         let mut out = page(&raw mut metered);
-        export_page(&mut out, batch(), true, &input).unwrap();
+        export_page(&mut out, batch(), &input).unwrap();
         assert_eq!(out.boundary, &raw mut metered);
         assert_eq!((out.width, out.rows), (1, 2));
         drop(unsafe { Box::from_raw(out.handle.cast::<OutputPage>()) });
@@ -2032,12 +1800,12 @@ mod tests {
         assert!(metered.materialize_ns > 0);
         let first = (metered.output_at, metered.output_ns);
         let mut out = page(&raw mut metered);
-        export_page(&mut out, batch(), true, &input).unwrap();
+        export_page(&mut out, batch(), &input).unwrap();
         drop(unsafe { Box::from_raw(out.handle.cast::<OutputPage>()) });
         assert!(metered.output_at > first.0 && metered.output_ns > first.1);
 
         let mut out = page(std::ptr::null_mut());
-        export_page(&mut out, batch(), true, &input).unwrap();
+        export_page(&mut out, batch(), &input).unwrap();
         assert!(out.boundary.is_null());
         drop(unsafe { Box::from_raw(out.handle.cast::<OutputPage>()) });
     }

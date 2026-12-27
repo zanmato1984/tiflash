@@ -263,68 +263,7 @@ impl Plan {
 
     /// Run on one native lane and return the result rows.
     fn run(&self, pages: &[Rows]) -> Vec<RecordBatch> {
-        let fields = self.fields();
-        let arguments: Vec<[usize; 1]> = self.calls.iter().map(|&(_, slot)| [slot]).collect();
-        let calls: Vec<_> = self
-            .calls
-            .iter()
-            .zip(&arguments)
-            .map(|(&(kind, _), argument)| CountCall {
-                kind,
-                arguments: argument.as_ptr(),
-                width: 1,
-                output_type: self.carrier.field(),
-                concat: std::ptr::null(),
-            })
-            .collect();
-        let groups = self.groups();
-        crate::failure::take();
-        let mut fragment = std::ptr::null_mut();
-        let status = unsafe {
-            NativeCountPlan {
-                result_page_rows: 2,
-                input: fields.as_ptr(),
-                input_width: fields.len(),
-                groups: groups.as_ptr(),
-                group_count: groups.len(),
-                output_groups: groups.as_ptr(),
-                output_group_count: groups.len(),
-                calls: calls.as_ptr(),
-                call_count: calls.len(),
-                execution: 0,
-                final_agg: self.final_agg,
-            }
-            .test_open(FlashCountHost::granting(), running, &mut fragment)
-        };
-        assert_eq!(status, 0, "{:?}", crate::failure::take());
-        let fragment = unsafe { &mut *fragment };
-        // Each argument crosses as its native words.
-        let schema = &fragment.input.schema;
-        assert_eq!(schema.field(0).data_type(), &DataType::Int64);
-        for slot in 1..=self.width() {
-            assert_eq!(schema.field(slot).data_type(), &self.carrier.native());
-        }
-        let native = self.native_pages(pages);
-        for page in &native {
-            let page = page.offer();
-            let status = unsafe { scheduled_count_offer(fragment, &*page) };
-            assert_eq!(status, 0, "{:?}", crate::failure::take());
-        }
-        assert_eq!(scheduled_count_seal(fragment), 0);
-        assert_eq!(scheduled_count_merge(fragment), 0);
-        let mut batches = vec![];
-        loop {
-            let mut page = empty_page();
-            let status = unsafe { scheduled_count_read(fragment, &mut page) };
-            if status == EOF {
-                break;
-            }
-            assert_eq!(status, 0, "{:?}", crate::failure::take());
-            batches.push(take_page(page));
-        }
-        unsafe { scheduled_count_drop(fragment) };
-        drop(native);
-        batches
+        self.run_parallel(pages, 1)
     }
 
     /// Run on `lanes` native build lanes, `pages` dealt round robin, and
@@ -370,6 +309,12 @@ impl Plan {
         };
         let (mut fragment, outputs) =
             opened.unwrap_or_else(|_| panic!("{:?}", crate::failure::take()));
+        // Each argument crosses as its native words.
+        let schema = &fragment.input().schema;
+        assert_eq!(schema.field(0).data_type(), &DataType::Int64);
+        for slot in 1..=self.width() {
+            assert_eq!(schema.field(slot).data_type(), &self.carrier.native());
+        }
         let native = self.native_pages(pages);
         for (index, page) in native.iter().enumerate() {
             let page = page.offer();
@@ -382,7 +327,7 @@ impl Plan {
         let mut batches = vec![];
         for lane in 0..outputs {
             loop {
-                let mut page = empty_page();
+                let mut page = Page::empty();
                 let status = scheduled_count_parallel_read(&fragment, lane, &mut page);
                 if status == EOF {
                     break;
@@ -394,17 +339,6 @@ impl Plan {
         drop(fragment);
         drop(native);
         batches
-    }
-}
-
-fn empty_page() -> Page {
-    Page {
-        columns: std::ptr::null(),
-        width: 0,
-        rows: 0,
-        handle: std::ptr::null_mut(),
-        eof_after: false,
-        boundary: std::ptr::null_mut(),
     }
 }
 

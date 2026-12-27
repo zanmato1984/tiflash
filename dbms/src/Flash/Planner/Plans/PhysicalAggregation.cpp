@@ -332,9 +332,13 @@ void PhysicalAggregation::buildPipelineExecGroupImpl(
     RUNTIME_CHECK(
         fine_grained_shuffle.enabled() || (auto_pass_through_switcher.enabled() && !aggregation_keys.empty()));
 
-    const auto * dag = context.getDAGContext();
-    const bool tiforth_enabled = dag && dag->tiforth.enabled;
     executeExpression(exec_context, group_builder, before_agg_actions, log);
+    if (tiforth_plan)
+    {
+        TiForthCount::bindTransform(context, exec_context, group_builder, log, executor_id, tiforth_plan);
+        executeExpression(exec_context, group_builder, expr_after_agg, log);
+        return;
+    }
 
     Block before_agg_header = group_builder.getCurrentHeader();
     size_t concurrency = group_builder.concurrency();
@@ -342,19 +346,6 @@ void PhysicalAggregation::buildPipelineExecGroupImpl(
     if (context.getDAGContext() != nullptr && context.getDAGContext()->isInAutoSpillMode() && concurrency > 1)
         fine_grained_spill_context = std::make_shared<FineGrainedOperatorSpillContext>("aggregation", log);
     AggregationInterpreterHelper::fillArgColumnNumbers(aggregate_descriptions, before_agg_header);
-    if (tiforth_enabled
-        && TiForthCount::bindTransform(
-            context,
-            exec_context,
-            group_builder,
-            log,
-            executor_id,
-            before_agg_header,
-            tiforth_plan.get()))
-    {
-        executeExpression(exec_context, group_builder, expr_after_agg, log);
-        return;
-    }
     SpillConfig spill_config(
         context.getTemporaryPath(),
         log->identifier(),

@@ -17,6 +17,7 @@
 #include "BoundDiagnostic.h"
 #include "FoldedProfile.h"
 #include "FragmentRun.h"
+#include "LaneMemory.h"
 #include "NativeBlock.h"
 
 namespace DB::TiForthBound
@@ -101,20 +102,6 @@ struct SharedRun
     std::unique_ptr<BoundFlashRun, decltype(&tiflash_drop_plan_run)> run{nullptr, tiflash_drop_plan_run};
 };
 
-#ifndef TIFORTH_SERVER_ADAPTER
-// Keep a named capture point for the classic fixture's binary inventory.
-[[gnu::noinline]] void captureFixtureCondition(
-    Observation & audit,
-    bool warning,
-    uint16_t code,
-    const char * sqlstate,
-    const char * msg,
-    size_t n)
-{
-    std::lock_guard lock(audit.failure_mutex);
-    audit.fixture_conditions->push_back({warning, code, String(sqlstate, 5), String(msg, n)});
-}
-#endif
 
 // One lane of a run: hands the blocks of the source to TiForth, and calls it until
 // it wants the next one.
@@ -145,23 +132,20 @@ public:
         , audit(audit_)
         , number(number_)
         , folded(std::move(folded_))
-        , account(
-              std::make_shared<TiForthBlocks::Account>(
-                  TiForthBlocks::Account{exec.getMemoryTracker(), audit.memory, {}}))
+        , memory(std::make_shared<LaneMemory>(LaneMemory{exec.getMemoryTracker(), {}}))
     {}
     virtual ~Lane() = default;
     Lane(const Lane &) = delete;
     Lane & operator=(const Lane &) = delete;
 
-    BoundFlashLane exported() { return {TiForthBlocks::exportMemory(account), {this, write, called, condition}}; }
+    BoundFlashLane exported() { return {exportMemory(memory), {this, write, called, condition}}; }
     const FoldedProfile & foldedProfile() const { return folded; }
 
 protected:
     // Before the first call, with the lane of the receipt if there is one.
-    void begin(BoundaryLane * receipt_, const LoggerPtr & log)
+    void begin(BoundaryLane * receipt_)
     {
         receipt = receipt_;
-        input_id = log->identifier();
         settled = tiflash_join_settled(shared->run.get());
     }
     // The host is done with the lane, whose operator has `profile`.
@@ -181,7 +165,6 @@ protected:
     // A block of the source, or its end.
     void take(Block && block)
     {
-        audit.eof += !block;
         if (!block)
             end();
         else if (!settled)
@@ -295,8 +278,6 @@ private:
     int push(Block block)
     {
         const UInt64 arrived = receipt ? receipt->arrival() : 0;
-        if (audit.on_input)
-            audit.on_input(input_id, block, block.getNames());
         const auto & columns = *shared->columns;
         std::vector<BoundFlashChunks> chunks;
         chunks.reserve(columns.sources.size());
@@ -315,7 +296,6 @@ private:
             throw;
         }
         owner.release();
-        audit.source_rows += page.rows;
         if (receipt)
             receipt->beforeImport();
         const int rc
@@ -330,7 +310,7 @@ private:
         if (callback_error)
             std::rethrow_exception(callback_error);
         // A join that is refused memory can go on with temporary files.
-        const auto refused = std::exchange(account->failure, nullptr);
+        const auto refused = std::exchange(memory->failure, nullptr);
         if (rc == 1)
         {
             for (const auto & join : shared->joins)
@@ -347,7 +327,6 @@ private:
     static void called(void * raw, BoundFlashPipeCall call) noexcept
     {
         auto & self = *static_cast<Lane *>(raw);
-        ++self.audit.pipe_calls;
         self.folded.add(call);
     }
     static int write(
@@ -360,7 +339,7 @@ private:
         auto & self = *static_cast<Lane *>(raw);
         try
         {
-            TiForthBlocks::require(!self.written, "a second page in one call of the bridge");
+            require(!self.written, "a second page in one call of the bridge");
             const auto took = self.receive(columns, width, rows, sources);
             self.written = took == Took::Page && rows != 0;
             return took == Took::LastKeys ? bound_flash_enough : 0;
@@ -382,10 +361,6 @@ private:
         auto & self = *static_cast<Lane *>(raw);
         try
         {
-#ifndef TIFORTH_SERVER_ADAPTER
-            if (self.audit.fixture_conditions)
-                captureFixtureCondition(self.audit, warning, code, sqlstate, msg, n);
-#endif
             if (warning)
             {
                 tipb::Error condition;
@@ -411,8 +386,7 @@ private:
 
     const size_t number;
     FoldedProfile folded;
-    std::shared_ptr<TiForthBlocks::Account> account;
-    String input_id;
+    std::shared_ptr<LaneMemory> memory;
     // The build of a join left it without a row.
     bool settled = false;
     Block pending;
@@ -455,7 +429,7 @@ public:
     void operatePrefixImpl() override
     {
         recordOpen(log);
-        begin(boundary.get(), log);
+        begin(boundary.get());
     }
     void operateSuffixImpl() override { leave(profile_info); }
     void transformHeaderImpl(Block & b) override { b = result; }
@@ -507,7 +481,7 @@ private:
         override
     {
         auto * lane = boundary.get();
-        TiForthBlocks::require(width == computed.size(), "bound output width changed");
+        require(width == computed.size(), "bound output width changed");
         page_rows = rows;
         written_columns.clear();
         size_t bytes = 0;
@@ -520,7 +494,6 @@ private:
             appendResult(columns[i], field.type, column, constant ? 1 : rows);
             bytes += column.byteSize();
         }
-        audit.result_rows += rows;
         if (lane)
             lane->written(bytes, rows);
         const UInt64 since = lane ? lane->now() : 0;
@@ -592,7 +565,7 @@ public:
     // more: a filter gives up when it has too many values.
     bool add(const BoundFlashOutput * keys, size_t width, size_t rows, const LoggerPtr & log) const
     {
-        TiForthBlocks::require(width == filters.size(), "the keys of a build side changed");
+        require(width == filters.size(), "the keys of a build side changed");
         bool more = false;
         for (size_t i = 0; i < width; ++i)
         {
@@ -650,7 +623,7 @@ public:
     void operatePrefixImpl() override
     {
         recordOpen(log);
-        begin(boundary.get(), log);
+        begin(boundary.get());
     }
     void operateSuffixImpl() override
     {
@@ -800,7 +773,6 @@ auto start(
     for (const auto & op : operators)
         profiles.push_back(&op->foldedProfile());
     FoldedProfile::publish(*ctx.getDAGContext(), folded, profiles);
-    audit.started += concurrency;
     audit.recordStage(executor_id, {.opens = concurrency});
     return operators;
 }
@@ -914,7 +886,7 @@ void install(
     const std::vector<ResultColumn> & origins,
     Observation & audit)
 {
-    TiForthBlocks::require(origins.size() == result.columns(), "a fragment result column has no source");
+    require(origins.size() == result.columns(), "a fragment result column has no source");
     if (!group.concurrency())
         return;
     auto folded = ids(run.fragment.executors());

@@ -15,6 +15,7 @@
 #include <limits>
 #include <map>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <tuple>
 #include <unordered_set>
@@ -23,13 +24,34 @@
 #include "../tiflash-bound/BoundDiagnostic.h"
 #include "../tiflash-bound/BoundPlan.h"
 #include "../tiflash-bound/NativeBlock.h"
-#include "State.h"
+#include "CountBridge.h"
 
 // One TiFlash aggregate as the bridge's declarations. A TiDB plan TiForth
-// cannot run is an error of the statement: with TiForth on, only the spill
-// decision in Aggregate.cpp leaves an aggregate to TiFlash.
+// cannot run is an error of the statement.
 namespace DB::TiForthCount
 {
+// The host's own error of a running call. It wins over the bridge's text.
+class CallError
+{
+public:
+    void set(std::exception_ptr value)
+    {
+        std::lock_guard lock(mutex);
+        if (!error)
+            error = std::move(value);
+    }
+    std::exception_ptr get() const
+    {
+        std::lock_guard lock(mutex);
+        return error;
+    }
+
+private:
+    mutable std::mutex mutex;
+    std::exception_ptr error;
+};
+using CallErrorPtr = std::shared_ptr<CallError>;
+
 constexpr int32_t binary_collation = TiDB::ITiDBCollator::BINARY;
 
 inline int32_t boundCollation(TiDB::TiDBCollatorPtr collator)

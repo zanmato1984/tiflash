@@ -17,10 +17,11 @@
 // clang-format off
 #include "../../../../tiforth/native/tiflash-bound/BoundDiagnostic.h"
 #include "../../../../tiforth/native/tiflash-bound/BoundPlan.h"
-#include "../../../../tiforth/native/projection/tiflash/FixtureBlocks.h"
 // clang-format on
 
+#include <Common/FieldVisitors.h>
 #include <Common/TiFlashException.h>
+#include <Common/hex.h>
 #include <DataTypes/DataTypeNullable.h>
 #include <Debug/MockStorage.h>
 #include <Flash/Coprocessor/DAGContext.h>
@@ -37,6 +38,7 @@
 #include <TiDB/Decode/TypeMapping.h>
 #include <TiDB/Schema/TiDB.h>
 
+#include <cmath>
 #include <cstdlib>
 #include <ext/scope_guard.h>
 #include <fstream>
@@ -84,6 +86,71 @@ protected:
         for (size_t pos = 0; pos < digits.size(); pos += 2)
             result.push_back(unhex2(digits.data() + pos));
         return result;
+    }
+
+    static String hexBytes(const String & bytes)
+    {
+        String result(bytes.size() * 2, '0');
+        for (size_t i = 0; i < bytes.size(); ++i)
+            writeHexByteLowercase(static_cast<UInt8>(bytes[i]), result.data() + 2 * i);
+        return result;
+    }
+
+    static void appendFloat(Array & output, Float64 value)
+    {
+        if (std::isfinite(value))
+            output.add(value);
+        else if (std::isnan(value))
+            output.add(String("NaN"));
+        else
+            output.add(String(value < 0 ? "-Infinity" : "Infinity"));
+    }
+
+    static void appendValue(Array & output, const Field & value)
+    {
+        switch (value.getType())
+        {
+        case Field::Types::Null:
+            output.add(Poco::Dynamic::Var());
+            break;
+        case Field::Types::String:
+            output.add(hexBytes(value.safeGet<String>()));
+            break;
+        case Field::Types::Int64:
+            output.add(static_cast<Poco::Int64>(value.safeGet<Int64>()));
+            break;
+        case Field::Types::Float64:
+            appendFloat(output, value.safeGet<Float64>());
+            break;
+        case Field::Types::Array:
+        {
+            Array::Ptr values = new Array;
+            for (const auto & item : value.safeGet<DB::Array>())
+                appendFloat(*values, item.safeGet<Float64>());
+            output.add(values);
+            break;
+        }
+        case Field::Types::Decimal32:
+        case Field::Types::Decimal64:
+        case Field::Types::Decimal128:
+        case Field::Types::Decimal256:
+            // The decimal text at the column's scale, e.g. "-2.4" for DECIMAL(9,1).
+            output.add(applyVisitor(FieldVisitorToString(false), value));
+            break;
+        default:
+            output.add(static_cast<Poco::UInt64>(value.safeGet<UInt64>()));
+        }
+    }
+
+    static void appendRows(const Block & block, Array & output)
+    {
+        for (size_t i = 0; i < block.rows(); ++i)
+        {
+            Array::Ptr row = new Array;
+            for (const auto & column : block.getColumnsWithTypeAndName())
+                appendValue(*row, (*column.column)[i]);
+            output.add(row);
+        }
     }
 
     static void insert(IColumn & column, TypeIndex type, Json value)
@@ -188,7 +255,7 @@ protected:
         Object::Ptr result = new Object;
         result->set("code", code);
         // A MySQL message can hold bytes that are not UTF-8.
-        result->set("message_hex", TiForthBlocks::hexBytes(message));
+        result->set("message_hex", hexBytes(message));
         return result;
     }
 
@@ -230,7 +297,7 @@ protected:
             for (const auto & column : executor->getSampleBlock())
             {
                 Object::Ptr field = new Object;
-                field->set("name_hex", TiForthBlocks::hexBytes(column.name));
+                field->set("name_hex", hexBytes(column.name));
                 field->set("type", column.type->getName());
                 field->set("nullable", column.type->isNullable());
                 fields->add(field);
@@ -239,7 +306,7 @@ protected:
             executor
                 ->execute([&](const Block & block) {
                     pages->add(Poco::UInt64(block.rows()));
-                    TiForthBlocks::appendRows(block, *rows);
+                    appendRows(block, *rows);
                 })
                 .verify();
         }
@@ -255,7 +322,7 @@ protected:
         Array::Ptr declared = new Array;
         const auto outputs = collectOutputFieldTypes(request);
         for (const auto offset : request.output_offsets())
-            declared->add(TiForthBlocks::hexBytes(outputs.at(offset).SerializeAsString()));
+            declared->add(hexBytes(outputs.at(offset).SerializeAsString()));
         arm->set("declared_hex", declared);
 
         std::vector<tipb::Error> recorded;
@@ -287,7 +354,7 @@ protected:
 
         // What a client of the coprocessor receives for a diagnostic.
         if (enabled && (failure || !recorded.empty()))
-            arm->set("response_hex", TiForthBlocks::hexBytes(response(plan)));
+            arm->set("response_hex", hexBytes(response(plan)));
         return arm;
     }
 

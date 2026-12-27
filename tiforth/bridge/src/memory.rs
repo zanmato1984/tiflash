@@ -19,31 +19,6 @@ unsafe impl Sync for FlashMemory {}
 
 #[cfg(test)]
 impl FlashMemory {
-    /// A service for entry points that fail before allocating: it refuses every
-    /// grant and owns no account.
-    pub(crate) fn refusing() -> Self {
-        unsafe extern "C" fn refuse(
-            _: *mut c_void,
-            _: usize,
-            _: usize,
-            _: usize,
-            _: *mut *mut c_void,
-        ) -> i32 {
-            1
-        }
-        unsafe extern "C" fn release(_: *mut c_void, _: *mut c_void, _: usize, _: usize) {}
-        unsafe extern "C" fn close(_: *mut c_void) {}
-        Self {
-            account: ptr::null_mut(),
-            alloc: refuse,
-            free: release,
-            drop: close,
-        }
-    }
-}
-
-#[cfg(test)]
-impl FlashMemory {
     /// A service that grants every request from the system allocator. The
     /// release callback receives no alignment, so every grant uses `ALIGN`.
     pub(crate) fn system() -> Self {

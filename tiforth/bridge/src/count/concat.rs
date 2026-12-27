@@ -119,8 +119,13 @@ impl ConcatCall {
 mod tests {
     use super::*;
     use crate::arrays::{self, testing};
+    use crate::count::parallel::{
+        scheduled_count_parallel_offer, scheduled_count_parallel_publish,
+        scheduled_count_parallel_read,
+    };
     use crate::count::*;
     use crate::failure::tests::take_through_abi;
+    use crate::stages::HostBarriers;
     use std::sync::atomic::AtomicUsize;
 
     const fn field(tp: i32, flags: i32, collate: i32) -> native_type::FieldType {
@@ -230,45 +235,26 @@ mod tests {
         unsafe extern "C" fn running(_: *mut c_void) -> bool {
             false
         }
-        let (input, operator, _) = plan
-            .open(
-                FlashCountHost::granting(),
-                running,
-                NonZeroUsize::MIN,
-                NonZeroUsize::MIN,
-                None,
-            )
-            .unwrap();
-        let CountOperator::Breaker(sink) = operator else {
-            panic!("a resident aggregate is a breaker");
+        let opened = unsafe {
+            let barriers = HostBarriers::for_one_thread();
+            plan.test_open(FlashCountHost::granting(), 1, running, barriers, None)
         };
-        let terminals = Arc::new(Terminals::new(1, 1));
-        let stage = Stage::new(sink, terminals.clone()).unwrap();
-        let mut fragment = Fragment::new(0, input, terminals, stage);
+        let (mut fragment, _) = opened.unwrap();
         let page = testing::page(&columns, keys.len());
-        let batch = fragment.input.import(NonNull::from(&page)).unwrap();
+        let batch = fragment.input().import(NonNull::from(&page)).unwrap();
         // The cut that decides a group's text can come with its rows.
-        let taken = fragment.offer(Some(batch)).map_err(|e| format!("{e:?}"))?;
+        let taken = fragment
+            .feed(0, Some(batch))
+            .map_err(|e| format!("{e:?}"))?;
         assert_eq!(taken, 0);
-        let sealed = scheduled_count_seal(&mut fragment);
-        let merged = if sealed == 0 {
-            scheduled_count_merge(&mut fragment)
-        } else {
-            sealed
-        };
-        let mut output = Page {
-            columns: std::ptr::null(),
-            width: 0,
-            rows: 0,
-            handle: std::ptr::null_mut(),
-            eof_after: false,
-            boundary: std::ptr::null_mut(),
-        };
-        let status = if merged == 0 {
-            unsafe { scheduled_count_read(&mut fragment, &mut output) }
-        } else {
-            merged
-        };
+        let mut output = Page::empty();
+        let mut status = unsafe { scheduled_count_parallel_offer(&fragment, 0, std::ptr::null()) };
+        if status == 0 {
+            status = scheduled_count_parallel_publish(&mut fragment);
+        }
+        if status == 0 {
+            status = scheduled_count_parallel_read(&fragment, 0, &mut output);
+        }
         if status != 0 {
             return Err(take_through_abi().expect("a failed read has a reason"));
         }

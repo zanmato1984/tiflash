@@ -106,10 +106,4 @@ inline std::string describeFailure(std::string_view what, const std::optional<st
         message += *reason;
     return message;
 }
-
-// Take this thread's reason and describe the failed operation with it.
-inline std::string failureMessage(std::string_view what)
-{
-    return describeFailure(what, takeFailure());
-}
 } // namespace DB::TiForthBridge

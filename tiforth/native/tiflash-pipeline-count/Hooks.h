@@ -20,13 +20,12 @@ enum class CountExecution : uint32_t
     Auto
 };
 
-namespace DB
+namespace DB::TiForthCount
 {
-class AggregateContext;
-namespace TiForthCount
-{
-struct Run;
 struct PreparedCount;
+struct Run;
+
+// The aggregate as TiForth runs it. Null when TiFlash does.
 std::shared_ptr<const PreparedCount> prepareAggregate(
     const Context &,
     const String & executor_id,
@@ -40,46 +39,32 @@ std::shared_ptr<const PreparedCount> prepareAggregate(
     const std::unordered_map<String, TiDB::TiDBCollatorPtr> &,
     const KeyRefAggFuncMap &,
     const AggFuncRefKeyMap &,
-    const Names & aggregate_call_names);
+    const Names & call_names);
+// The source of the fragment below when the aggregate runs that one too.
 PhysicalPlanNodePtr fragmentSource(const PreparedCount *);
 // The columns TiForth reads from the aggregate's input expressions.
 Names aggregateInputs(const PreparedCount *);
-size_t resultQueueCapacity(const PipelineExecutorContext &, size_t);
-void fullResultQueue(PipelineExecutorContext &, const void * queue);
-bool waitForCallerRelease(const PipelineExecutorContext &);
-void finishedResultPage(const PipelineExecutorContext &, Block &, size_t delivered);
-void registeredQueueWait(const void * queue);
-void queuedResult(const PipelineExecutorContext &);
-void offeredResult(const PipelineExecutorContext &, const Block &);
-#ifdef TIFORTH_COUNT_QUEUE_OWNERSHIP_PROBE
-void recordPushOwnership(const PipelineExecutorContext &, const Block &, const char *);
-void recordDeliveredOwnership(Run &, const Block &, size_t);
-#endif
-void trace(const PipelineExecutorContext &, const Operator &, const char *, OperatorStatus, const Block * = nullptr);
-bool bindBuild(
+
+// The build of a blocking aggregate, on the lanes of `group`, with the expressions
+// `before_aggregate` in front of it.
+std::shared_ptr<Run> bindBuild(
+    const Context &,
+    PipelineExecutorContext &,
+    PipelineExecGroupBuilder & group,
+    const LoggerPtr &,
+    const String & executor_id,
+    const ExpressionActionsPtr & before_aggregate,
+    const Names & keys,
+    const std::shared_ptr<const PreparedCount> &);
+// Between the last lane of the build and the first one of the result.
+void finishBuild(PipelineExecutorContext &, Run &);
+void bindResult(PipelineExecutorContext &, PipelineExecGroupBuilder &, const String & req, const std::shared_ptr<const Run> &);
+// Any other aggregate, which is a transform of each lane.
+void bindTransform(
     const Context &,
     PipelineExecutorContext &,
     PipelineExecGroupBuilder &,
     const LoggerPtr &,
     const String & executor_id,
-    const AggregateContext *,
-    const ExpressionActionsPtr &,
-    Block & input_header,
-    const Names & keys,
-    AggregateDescriptions & aggregates,
-    const PreparedCount * prepared);
-bool bindTransform(
-    const Context &,
-    PipelineExecutorContext &,
-    PipelineExecGroupBuilder &,
-    const LoggerPtr &,
-    const String &,
-    const Block & input,
-    const PreparedCount * prepared);
-bool projectResult(PipelineExecutorContext &, PipelineExecGroupBuilder &, const ExpressionActionsPtr &);
-bool finishBuild(PipelineExecutorContext &, const AggregateContext *);
-bool bindResult(
-    PipelineExecutorContext &, PipelineExecGroupBuilder &, const String &, const AggregateContext *,
-    const ExpressionActionsPtr &, bool & folded_projection);
-} // namespace TiForthCount
-} // namespace DB
+    const std::shared_ptr<const PreparedCount> &);
+} // namespace DB::TiForthCount

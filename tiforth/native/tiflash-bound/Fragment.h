@@ -54,7 +54,6 @@ public:
         // The conditions of a join on this side alone. The rows that fail them
         // stay, and the join reads which ones did.
         bool flags = false;
-        std::optional<BoundFlashWarningBudget> warning_budget;
         std::vector<ResultColumn> inputs; // of `reads`
 
         // Whether it is all that its executor does.

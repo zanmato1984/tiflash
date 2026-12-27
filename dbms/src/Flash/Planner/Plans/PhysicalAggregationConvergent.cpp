@@ -32,18 +32,10 @@ void PhysicalAggregationConvergent::buildPipelineExecGroupImpl(
     RUNTIME_CHECK(!fine_grained_shuffle.enabled());
 
     assert(aggregate_context);
-    bool folded_projection = false;
-    if (aggregate_context->tiforth_bound
-        && TiForthCount::bindResult(
-            exec_context,
-            group_builder,
-            log->identifier(),
-            aggregate_context.get(),
-            expr_after_agg,
-            folded_projection))
+    if (aggregate_context->tiforth)
     {
-        if (!folded_projection)
-            executeExpression(exec_context, group_builder, expr_after_agg, log);
+        TiForthCount::bindResult(exec_context, group_builder, log->identifier(), aggregate_context->tiforth);
+        executeExpression(exec_context, group_builder, expr_after_agg, log);
         aggregate_context.reset();
         return;
     }

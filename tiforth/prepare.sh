@@ -17,8 +17,3 @@ elif [[ -e "$link" ]]; then
 else
     ln -s "$source_dir" "$link"
 fi
-
-if [[ "${2:-}" == replay ]]; then
-    shift 2
-    exec python3 -B "$adapter/replay.py" "$source_dir" "$@"
-fi

@@ -22,6 +22,11 @@
 
 namespace DB
 {
+namespace TiForthCount
+{
+struct Run;
+}
+
 struct ThreadData
 {
     size_t src_rows = 0;
@@ -95,9 +100,9 @@ public:
     }
     void convertToTwoLevel(size_t task_index) { many_data[task_index]->convertToTwoLevel(); }
 
-    /// TiForth adapter: the build stage is bound to TiForth, so its merge and
-    /// result are too. A native build never calls the adapter again.
-    bool tiforth_bound = false;
+    /// The build, the merge and the result when TiForth runs them. The rest of this
+    /// class is then unused.
+    std::shared_ptr<TiForthCount::Run> tiforth;
 
 private:
     std::unique_ptr<Aggregator> aggregator;

@@ -10,11 +10,16 @@
 #include <span>
 #include <variant>
 
-#include "../projection/tiflash/NativeBlocks.h"
 #include "BoundBridge.h"
 
 namespace DB::TiForthBound
 {
+inline void require(bool value, const char * reason)
+{
+    if (!value)
+        throw std::runtime_error(reason);
+}
+
 // A proto2 decoder can retain an unknown enum only in the unknown field
 // set. Such a number is evidence for a refusal, never a dispatch key.
 struct UnknownExprId
@@ -54,7 +59,6 @@ struct Observation
     // Why a TiForth root does not take the fragment below it as its input
     // (tests/host-parity/routes.md, segment cuts).
     std::map<String, String> segment_cuts;
-    std::map<String, BoundFlashWarningBudget> warning_budgets;
     std::mutex stages_mutex;
     void recordStage(const String & id, Stage delta)
     {
@@ -72,17 +76,6 @@ struct Observation
             stage.decline_reason = stage.native_reason;
         }
     }
-    size_t submissions = 0;
-    std::function<void(const String &, const Block &, const Names &)> on_input;
-    std::atomic_size_t native_calls{0}, started{0}, pipe_calls{0}, source_rows{0}, eof{0}, result_rows{0};
-    std::vector<String> plans;
-    struct Condition
-    {
-        bool warning;
-        UInt16 code;
-        String state, message;
-    };
-    std::vector<Condition> * fixture_conditions = nullptr;
     Failure failure;
     std::mutex failure_mutex;
     void recordFailure(const Failure & value)
@@ -91,34 +84,11 @@ struct Observation
         if (failure.origin.empty())
             failure = value;
     }
-    std::shared_ptr<TiForthBlocks::BlockAudit> memory = std::make_shared<TiForthBlocks::BlockAudit>();
-};
-class AggregateRegistration
-{
-public:
-    AggregateRegistration(const Context &, bool enabled);
-    ~AggregateRegistration();
-    void observe(Observation &);
-    AggregateRegistration(const AggregateRegistration &) = delete;
-
-private:
-    struct State;
-    std::unique_ptr<State> state;
-};
-// A local caller owns the entire read and only exposes its output on success.
-// Its sealed source bounds all rows and the bytes that can feed any single
-// Arrow Binary offset buffer, including any materialized constants. The
-// result owner retains this many additional warning details. Remote DAG bytes do not carry
-// these facts about the SQL caller or its demand.
-struct FullReadWarnings
-{
-    Int64 table_id;
-    size_t max_rows, max_binary_column_bytes, remaining_warning_slots;
 };
 class Registration
 {
 public:
-    Registration(const Context &, Observation &, bool, std::optional<FullReadWarnings> = {});
+    Registration(const Context &, Observation &, bool);
     ~Registration();
     Registration(const Registration &) = delete;
 
@@ -127,7 +97,6 @@ private:
 };
 // Whether the query may hold a Registration. The server reads the state its
 // DAGContext took from the settings before planning, without a lock (C-1).
-// Fixtures register directly and always consult the registry.
 bool registered(const Context &);
 // Test seam: while installed, counts registrations and expression stage
 // construction and keeps a copy of each route and boundary receipt.
@@ -156,10 +125,6 @@ String declineCause(const String & source, const String & text);
 std::optional<RouteDecision> routeDecision(const Context &, const String & id);
 RouteChildren * routeChildren(const Context &);
 FoldedRoutes foldedRoutes(const Context &, const String & root_id);
-// A stage that declined its one bind attempt before the route was committed
-// runs natively. Record the attempt, the inventory code as its native reason
-// and the decline as its cause.
-void declineStage(const Context &, const String & id, const String & source, const String & text, const char * inventory);
 // How an admitted input column reaches TiForth (#bootstrap:#130). TiFlash
 // stores integers at their declared width, so the bridge borrows the native
 // buffer. A carrier of another width is copied once into the declared width,
