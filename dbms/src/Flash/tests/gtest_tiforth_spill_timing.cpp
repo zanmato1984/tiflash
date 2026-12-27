@@ -91,6 +91,17 @@ try
                       .aggregation({Count(col("p")), Max(col("b"))}, {})
                       .build(context))}};
     context.context->setSetting("max_block_size", Field(UInt64(65536)));
+    // One case again and again, for a profile.
+    if (const char * only = std::getenv("TM_CASE"))
+    {
+        const size_t lanes = std::stoul(std::getenv("TM_LANES")), limit = std::stoul(std::getenv("TM_LIMIT")) << 20;
+        for (const auto & [name, plan] : plans)
+            if (name == only)
+                for (const auto end = std::chrono::steady_clock::now() + std::chrono::seconds(12);
+                     std::chrono::steady_clock::now() < end;)
+                    ASSERT_EQ(once(plan, std::getenv("TM_ON") != nullptr, lanes, limit).failure, "");
+        return;
+    }
     for (const auto & [name, plan] : plans)
         for (const size_t lanes : {1, 4})
             for (const size_t limit : {size_t(0), size_t(4) << 30, size_t(256) << 20, size_t(192) << 20})
