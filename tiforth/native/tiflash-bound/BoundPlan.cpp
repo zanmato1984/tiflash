@@ -447,6 +447,7 @@ public:
         const String & id,
         const String & req,
         const PhysicalPlanNodePtr & child_,
+        const NamesAndTypes & schema_,
         Block output,
         PlanPtr plan_,
         Reads reads_,
@@ -455,7 +456,7 @@ public:
         : PhysicalUnary(
               id,
               outputs_ ? PlanType::Projection : PlanType::Filter,
-              outputs_ ? output.getNamesAndTypes() : child_->getSchema(),
+              schema_,
               child_->getFineGrainedShuffle(),
               req,
               child_)
@@ -712,7 +713,11 @@ private:
         if (levels)
             for (size_t i = 0; i < columns.size(); ++i)
                 columns[i].source = sourceAbove(columns[i].source, levels->nulls[i]);
-        results = columns;
+        // The schema can repeat a name, `sample` has each once.
+        results.clear();
+        for (size_t i = 0; i < columns.size(); ++i)
+            if (sample.getPositionByName(schema[i].name) == results.size())
+                results.push_back(columns[i]);
         if (results.empty())
             results.push_back({.kind = ResultColumn::Kind::RowCount});
     }
@@ -1062,8 +1067,12 @@ PhysicalPlanNodePtr plan(
     if (auto * probe = receipt_probe.load())
         ++probe->expression_binds;
     Block result;
+    NamesAndTypes schema;
     if (filter)
+    {
         result = passedOn(child->getSampleBlock());
+        schema = child_schema;
+    }
     else
     {
         // Preserve real TiFlash field names when the stock analyzer knows the operation.
@@ -1098,14 +1107,18 @@ PhysicalPlanNodePtr plan(
             }
             if (!column)
                 column = type->createColumn();
-            // Like PhysicalProjection, leave repeated names to the final projection's alias generator.
-            result.insert({std::move(column), type, name});
+            // As in PhysicalProjection, the schema can repeat a name and the Block
+            // has each once. A native parent relies on that.
+            schema.emplace_back(name, type);
+            if (!result.has(name))
+                result.insert({std::move(column), type, name});
         }
     }
     auto physical = std::make_shared<PhysicalBound>(
         id,
         req,
         child,
+        schema,
         std::move(result),
         std::move(bound),
         PhysicalBound::Reads{std::move(encoded.slots), std::move(encoded.fields)},
