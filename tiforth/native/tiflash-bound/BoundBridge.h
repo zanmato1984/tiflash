@@ -236,11 +236,14 @@ struct BoundFlashSource
 struct BoundFlashColumns;
 BoundFlashColumns * tiflash_share_source(BoundFlashSource);
 void tiflash_drop_source(BoundFlashColumns *);
+// The host needs no further page that enters a join.
+inline constexpr int bound_flash_enough = 2;
 struct BoundFlashSink
 {
     void * state;
     // Takes one page of output: the columns the host asked for, and the rows of
-    // each source. All of it is borrowed for the call.
+    // each source. All of it is borrowed for the call. Returns 0, 1 for an error
+    // or, for the pages that enter a join, bound_flash_enough.
     int (*write)(void *, const BoundFlashOutput *, size_t width, size_t rows, const BoundFlashHostRows * sources);
     void (*pipe)(void *, BoundFlashPipeCall);
     void (*condition)(void *, bool warning, uint16_t code, const char * state, const char * message, size_t bytes);
@@ -297,8 +300,8 @@ struct BoundFlashFragmentPipe
     bool flags;
 };
 // The width of the host's pages, every column of which some pipe reads, the
-// columns of the last pipe's page that the host or `build` receives, and the
-// sources of the columns that the host keeps of its own pages.
+// columns of the last pipe's page that the host receives, and the sources of the
+// columns that it keeps of its own pages.
 struct BoundFlashFragmentColumns
 {
     size_t input_width;
@@ -306,9 +309,12 @@ struct BoundFlashFragmentColumns
     size_t export_count;
     const BoundFlashColumns * const * sources;
     size_t source_count;
-    // The join that takes the pages as its build input. Without one the host
-    // takes them.
+    // The join that takes the pages as its build input, and which columns. The
+    // host then receives its columns of each page before the join does, and none
+    // of its sources.
     const BoundFlashJoinRun * build;
+    const size_t * built;
+    size_t built_count;
 };
 // Which rows a join returns (tiforth's JoinMode). The probe side's pages stream,
 // the other input is built first. A mark join returns each row of its side with

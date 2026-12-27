@@ -1,5 +1,6 @@
 #include "JoinPlan.h"
 
+#include <Common/Logger.h>
 #include <Common/TiFlashException.h>
 #include <Flash/Coprocessor/DAGCodec.h>
 #include <Flash/Coprocessor/JoinInterpreterHelper.h>
@@ -7,6 +8,7 @@
 #include <TiDB/Schema/TiDB.h>
 
 #include <algorithm>
+#include <unordered_map>
 
 namespace DB::TiForthBound
 {
@@ -67,6 +69,47 @@ size_t keySlot(const tipb::Expr & key)
             tipb::ExprType_Name(key.tp()));
     return static_cast<size_t>(decodeDAGInt64(key.val()));
 }
+
+// Whether TiFlash filters a scan of the keys `probe` by values of `build`. It
+// casts neither to the other's type (PhysicalJoin::build).
+bool filters(const tipb::Expr & probe, const tipb::Expr & build)
+{
+    if (!exprHasValidFieldType(probe) || !exprHasValidFieldType(build))
+        return false;
+    const auto & a = probe.field_type();
+    const auto & b = build.field_type();
+    return a.tp() == b.tp() && hasUnsignedFlag(a) == hasUnsignedFlag(b)
+        && (a.tp() != TiDB::TypeNewDecimal || (a.flen() == b.flen() && a.decimal() == b.decimal()));
+}
+
+std::vector<KeyFilter> keyFilters(
+    const Context & ctx,
+    const tipb::Join & join,
+    JoinInterpreterHelper::TiFlashJoin & native,
+    const JoinPlan & plan,
+    const NamesAndTypes & build)
+{
+    if (join.runtime_filter_list().empty() || native.shouldDisableRuntimeFilter())
+        return {};
+    std::unordered_map<String, String> names;
+    std::unordered_map<String, size_t> keys;
+    for (size_t i = 0; i < plan.keys.size(); ++i)
+    {
+        if (!filters(join.left_join_keys(i), join.right_join_keys(i)))
+            return {};
+        const auto & name = build[plan.build_left ? plan.keys[i].left : plan.keys[i].right].name;
+        names.emplace(name, name);
+        keys.emplace(name, i);
+    }
+    std::vector<KeyFilter> all;
+    for (auto & filter : native.genRuntimeFilterList(ctx, build, names, Logger::get("TiForthJoin")))
+    {
+        const auto key = keys.at(filter->getSourceColumnName());
+        const auto slot = plan.build_left ? plan.keys[key].left : plan.keys[key].right;
+        all.push_back({std::move(filter), key, build[slot].type});
+    }
+    return all;
+}
 } // namespace
 
 std::variant<JoinPlan, ProgramDecline> bindJoin(
@@ -78,7 +121,7 @@ std::variant<JoinPlan, ProgramDecline> bindJoin(
     Observation & audit)
 {
     // It checks the request, so a malformed one gets TiFlash's error.
-    const JoinInterpreterHelper::TiFlashJoin native(join, ctx.isTest());
+    JoinInterpreterHelper::TiFlashJoin native(join, ctx.isTest());
     JoinPlan plan{.mode = joinMode(native.kind), .build_left = native.build_side_index == 0};
 
     const auto undeclared = [](const NamesAndTypes & schema) {
@@ -142,6 +185,7 @@ std::variant<JoinPlan, ProgramDecline> bindJoin(
     });
     if (declined)
         return std::move(*declined);
+    plan.key_filters = keyFilters(ctx, join, native, plan, plan.build_left ? left : right);
     return plan;
 }
 } // namespace DB::TiForthBound

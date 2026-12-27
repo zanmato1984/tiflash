@@ -191,7 +191,8 @@ Fragment Fragment::joined(
                  .filters = filters,
                  .conditions = plan.pairs ? std::move(plan.pairs->plan) : nullptr,
                  .condition_reads = std::move(condition_reads),
-                 .in_equalities = plan.in_equalities})});
+                 .in_equalities = plan.in_equalities,
+                 .key_filters = std::move(plan.key_filters)})});
     return whole;
 }
 

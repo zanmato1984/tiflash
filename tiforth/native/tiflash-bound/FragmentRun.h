@@ -78,7 +78,7 @@ void install(
     const Block & result,
     const std::vector<ResultColumn> & origins,
     Observation &);
-// The build side of `join` takes the pages.
+// The build side of `join`, whose run is `target`, takes the pages.
 void installBuild(
     PipelineExecutorContext &,
     PipelineExecGroupBuilder &,
@@ -86,6 +86,8 @@ void installBuild(
     const String & req,
     const String & executor_id,
     const FragmentRun &,
-    const JoinRunPtr & join,
+    const Join & join,
+    const JoinColumns &,
+    const JoinRunPtr & target,
     Observation &);
 } // namespace DB::TiForthBound

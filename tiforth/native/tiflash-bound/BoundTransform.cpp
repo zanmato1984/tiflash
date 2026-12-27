@@ -10,6 +10,7 @@
 #include <Operators/Operator.h>
 
 #include <algorithm>
+#include <atomic>
 #include <limits>
 
 #include "../tiflash/Barriers.h"
@@ -210,8 +211,14 @@ protected:
         }
     }
 
+    enum class Took
+    {
+        Page, // which the operator hands on
+        Keys, // of a page that enters a join
+        LastKeys, // and needs no others
+    };
     // A page of output.
-    virtual void receive(const BoundFlashOutput *, size_t width, size_t rows, const BoundFlashHostRows * sources) = 0;
+    virtual Took receive(const BoundFlashOutput *, size_t width, size_t rows, const BoundFlashHostRows * sources) = 0;
 
     const std::shared_ptr<SharedRun> shared;
     Context & ctx;
@@ -332,9 +339,9 @@ private:
         try
         {
             TiForthBlocks::require(!self.written, "a second page in one call of the bridge");
-            self.receive(columns, width, rows, sources);
-            self.written = rows != 0;
-            return 0;
+            const auto took = self.receive(columns, width, rows, sources);
+            self.written = took == Took::Page && rows != 0;
+            return took == Took::LastKeys ? bound_flash_enough : 0;
         }
         catch (...)
         {
@@ -464,7 +471,7 @@ private:
         }
     }
 
-    void receive(const BoundFlashOutput * columns, size_t width, size_t rows, const BoundFlashHostRows * sources)
+    Took receive(const BoundFlashOutput * columns, size_t width, size_t rows, const BoundFlashHostRows * sources)
         override
     {
         auto * lane = boundary.get();
@@ -491,6 +498,7 @@ private:
             gathered.push_back(gather((*shared->host)[named[i]].types(), sources[i]));
         if (lane)
             lane->filtered(since);
+        return Took::Page;
     }
 
     // The page as a Block: the host's own columns, which TiForth never saw or only
@@ -539,6 +547,53 @@ private:
     std::vector<Columns> gathered; // of each source that the page names
 };
 
+// The runtime filters of a scan on the probe side of a join, which the lanes make
+// from the keys of the build side.
+class KeyFilters
+{
+public:
+    explicit KeyFilters(const std::vector<KeyFilter> & filters_)
+        : filters(filters_)
+    {}
+
+    // `keys` has the key of each filter in `rows` rows. Whether one of them wants
+    // more: a filter gives up when it has too many values.
+    bool add(const BoundFlashOutput * keys, size_t width, size_t rows, const LoggerPtr & log) const
+    {
+        TiForthBlocks::require(width == filters.size(), "the keys of a build side changed");
+        bool more = false;
+        for (size_t i = 0; i < width; ++i)
+        {
+            const auto & [filter, key, type] = filters[i];
+            if (filter->isFailed())
+                continue;
+            auto values = type->createColumn();
+            appendResult(keys[i], type, *values, rows);
+            filter->updateValues({std::move(values), type, filter->getSourceColumnName()}, log);
+            more |= !filter->isFailed();
+        }
+        return more;
+    }
+    // All lanes have ended their input. The scan can start.
+    void finish(const LoggerPtr & log)
+    {
+        if (!finished.exchange(true))
+            for (const auto & one : filters)
+                one.filter->finalize(log);
+    }
+    // A lane is left. Unless they are finished, the scan must not wait for them.
+    void leave(const LoggerPtr & log)
+    {
+        if (!finished.exchange(true))
+            for (const auto & one : filters)
+                one.filter->cancel(log, "the build side of the join has not ended");
+    }
+
+private:
+    const std::vector<KeyFilter> filters;
+    std::atomic_bool finished = false;
+};
+
 class JoinBuild final
     : public SinkOp
     , public Metered
@@ -552,9 +607,11 @@ public:
         const std::shared_ptr<SharedRun> & shared_,
         FoldedProfile folded_,
         Observation & audit_,
-        size_t lane)
+        size_t lane,
+        const std::shared_ptr<KeyFilters> & filters_)
         : SinkOp(exec, req)
         , Lane(exec, ctx_, shared_, std::move(folded_), audit_, lane)
+        , filters(filters_)
     {}
 
     String getName() const override { return "TiForthJoinBuildSinkOp"; }
@@ -563,7 +620,11 @@ public:
         recordOpen(log);
         begin(boundary.get(), log);
     }
-    void operateSuffixImpl() override { leave(profile_info); }
+    void operateSuffixImpl() override
+    {
+        leave(profile_info);
+        filters->leave(log);
+    }
 
     OperatorStatus prepareImpl() override
     {
@@ -585,6 +646,7 @@ private:
         case Turn::Page:
             throw std::logic_error("the build side of a join gave TiFlash a page");
         case Turn::Ended:
+            filters->finish(log);
             return OperatorStatus::FINISHED;
         case Turn::NeedsInput:
             return OperatorStatus::NEED_INPUT;
@@ -594,7 +656,17 @@ private:
             return OperatorStatus::CANCELLED;
         }
     }
-    void receive(const BoundFlashOutput *, size_t, size_t, const BoundFlashHostRows *) override {}
+    Took receive(const BoundFlashOutput * keys, size_t width, size_t rows, const BoundFlashHostRows *) override
+    { return filters->add(keys, width, rows, log) ? Took::Keys : Took::LastKeys; }
+
+    const std::shared_ptr<KeyFilters> filters;
+};
+
+// The join that takes the pages of a run, and the keys that its operators read.
+struct BuildTarget
+{
+    const BoundFlashJoinRun * join;
+    std::vector<size_t> keys;
 };
 
 // Start the run of `plan` on operators that `make` gives for each lane. Its pages
@@ -607,7 +679,7 @@ auto start(
     const String & req,
     const String & executor_id,
     const FragmentRun & plan,
-    const JoinRunPtr & build,
+    const std::optional<BuildTarget> & build,
     const Names & folded,
     size_t concurrency,
     Observation & audit,
@@ -649,16 +721,19 @@ auto start(
             lane.memory.drop(lane.memory.account);
         throw;
     }
+    const auto & exports = build ? build->keys : columns.exports;
     Failure failure;
     shared->run.reset(tiflash_start_expression_fragment(
         pipes.data(),
         pipes.size(),
         {columns.input_names.size(),
-         columns.exports.data(),
-         columns.exports.size(),
+         exports.data(),
+         exports.size(),
          sources.data(),
          sources.size(),
-         build.get()},
+         build ? build->join : nullptr,
+         build ? columns.exports.data() : nullptr,
+         build ? columns.exports.size() : 0},
         shared->barriers.exports(),
         &shared->stages,
         lanes.data(),
@@ -757,7 +832,7 @@ void install(
         req,
         executor_id,
         run,
-        /*build=*/nullptr,
+        /*build=*/{},
         folded,
         group.concurrency(),
         audit,
@@ -780,23 +855,32 @@ void installBuild(
     const String & req,
     const String & executor_id,
     const FragmentRun & run,
-    const JoinRunPtr & join,
+    const Join & join,
+    const JoinColumns & placed,
+    const JoinRunPtr & target,
     Observation & audit)
 {
     if (!group.concurrency())
         return;
+    BuildTarget build{.join = target.get(), .keys = {}};
+    for (const auto & filter : join.key_filters)
+    {
+        const auto & key = placed.keys[filter.key];
+        build.keys.push_back(run.columns->exports[join.build_left ? key.left : key.right]);
+    }
+    const auto filters = std::make_shared<KeyFilters>(join.key_filters);
     auto sinks = start(
         exec,
         ctx,
         req,
         executor_id,
         run,
-        join,
+        std::move(build),
         ids(run.fragment.executors()),
         group.concurrency(),
         audit,
         [&](const auto & shared, FoldedProfile profile, size_t lane) {
-            return std::make_unique<JoinBuild>(exec, req, ctx, shared, std::move(profile), audit, lane);
+            return std::make_unique<JoinBuild>(exec, req, ctx, shared, std::move(profile), audit, lane, filters);
         });
     size_t lane = 0;
     group.transform([&](auto & builder) {

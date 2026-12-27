@@ -323,45 +323,35 @@ impl SourceOperator<TiForthTypes> for Lanes {
     }
 }
 
-/// The host, which receives the pages of the last pipe.
-struct End {
-    lanes: Arc<Lanes>,
-    /// The columns of the last page that the host receives.
-    exports: Box<[usize]>,
+/// The columns of a page that the host receives.
+struct Received {
+    slots: Box<[usize]>,
     /// The host's NOT NULL declaration of each. Every emitted block passes
     /// `tiforth_types::slice_as_declared` before the host copies it, so a NULL
     /// in a declared NOT NULL column is `NullabilityViolation` rather than a
     /// native default. See
     /// docs/requirements.md#declared-not-null-at-host-receipt.
     declared: arrays::DeclaredOutput,
-    /// The host columns that the last page names the rows of.
-    sources: Sources,
     /// Charged for the row numbers of the host's columns, for gathering the
     /// results of the kept rows, and for narrowing working DECIMAL results
     /// (`arrays::narrow_output_decimals`).
     memory: HostMemory,
 }
-impl SinkOperator<TiForthTypes> for End {
-    fn name(&self) -> &str {
-        "TiFlash result block"
-    }
-    fn sink(&self, _: &Ctx, task: usize, b: Option<Batch>) -> Step {
-        let lane = self.lanes.lane(task)?;
-        let b = b.ok_or_else(|| invalid("unexpected sink resumption"))?;
-        // An empty page delivers nothing to the host. An operator hands one
-        // on to carry a row's error that no row precedes (#187, #270).
-        if b.is_empty() {
-            return Ok(OpOutput::PipeSinkNeedsMore);
-        }
-        let host = host_rows(&b, &self.memory)?;
-        if host.sources().len() != self.sources.len() {
-            return Err(invalid("a TiFlash result block without its host rows"));
-        }
+
+impl Received {
+    /// Hand the host the columns of `page` with the rows `host` of the columns
+    /// it keeps. Returns what the host answers.
+    fn write(
+        &self,
+        lane: &Lane,
+        page: &Batch,
+        host: &PageRows,
+        boundary: *mut Boundary,
+    ) -> Result<i32, ArrowError> {
         // Gathering the results of the kept rows is TiForth's execution, timed
         // apart; the output boundary starts after it.
-        let boundary = lane.boundary.load(Ordering::Relaxed);
-        let results = b
-            .with_page(b.page().project(&self.exports)?)
+        let results = page
+            .with_page(page.page().project(&self.slots)?)
             .map_err(invalid)?;
         let results =
             unsafe { Boundary::materializing(boundary, || materialize(&results, &self.memory)) }?;
@@ -382,21 +372,92 @@ impl SinkOperator<TiForthTypes> for End {
             .collect::<Result<Vec<_>, _>>()
             .map_err(|error| invalid(Failure::from(error)))?;
         unsafe { Boundary::leave_output(boundary) };
-        let host = PageRows::new(host.sources());
-        let written = unsafe {
+        Ok(unsafe {
             (lane.sink.write)(
                 lane.sink.state,
                 cols.as_ptr(),
                 cols.len(),
-                b.len(),
+                page.len(),
                 host.as_ptr(),
             )
-        };
-        if written != 0 {
+        })
+    }
+}
+
+/// The host, which receives the pages of the last pipe.
+struct End {
+    lanes: Arc<Lanes>,
+    columns: Received,
+    /// The host columns that the last page names the rows of.
+    sources: Sources,
+}
+impl SinkOperator<TiForthTypes> for End {
+    fn name(&self) -> &str {
+        "TiFlash result block"
+    }
+    fn sink(&self, _: &Ctx, task: usize, b: Option<Batch>) -> Step {
+        let lane = self.lanes.lane(task)?;
+        let b = b.ok_or_else(|| invalid("unexpected sink resumption"))?;
+        // An empty page delivers nothing to the host. An operator hands one
+        // on to carry a row's error that no row precedes (#187, #270).
+        if b.is_empty() {
+            return Ok(OpOutput::PipeSinkNeedsMore);
+        }
+        let host = host_rows(&b, &self.columns.memory)?;
+        if host.sources().len() != self.sources.len() {
+            return Err(invalid("a TiFlash result block without its host rows"));
+        }
+        let boundary = lane.boundary.load(Ordering::Relaxed);
+        let host = PageRows::new(host.sources());
+        if self.columns.write(lane, &b, &host, boundary)? != 0 {
             return Err(invalid("native output failed"));
         }
         lane.written.store(true, Ordering::Relaxed);
         Ok(OpOutput::PipeSinkNeedsMore)
+    }
+}
+
+/// The host answers a page with this when it needs no further one.
+const ENOUGH: i32 = 2;
+
+/// The build side of a join whose pages the host reads too. TiFlash makes the
+/// runtime filters of a scan from the keys in them.
+struct Shown {
+    lanes: Arc<Lanes>,
+    columns: Received,
+    /// The host needs no further page, whichever lane has it.
+    enough: AtomicBool,
+    build: SharedSinkOp<TiForthTypes>,
+}
+
+impl SinkOperator<TiForthTypes> for Shown {
+    fn name(&self) -> &str {
+        self.build.name()
+    }
+
+    fn sink(&self, ctx: &Ctx, task: usize, batch: Option<Batch>) -> Step {
+        let shown = batch.as_ref().filter(|batch| !batch.is_empty());
+        if let Some(page) = shown
+            && !self.enough.load(Ordering::Relaxed)
+        {
+            let lane = self.lanes.lane(task)?;
+            let none = PageRows::new(&[]);
+            let answer = (self.columns).write(lane, page, &none, std::ptr::null_mut())?;
+            match answer {
+                0 => {}
+                ENOUGH => self.enough.store(true, Ordering::Relaxed),
+                _ => return Err(invalid("native output failed")),
+            }
+        }
+        self.build.sink(ctx, task, batch)
+    }
+
+    fn frontend(&self) -> Vec<TaskGroup<TiForthTypes>> {
+        self.build.frontend()
+    }
+
+    fn backend(&self) -> Option<TaskGroup<TiForthTypes>> {
+        self.build.backend()
     }
 }
 /// The place of an operator in a fragment.
@@ -716,8 +777,8 @@ struct Exchange {
     fsp: Vec<u8>,
     /// Those that stay, of the blocks the host offers.
     offered: Sources,
-    /// The columns of the last page that its receiver takes, and whether the
-    /// host declares each nullable.
+    /// The columns of the last page that the host receives, and whether it
+    /// declares each nullable.
     exports: Box<[usize]>,
     nullable: Vec<bool>,
     /// Those that stay, of the last page.
@@ -853,13 +914,13 @@ pub(super) struct Fragment<'a> {
     /// The number of columns in the blocks the host offers. The members read
     /// all of them, which may be none.
     pub width: usize,
-    /// The columns of the last page that go to its receiver.
+    /// The columns of the last page that the host receives. If the fragment
+    /// builds a join they are only for its runtime filters.
     pub exports: &'a [usize],
     /// Of the columns of the blocks that stay with the host.
     pub sources: Sources,
-    /// The join that receives the pages as its build input. Without one the
-    /// host receives them.
-    pub build: Option<&'a Arc<Join>>,
+    /// The join that takes the pages as its build input, and which columns.
+    pub build: Option<(&'a Arc<Join>, &'a [usize])>,
 }
 
 #[cfg(test)]
@@ -983,13 +1044,11 @@ impl Run {
             return Err(Failure::protocol("empty TiFlash fragment"));
         }
         let mut composition = Composition::new(width, members)?;
-        let nullable = if let Some(join) = build {
-            composition.feed(join, true, exports.iter().copied())?;
-            Vec::new()
-        } else {
-            let nullable = exports.iter().map(|&column| composition.nullable(column));
-            nullable.collect::<Result<_, _>>()?
-        };
+        if let Some((join, slots)) = build {
+            composition.feed(join, true, slots.iter().copied())?;
+        }
+        let nullable = exports.iter().map(|&column| composition.nullable(column));
+        let nullable = nullable.collect::<Result<_, _>>()?;
         let (schema, fsp) = composition.import()?;
         let mut page = schema.fields().to_vec();
         let mut named = sources.clone();
@@ -1078,7 +1137,7 @@ impl Run {
         links: Vec<Link>,
         limits: Vec<PlacedLimit>,
         columns: Exchange,
-        build: Option<&Arc<Join>>,
+        build: Option<(&Arc<Join>, &[usize])>,
         memory: HostMemory,
         barriers: Option<HostBarriers>,
         host_lanes: Vec<HostLane>,
@@ -1087,17 +1146,30 @@ impl Run {
             .map(|host| Arc::new(host.into()))
             .collect();
         let lanes = Arc::new(Lanes(lanes));
+        let received = Received {
+            slots: columns.exports,
+            declared: arrays::DeclaredOutput::new(columns.nullable),
+            memory: memory.clone(),
+        };
         let sink: SharedSinkOp<TiForthTypes> = match build {
-            Some(join) => {
+            Some((join, slots)) => {
                 let first = lanes.lane(0).map_err(Failure::transport)?;
-                first.enter(|| join.open(lanes.0.len(), columns.exports))?
+                let build = first.enter(|| join.open(lanes.0.len(), slots.into()))?;
+                if received.slots.is_empty() {
+                    build
+                } else {
+                    Arc::new(Shown {
+                        lanes: lanes.clone(),
+                        columns: received,
+                        enough: AtomicBool::new(false),
+                        build,
+                    })
+                }
             }
             None => Arc::new(End {
                 lanes: lanes.clone(),
-                exports: columns.exports,
-                declared: arrays::DeclaredOutput::new(columns.nullable),
+                columns: received,
                 sources: columns.named,
-                memory: memory.clone(),
             }),
         };
         let probed: Vec<_> = (links.iter())
