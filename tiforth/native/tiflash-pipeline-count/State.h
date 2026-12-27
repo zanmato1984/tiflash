@@ -16,6 +16,7 @@
 
 #include "../tiflash-bound/BoundBridge.h"
 #include "../tiflash-bound/NativeBlock.h"
+#include "../tiflash/Barriers.h"
 #include "../tiflash/FlashCountBridge.h"
 #include "../tiflash/RetainedTrackerChain.h"
 #include "Hooks.h"
@@ -122,12 +123,15 @@ int scheduled_count_parallel_open(
     const NativeCountPrefix *,
     FlashCountHost,
     size_t lanes,
-    size_t partitions,
     bool (*)(void *),
+    FlashBarriers,
     ParallelCountFragment **,
+    size_t * stage_count,
     size_t * output_count);
+// Without a page, the lane's input ends and it goes on to the merge.
 int scheduled_count_parallel_offer(const ParallelCountFragment *, size_t, const BoundFlashPage *);
-int scheduled_count_parallel_merge(const ParallelCountFragment *, size_t);
+// Run a lane on that returned count_lane_waits, once its barrier has opened.
+int scheduled_count_parallel_finish(const ParallelCountFragment *, size_t);
 // The native completion event calls this between the build and result workers.
 int scheduled_count_parallel_publish(ParallelCountFragment *);
 int scheduled_count_parallel_read(const ParallelCountFragment *, size_t, CountPage *);
@@ -153,6 +157,7 @@ void scheduled_count_drop(CountFragment *);
 namespace DB::TiForthCount
 {
 inline constexpr int count_transform_cancelled = 5;
+inline constexpr int count_lane_waits = 6;
 using Json = Poco::JSON::Object;
 using Array = Poco::JSON::Array;
 using U64 = Poco::UInt64;
@@ -260,11 +265,13 @@ struct Run
     TiForthBound::RowHashes hashed_input;
     CallErrorPtr call_error;
     std::unique_ptr<CountFragment, decltype(&scheduled_count_drop)> fragment{nullptr, scheduled_count_drop};
+    // The barriers outlive the fragment, whose lanes wait there.
+    std::unique_ptr<TiForthBridge::Barriers> barriers;
     std::unique_ptr<ParallelCountFragment, decltype(&scheduled_count_parallel_drop)> parallel_fragment{
         nullptr,
         scheduled_count_parallel_drop};
     void * parallel_origin = nullptr;
-    size_t parallel_inputs = 0, parallel_outputs = 0;
+    size_t parallel_outputs = 0;
     std::unique_ptr<void, decltype(&flash_count_slice_drop)> retained{nullptr, flash_count_slice_drop};
     std::unique_ptr<TiForthGroupedCount::RetainedTrackerChain> retained_native_origin;
     Block retained_native;

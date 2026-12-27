@@ -1,6 +1,5 @@
 #pragma once
 #include <Flash/Pipeline/Exec/PipelineExecBuilder.h>
-#include <Flash/Pipeline/Schedule/Events/Event.h>
 #include <Flash/Planner/PhysicalPlanNode.h>
 #include <Interpreters/Aggregator.h>
 #include <Interpreters/ExpressionActions.h>
@@ -78,7 +77,7 @@ bool bindTransform(
     const Block & input,
     const PreparedCount * prepared);
 bool projectResult(PipelineExecutorContext &, PipelineExecGroupBuilder &, const ExpressionActionsPtr &);
-bool finishBuild(PipelineExecutorContext &, const AggregateContext *, EventPtr * = nullptr);
+bool finishBuild(PipelineExecutorContext &, const AggregateContext *);
 bool bindResult(
     PipelineExecutorContext &, PipelineExecGroupBuilder &, const String &, const AggregateContext *,
     const ExpressionActionsPtr &, bool & folded_projection);

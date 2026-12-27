@@ -112,10 +112,8 @@ EventPtr PhysicalAggregationBuild::doSinkComplete(PipelineExecutorContext & exec
 
     SCOPE_EXIT({ aggregate_context.reset(); });
 
-    EventPtr merge_event;
-    if (aggregate_context->tiforth_bound
-        && TiForthCount::finishBuild(exec_context, aggregate_context.get(), &merge_event))
-        return merge_event;
+    if (aggregate_context->tiforth_bound && TiForthCount::finishBuild(exec_context, aggregate_context.get()))
+        return nullptr;
 
     aggregate_context->getAggSpillContext()->finishSpillableStage();
     bool need_final_spill = aggregate_context->hasSpilledData();

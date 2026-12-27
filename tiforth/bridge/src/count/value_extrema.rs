@@ -25,12 +25,12 @@ use arrow_array::{
 use arrow_schema::DataType;
 
 use super::parallel::{
-    ParallelFragment, scheduled_count_parallel_drop, scheduled_count_parallel_merge,
-    scheduled_count_parallel_offer, scheduled_count_parallel_publish,
-    scheduled_count_parallel_read,
+    ParallelFragment, end_build, scheduled_count_parallel_drop, scheduled_count_parallel_offer,
+    scheduled_count_parallel_publish, scheduled_count_parallel_read,
 };
 use super::*;
 use crate::arrays::testing;
+use crate::stages::HostBarriers;
 
 unsafe extern "C" fn running(_: *mut c_void) -> bool {
     false
@@ -365,8 +365,8 @@ impl Plan {
             .test_open_parallel(
                 FlashCountHost::granting(),
                 lanes,
-                lanes,
                 running,
+                HostBarriers::for_one_thread(),
                 &mut fragment,
                 &mut outputs,
             )
@@ -379,14 +379,7 @@ impl Plan {
             let status = unsafe { scheduled_count_parallel_offer(fragment, index % lanes, &*page) };
             assert_eq!(status, 0, "{:?}", crate::failure::take());
         }
-        for lane in 0..lanes {
-            let status =
-                unsafe { scheduled_count_parallel_offer(fragment, lane, std::ptr::null()) };
-            assert_eq!(status, 0, "{:?}", crate::failure::take());
-        }
-        for partition in 0..outputs {
-            assert_eq!(scheduled_count_parallel_merge(fragment, partition), 0);
-        }
+        end_build(fragment, lanes);
         assert_eq!(scheduled_count_parallel_publish(fragment), 0);
         let mut batches = vec![];
         for lane in 0..outputs {
