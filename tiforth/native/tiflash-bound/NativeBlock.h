@@ -68,12 +68,14 @@ inline Int256 decimal256Coefficient(const UInt8 * word)
 
 // A page slot that carries TiFlash's hash of several columns' values, as its
 // raw approximate DISTINCT (UniqVariadicHash) computes it: four bytes for each
-// row, NULL when any value is.
+// row, NULL when any value is. With nulls_only no hash is computed and every
+// row's bytes are empty.
 struct RowHash
 {
     size_t slot;
     Names columns;
     TiDB::TiDBCollators collators;
+    bool nulls_only = false;
 };
 using RowHashes = std::vector<RowHash>;
 
@@ -94,6 +96,17 @@ public:
                  hash.collators[i],
                  constant != nullptr});
         }
+    }
+
+    // The rows with a NULL, one byte for each row of a page.
+    std::vector<UInt8> nulls(size_t rows) const
+    {
+        std::vector<UInt8> result(rows);
+        for (const auto & value : values)
+            if (value.nulls)
+                for (size_t row = 0; row < rows; ++row)
+                    result[row] |= value.nulls[value.constant ? 0 : row];
+        return result;
     }
 
     // Nothing for a row with a NULL.
@@ -303,19 +316,27 @@ struct NativePage
         const size_t rows = block.rows();
         if (rows > size_t(INT32_MAX) / sizeof(UInt32))
             throw std::overflow_error("Arrow Binary payload exceeds INT32");
-        copy.bytes.reserve(rows * sizeof(UInt32));
-        copy.offsets.reserve(rows + 1);
-        copy.offsets.push_back(0);
-        copy.nulls.reserve(rows);
         RowHasher hasher(block, row_hash);
-        for (size_t row = 0; row < rows; ++row)
+        if (row_hash.nulls_only)
         {
-            const auto word = hasher(row);
-            copy.nulls.push_back(!word);
-            if (word)
-                for (unsigned shift = 0; shift < 32; shift += 8)
-                    copy.bytes.push_back(static_cast<UInt8>(*word >> shift));
-            copy.offsets.push_back(static_cast<int32_t>(copy.bytes.size()));
+            copy.offsets.resize(rows + 1);
+            copy.nulls = hasher.nulls(rows);
+        }
+        else
+        {
+            copy.bytes.reserve(rows * sizeof(UInt32));
+            copy.offsets.reserve(rows + 1);
+            copy.offsets.push_back(0);
+            copy.nulls.reserve(rows);
+            for (size_t row = 0; row < rows; ++row)
+            {
+                const auto word = hasher(row);
+                copy.nulls.push_back(!word);
+                if (word)
+                    for (unsigned shift = 0; shift < 32; shift += 8)
+                        copy.bytes.push_back(static_cast<UInt8>(*word >> shift));
+                copy.offsets.push_back(static_cast<int32_t>(copy.bytes.size()));
+            }
         }
         BoundFlashArray array{};
         array.values = copy.bytes.data();

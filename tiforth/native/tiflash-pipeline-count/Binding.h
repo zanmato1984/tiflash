@@ -298,8 +298,8 @@ private:
         return slot->second;
     }
 
-    // The slot of the native hash of one row's values.
-    size_t readHash(const Names & names, const TiDB::TiDBCollators & collators)
+    // The slot of the native hash of one row's values, or of its NULL alone.
+    size_t readHash(const Names & names, const TiDB::TiDBCollators & collators, bool nulls_only = false)
     {
         const bool nullable = std::any_of(
             names.begin(), names.end(), [&](const auto & name) { return input.getByName(name).type->isNullable(); });
@@ -307,7 +307,7 @@ private:
         bound.fields.push_back(
             {TiDB::TypeVarString, nullable ? 0 : int32_t(TiDB::ColumnFlagNotNull), -1, 0, binary_collation, 0});
         bound.input.push_back(names.front());
-        bound.hashed_input.push_back({slot, names, collators});
+        bound.hashed_input.push_back({slot, names, collators, nulls_only});
         return slot;
     }
 
@@ -462,11 +462,10 @@ private:
             arguments = {readArgument(names[nullable[0]], expr.children(nullable[0]))};
         else
         {
-            // The hash is NULL when any of its values is; its bytes do not matter.
-            Names hashed;
+            Names read;
             for (const int i : nullable)
-                hashed.push_back(names[i]);
-            arguments = {readHash(hashed, TiDB::TiDBCollators(hashed.size()))};
+                read.push_back(names[i]);
+            arguments = {readHash(read, TiDB::TiDBCollators(read.size()), /*nulls_only=*/true)};
         }
         return {CountKind::Column};
     }
