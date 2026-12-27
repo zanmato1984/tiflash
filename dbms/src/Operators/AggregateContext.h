@@ -95,6 +95,10 @@ public:
     }
     void convertToTwoLevel(size_t task_index) { many_data[task_index]->convertToTwoLevel(); }
 
+    /// TiForth adapter: the build stage is bound to TiForth, so its merge and
+    /// result are too. A native build never calls the adapter again.
+    bool tiforth_bound = false;
+
 private:
     std::unique_ptr<Aggregator> aggregator;
     HashTableStatsProfileInfoPtr hash_table_stats_profile_info;
