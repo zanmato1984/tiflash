@@ -289,7 +289,7 @@ fn assert_released(disk: &Arc<Disk>) {
 #[test]
 fn lanes_return_the_groups_that_they_wrote() {
     for lanes in [1, 3] {
-        let input = input(lanes, 6, 700);
+        let input = input(lanes, 6, 5600);
         let expected = expected(&input);
         // A lane asks about six times for a page.
         for every in [1, 2, 7, 20, usize::MAX] {
@@ -308,7 +308,7 @@ fn lanes_return_the_groups_that_they_wrote() {
 /// of such a lane is a fragment of its own.
 #[test]
 fn a_lone_lane_of_a_transform_writes_its_groups() {
-    let input = input(1, 5, 500);
+    let input = input(1, 5, 4000);
     for every in [3, usize::MAX] {
         let (disk, memory) = (Arc::new(Disk::default()), Memory::new(every));
         let totals = run(1, &input, Some(memory.spill(&disk))).unwrap();
@@ -338,8 +338,8 @@ fn a_lane_without_input_asks_for_nothing() {
 /// The host hears what the groups of a lane take, and that a write gives it back.
 #[test]
 fn a_lane_tells_what_it_holds() {
-    let distinct = |first: i64| (first..first + 1000).map(|key| (Some(key), None)).collect();
-    let pages: Vec<Vec<Row>> = (0..8).map(|page| distinct(page * 1000)).collect();
+    let distinct = |first: i64| (first..first + 8000).map(|key| (Some(key), None)).collect();
+    let pages: Vec<Vec<Row>> = (0..8).map(|page| distinct(page * 8000)).collect();
     let threads = Threads::default();
     let held = |every| {
         let (disk, memory) = (Arc::new(Disk::default()), Memory::new(every));
@@ -354,14 +354,14 @@ fn a_lane_tells_what_it_holds() {
     };
     let (grown, most) = held(usize::MAX);
     assert!(grown.is_sorted(), "{grown:?}");
-    assert!(most >= 8000 * size_of::<i64>(), "{most}");
+    assert!(most >= 64_000 * size_of::<i64>(), "{most}");
     let (_, bounded) = held(8);
     assert!(bounded < most / 4, "{bounded} of {most}");
 }
 
 #[test]
 fn a_failed_file_fails_the_aggregate() {
-    let input = input(1, 4, 700);
+    let input = input(1, 4, 5600);
     for appends in [0, 1, 5] {
         let (disk, memory) = (Arc::new(Disk::failing_after(appends)), Memory::new(3));
         let error = run(0, &input, Some(memory.spill(&disk))).unwrap_err();
@@ -388,7 +388,7 @@ fn a_failed_file_fails_the_aggregate() {
 /// last status.
 #[test]
 fn an_abandoned_lane_gives_back_its_files() {
-    let input = input(1, 1, 700);
+    let input = input(1, 1, 5600);
     let threads = Threads::default();
     for jobs in 0..4 {
         let (disk, memory) = (Arc::new(Disk::default()), Memory::new(1));
