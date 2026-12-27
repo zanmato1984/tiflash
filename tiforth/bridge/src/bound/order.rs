@@ -129,25 +129,23 @@ struct Pressure {
     state: *mut c_void,
     requested:
         unsafe extern "C" fn(*mut c_void, lane: usize, held_bytes: usize, ended: bool) -> bool,
+    ended: unsafe extern "C" fn(*mut c_void, lane: usize),
 }
 
-// SAFETY: `state` is a token that only `requested` reads, which every lane may
+// SAFETY: `state` is a token that only the functions read, which every lane may
 // call.
 unsafe impl Send for Pressure {}
 unsafe impl Sync for Pressure {}
 
-impl NativeSpill {
-    /// The buffers of the files come from `memory`.
-    fn policy(self, memory: HostMemory) -> OrderingSpill {
-        let pressure = self.pressure;
-        let requested = move |held: Held| {
-            let Pressure { state, requested } = &pressure;
-            unsafe { requested(*state, held.task, held.bytes, held.ended) }
-        };
-        OrderingSpill {
-            service: Arc::new(Service(Spill::new(self.files, memory))),
-            seal: SealRun::ByHost(Arc::new(requested)),
-        }
+impl Pressure {
+    /// Whether a lane writes the rows it has.
+    fn requested(&self, held: Held) -> bool {
+        unsafe { (self.requested)(self.state, held.task, held.bytes, held.ended) }
+    }
+
+    /// `lane` has all its input.
+    fn ended(&self, lane: usize) {
+        unsafe { (self.ended)(self.state, lane) }
     }
 }
 
@@ -232,7 +230,17 @@ impl Operator {
         self,
         memory: HostMemory,
     ) -> Result<SharedPipeOp<TiForthTypes>, OrderingError> {
-        let spill = self.spill.map(|spill| spill.policy(memory.clone()));
+        let (files, pressure) = self
+            .spill
+            .map(|NativeSpill { files, pressure }| (files, Arc::new(pressure)))
+            .unzip();
+        let spill = files
+            .zip(pressure.clone())
+            .map(|(files, pressure)| OrderingSpill {
+                // The buffers of the files come from the same memory.
+                service: Arc::new(Service(Spill::new(files, memory.clone()))),
+                seal: SealRun::ByHost(Arc::new(move |held| pressure.requested(held))),
+            });
         let (sink, output_lanes) = match self.rows {
             Rows::First(topn) => {
                 let sink = match spill {
@@ -246,6 +254,7 @@ impl Operator {
         Ok(Arc::new(Ordered {
             sink,
             output_lanes: output_lanes.get(),
+            pressure,
         }))
     }
 }
@@ -254,6 +263,8 @@ struct Ordered {
     sink: SharedSinkOp<TiForthTypes>,
     /// The first lanes, which hand on the rows.
     output_lanes: usize,
+    /// Set if the lanes write rows to files.
+    pressure: Option<Arc<Pressure>>,
 }
 
 impl PipeOperator<TiForthTypes> for Ordered {
@@ -263,6 +274,17 @@ impl PipeOperator<TiForthTypes> for Ordered {
 
     fn pipe(&self, ctx: &Ctx, lane: usize, input: Option<Batch>) -> Step {
         self.sink.sink(ctx, lane, input)
+    }
+
+    fn has_drain(&self) -> bool {
+        self.pressure.is_some()
+    }
+
+    fn drain(&self, _: &Ctx, lane: usize) -> Step {
+        if let Some(pressure) = &self.pressure {
+            pressure.ended(lane);
+        }
+        Ok(OpOutput::Finished(None))
     }
 
     fn implicit_source(&self) -> Option<SharedSourceOp<TiForthTypes>> {
@@ -341,6 +363,9 @@ mod tests {
         every: usize,
         last: bool,
         asked: AtomicUsize,
+        /// Lanes that said so when they had all their input, and those that
+        /// asked for the last time.
+        fed: AtomicUsize,
         ended: AtomicUsize,
     }
 
@@ -350,6 +375,7 @@ mod tests {
                 every,
                 last,
                 asked: AtomicUsize::new(0),
+                fed: AtomicUsize::new(0),
                 ended: AtomicUsize::new(0),
             }
         }
@@ -369,11 +395,17 @@ mod tests {
                 assert!(held > 0);
                 (writes.asked.fetch_add(1, SeqCst) + 1).is_multiple_of(writes.every)
             }
+            unsafe extern "C" fn ended(state: *mut c_void, _: usize) {
+                let writes = unsafe { &*state.cast::<Writes>() };
+                assert_eq!(writes.ended.load(SeqCst), 0);
+                writes.fed.fetch_add(1, SeqCst);
+            }
             NativeSpill {
                 files: disk.files(0),
                 pressure: Pressure {
                     state: std::ptr::from_ref(self).cast_mut().cast(),
                     requested,
+                    ended,
                 },
             }
         }
@@ -485,6 +517,7 @@ mod tests {
                 }
                 assert!(disk.appends.load(SeqCst) > 0, "{context}");
                 assert_eq!(disk.extents(), 0, "{context}");
+                assert_eq!(writes.fed.load(SeqCst), lanes, "{context}");
                 assert_eq!(writes.ended.load(SeqCst), lanes, "{context}");
             }
         }

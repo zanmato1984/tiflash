@@ -402,11 +402,17 @@ TEST_F(TiForthSpillFilesTest, ASortGivesBackWhatTiFlashAsksFor)
     EXPECT_FALSE(spill.requested(&spill, 0, 2 * MB, false));
     EXPECT_EQ(task.totalRevocableMemories(), 25 * MB);
 
-    // A lane writes what it has when its input ends before it asks again.
+    // A lane that has all its input leaves the request to the others.
+    EXPECT_FALSE(spill.requested(&spill, 0, 30 * MB, false));
+    spill.ended(&spill, 0);
+    EXPECT_EQ(task.totalRevocableMemories(), 23 * MB);
     EXPECT_EQ(task.triggerAutoSpill(20 * MB), 0);
+    // A lane writes what it has when its input ends before it asks again.
+    spill.ended(&spill, 1);
+    spill.ended(&spill, 2);
     EXPECT_TRUE(spill.requested(&spill, 1, 12 * MB, true));
     EXPECT_FALSE(spill.requested(&spill, 2, 0, true));
-    EXPECT_FALSE(spill.requested(&spill, 0, 2 * MB, true));
+    EXPECT_FALSE(spill.requested(&spill, 0, 30 * MB, true));
     EXPECT_EQ(task.totalRevocableMemories(), 0);
     EXPECT_EQ(task.triggerAutoSpill(20 * MB), 20 * MB);
 }

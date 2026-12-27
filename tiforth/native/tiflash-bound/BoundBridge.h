@@ -377,15 +377,17 @@ struct BoundFlashLevels
 };
 // Where the lanes of an order put the rows that they do not keep in memory. After
 // each page a lane asks whether to write the rows that it has, which take `held`
-// bytes, and one last time when its input has `ended`. What it keeps then stays in
-// memory. Several lanes ask at the same time. `state` outlives the run.
+// bytes, and one last time when the input of all lanes has `ended`. What it keeps then
+// stays in memory. Before that, each lane says when its own input ends. Several lanes
+// call at the same time. `state` outlives the run.
 struct BoundFlashOrderSpill
 {
     FlashSpillFiles files;
     void * state;
     bool (*requested)(void * state, size_t lane, size_t held, bool ended);
+    void (*ended)(void * state, size_t lane);
 };
-static_assert(sizeof(BoundFlashOrderSpill) == 96);
+static_assert(sizeof(BoundFlashOrderSpill) == 104);
 struct BoundFlashJoinRun;
 struct BoundFlashFragmentPipe
 {

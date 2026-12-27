@@ -802,7 +802,11 @@ auto start(
             if (!spill)
                 continue;
             shared->orders.push_back(spill);
-            files.push_back({TiForthSpill::bridge(spill->files), spill.get(), TiForthSpill::OrderSpill::requested});
+            files.push_back(
+                {TiForthSpill::bridge(spill->files),
+                 spill.get(),
+                 TiForthSpill::OrderSpill::requested,
+                 TiForthSpill::OrderSpill::ended});
             pipes[pipe].order_spill = &files.back();
         }
     }

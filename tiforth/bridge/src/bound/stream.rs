@@ -837,8 +837,9 @@ impl Link {
             // without a partner, and those in its temporary files, which it
             // seals first.
             Self::Probe(_) => 2,
-            // Each lane finishes its own rows before the first one is handed on.
-            Self::Order(_) => 2,
+            // Each lane finishes its own rows, and can merge a part of those of
+            // all, before the first one is handed on.
+            Self::Order(_) => 3,
         }
     }
 }

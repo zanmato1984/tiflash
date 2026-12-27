@@ -25,26 +25,23 @@ public:
     }
 
     // Whether the rows of `lane`, which take `held` bytes, have to go now. The lane
-    // asks again only when it has written them, and for the last time when its input
-    // has `ended`.
+    // asks again only when it has written them, and for the last time when the input of
+    // all lanes has `ended`.
     static bool requested(void * spill, size_t lane, size_t held, bool ended) noexcept
     {
-        auto & [context, writing] = static_cast<OrderSpill *>(spill)->lanes[lane];
-        // Until TiFlash knows that a lane is not writing any more, it counts on the
-        // memory that the lane has already given back.
-        if (std::exchange(writing, false))
-            context->finishOneSpill();
-        if (ended)
-        {
-            context->finishSpillableStage();
-            if (!held || !context->needFinalSpill())
-                return false;
-        }
-        else if (!context->updateRevocableMemory(held))
+        auto & [context, writing] = static_cast<OrderSpill *>(spill)->idle(lane);
+        if (ended ? !held || !context->needFinalSpill() : !context->updateRevocableMemory(held))
             return false;
         writing = true;
         context->markSpilled();
         return true;
+    }
+
+    // `lane` has all its input. TiFlash can not ask it for more memory. What it asked
+    // for before is up to the last call of `requested`.
+    static void ended(void * spill, size_t lane) noexcept
+    {
+        static_cast<OrderSpill *>(spill)->idle(lane).context->finishSpillableStage();
     }
 
     // The memory that TiFlash can ask each lane for.
@@ -65,6 +62,15 @@ private:
         bool writing = false;
     };
     std::vector<Lane> lanes;
+
+    // Until TiFlash knows that a lane is not writing any more, it counts on the memory
+    // that the lane has already given back.
+    Lane & idle(size_t lane)
+    {
+        if (std::exchange(lanes[lane].writing, false))
+            lanes[lane].context->finishOneSpill();
+        return lanes[lane];
+    }
 };
 using OrderSpillPtr = std::shared_ptr<OrderSpill>;
 } // namespace DB::TiForthSpill
