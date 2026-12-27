@@ -290,6 +290,60 @@ struct BoundFlashFragmentColumns
     const BoundFlashSource * sources;
     size_t source_count;
 };
+// Which rows a join returns (tiforth's JoinMode). The probe side's pages stream,
+// the other input is built first. A mark join returns each row of its side with
+// whether it has a partner, NULL when an IN cannot tell.
+enum BoundFlashJoinMode : uint32_t
+{
+    BoundFlashInner = 0,
+    BoundFlashProbeOuter,
+    BoundFlashBuildOuter,
+    BoundFlashFullOuter,
+    BoundFlashProbeSemi,
+    BoundFlashProbeAnti,
+    BoundFlashProbeMark,
+    BoundFlashProbeAntiMark,
+    BoundFlashBuildSemi,
+    BoundFlashBuildAnti,
+};
+enum BoundFlashKeyEquality : uint32_t
+{
+    BoundFlashEqual = 0,
+    BoundFlashNullSafe, // <=>
+    BoundFlashIn, // NULL leaves a pair unknown
+};
+// One equality of a join, between the columns `left` and `right` of its inputs.
+struct BoundFlashJoinKey
+{
+    size_t left, right;
+    uint32_t equality;
+    // Of the comparison of two strings. The columns may be declared with others.
+    int32_t collate;
+};
+static_assert(sizeof(BoundFlashJoinKey) == 24);
+// A join over a page of its left and one of its right input. A place counts the
+// columns of the left page and then those of the right one. A key and a filter
+// count within the page of their own input.
+struct BoundFlashJoin
+{
+    uint32_t mode;
+    bool build_left;
+    const BoundFlashJoinKey * keys;
+    size_t key_count;
+    // The Boolean column of an input with what the conditions on that input alone
+    // gave, or SIZE_MAX.
+    size_t left_filter, right_filter;
+    // The conditions on a pair as a Filter, null without one, and the place of
+    // each column it reads. The first `in_equalities` are the `=` of an IN.
+    const BoundFlashPlan * conditions;
+    const size_t * condition_places;
+    size_t condition_place_count;
+    size_t in_equalities;
+    // The places of the columns it returns, SIZE_MAX for the mark.
+    const size_t * output;
+    size_t output_count;
+};
+static_assert(sizeof(BoundFlashJoin) == 88);
 struct BoundFlashRun;
 // The pipe descriptors are borrowed for compilation. Lane memory leases and the
 // sources transfer regardless of outcome; the host keeps each sink live while it

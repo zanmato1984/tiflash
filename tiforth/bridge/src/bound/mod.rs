@@ -7,6 +7,8 @@ use super::{
 };
 mod columns;
 mod expand;
+#[cfg_attr(not(test), expect(dead_code, reason = "no route runs a join yet"))]
+mod join;
 mod plan;
 mod stream;
 use arrow_schema::ArrowError;
