@@ -336,10 +336,6 @@ impl<'a> Reads<'a> {
         let (field, ty) = (self.input.fields().get(slot))
             .zip(self.types.get(slot))
             .ok_or_else(|| Failure::protocol("a TiFlash window key outside its input"))?;
-        // TiForth compares the bits of a VECTOR, Go its values.
-        if matches!(field.sql_type.kind, SqlKind::VectorFloat32 { .. }) {
-            return Err(Failure::decline("a window key of type VECTOR".into()));
-        }
         Ok(PartitionKey {
             slot,
             sql_type: compared(field.sql_type, ty.collate)?,

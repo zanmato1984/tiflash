@@ -24,7 +24,9 @@
 #include <Common/FailPoint.h>
 #include <Common/MemoryTrackerSetter.h>
 #include <Common/TiFlashException.h>
+#include <DataTypes/DataTypeArray.h>
 #include <DataTypes/DataTypeEnum.h>
+#include <DataTypes/DataTypesNumber.h>
 #include <Flash/Coprocessor/DAGCodec.h>
 #include <Flash/Executor/PipelineExecutorContext.h>
 #include <Flash/Pipeline/Exec/PipelineExecBuilder.h>
@@ -1644,6 +1646,68 @@ try
         expectNative(windowed(scan(), 0), 1);
         expectNative(windowed(scan(), 0), lanes);
         expectNative(windowed(context.receive("windowed", lanes), lanes), lanes);
+    }
+}
+CATCH
+
+// The numbers of a VECTOR key decide: 0 and -0 are one value, in a partition and as peers.
+TEST_F(TiForthWindowTest, AVectorKeyComparesItsNumbers)
+try
+{
+    const auto type = makeNullable(std::make_shared<DataTypeArray>(std::make_shared<DataTypeFloat32>()));
+    auto keys = type->createColumn();
+    for (const auto & [first, second] :
+         {std::pair{0.0, 1.0}, {-0.0, 1.0}, {0.0, 2.0}, {-0.0, 1.0}, {0.0, 1.0}, {1.0, -0.0}})
+        keys->insert(Field(Array{Field(first), Field(second)}));
+    keys->insert(Field());
+    keys->insert(Field());
+    context.addMockTable(
+        {"test_db", "vectors"},
+        {{"id", TiDB::TP::TypeLongLong}, {"key", TiDB::TP::TypeTiDBVectorFloat32}},
+        {toNullableVec<Int64>("id", {1, 2, 3, 4, 5, 6, 7, 8}), {std::move(keys), type, "key"}});
+    const auto ordered = [&] {
+        return context.scan("test_db", "vectors").sort({{"key", false}, {"id", false}}, true);
+    };
+    // The mock declares VECTOR(0).
+    const auto declared = [](const std::shared_ptr<tipb::DAGRequest> & request) {
+        auto & window = *request->mutable_root_executor()->mutable_projection()->mutable_child()->mutable_window();
+        auto & sort = *window.mutable_child()->mutable_sort();
+        for (auto * items : {window.mutable_partition_by(), window.mutable_order_by(), sort.mutable_byitems()})
+            for (auto & item : *items)
+                if (auto & key = *item.mutable_expr()->mutable_field_type(); key.tp() == TiDB::TypeTiDBVectorFloat32)
+                    key.set_flen(2);
+        sort.mutable_child()->mutable_tbl_scan()->mutable_columns(1)->set_columnlen(2);
+        return request;
+    };
+    const auto partitioned = ordered()
+                                 .window(
+                                     RowNumber(),
+                                     MockOrderByItem{"id", false},
+                                     MockPartitionByItem{"key", false},
+                                     buildDefaultRowsFrame())
+                                 .project({col("id"), col("RowNumber()")})
+                                 .build(context);
+    const auto ranked = ordered()
+                            .window(
+                                MockAstVec{Rank(), DenseRank()},
+                                MockOrderByItemVec{{"key", false}},
+                                MockPartitionByItemVec{},
+                                MockWindowFrame{})
+                            .project({col("id"), col("Rank()"), col("DenseRank()")})
+                            .build(context);
+    const auto ids = toNullableVec<Int64>({1, 2, 3, 4, 5, 6, 7, 8});
+    for (const size_t streams : {size_t(1), lanes})
+    {
+        SCOPED_TRACE(streams);
+        ASSERT_COLUMNS_EQ_UR(
+            (ColumnsWithTypeAndName{ids, toNullableVec<Int64>({1, 2, 1, 3, 4, 1, 1, 2})}),
+            expectNative(declared(partitioned), streams).result);
+        ASSERT_COLUMNS_EQ_UR(
+            (ColumnsWithTypeAndName{
+                ids,
+                toNullableVec<Int64>({3, 3, 7, 3, 3, 8, 1, 1}),
+                toNullableVec<Int64>({2, 2, 3, 2, 2, 4, 1, 1})}),
+            expectNative(declared(ranked), streams).result);
     }
 }
 CATCH
