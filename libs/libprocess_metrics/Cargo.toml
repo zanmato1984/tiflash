@@ -5,7 +5,7 @@ edition = "2021"
 
 [lib]
 name = "process_metrics"
-crate-type = ["staticlib"]
+crate-type = ["staticlib", "rlib"]
 
 [dependencies]
 lazy_static = "1.3"
