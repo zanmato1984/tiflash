@@ -529,6 +529,13 @@ void DAGExpressionAnalyzer::buildGroupConcat(
     }
 
     String func_string = genFuncString(agg_func_name, aggregate.argument_names, arg_collators);
+    /// With TiForth on, calls that differ only in what this name leaves out are not duplicates.
+    if (const auto * dag = context.getDAGContext(); dag && dag->tiforth.enabled)
+    {
+        func_string += fmt::format(" max_len_{} separator_{}_{}", decodeDAGUInt64(expr.val()), delimiter.size(), delimiter);
+        for (const auto & item : expr.order_by())
+            func_string += item.desc() ? " desc" : " asc";
+    }
     /// return directly if the agg is duplicated
     if (auto duplicated_return_type = findDuplicateAggWindowFunc(func_string, aggregate_descriptions))
     {
@@ -1887,6 +1894,20 @@ String DAGExpressionAnalyzer::appendCastForFunctionExpr(
         return appendCast(expected_type, actions, expr_name);
     }
     return expr_name;
+}
+
+String DAGExpressionAnalyzer::appendCastAfterProjection(
+    const tipb::Expr & expr,
+    const ExpressionActionsPtr & actions,
+    const String & expr_name)
+{
+    if (!isFunctionExpr(expr) || !exprHasValidFieldType(expr))
+        return expr_name;
+    const auto actual_type = actions->getSampleBlock().getByName(expr_name).type;
+    const auto declared_type = removeNullable(getDataTypeByFieldTypeForComputingLayer(expr.field_type()));
+    if (declared_type->equals(*removeNullable(actual_type)))
+        return expr_name;
+    return appendCast(actual_type->isNullable() ? makeNullable(declared_type) : declared_type, actions, expr_name);
 }
 
 void DAGExpressionAnalyzer::makeExplicitSet(
