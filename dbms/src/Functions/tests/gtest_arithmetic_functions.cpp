@@ -21,6 +21,7 @@
 #include <gtest/gtest.h>
 
 #include <Functions/divide.cpp>
+#include <ext/scope_guard.h>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -1376,6 +1377,73 @@ try
     MODULO_TESTCASE(Decimal256, Decimal256, Decimal256, 65, 20, 20, 20);
 
 #undef MODULO_TESTCASE
+}
+CATCH
+
+// A product declares at most 30 fraction digits. TiFlash truncates a longer one. In a query that TiForth
+// runs a part of it rounds, as TiForth and TiDB do, so that both parts have the same product.
+TEST_F(TestBinaryArithmeticFunctions, MultiplyDecimalPast30FractionDigits)
+try
+{
+    // The products have 36 fraction digits. In units of the 30th they are 0.5, -0.5, 0.499999, -1.499999 and 1.5.
+    const std::vector<String> left{
+        "0.000000000000000001",
+        "-0.000000000000000001",
+        "0.000000000000000001",
+        "0.000000000000000001",
+        "-0.000000000000000001"};
+    const std::vector<String> right{
+        "0.000000000000500000",
+        "0.000000000000500000",
+        "0.000000000000499999",
+        "-0.000000000001499999",
+        "-0.000000000001500000"};
+    const auto last = [](const std::vector<String> & digits) {
+        std::vector<String> values;
+        for (const auto & digit : digits)
+            values.push_back((digit[0] == '-' ? "-0." : "0.") + String(29, '0') + digit.back());
+        return values;
+    };
+    const auto check = [&](const auto & operand, const auto & result, const std::vector<String> & expected) {
+        using Operand = std::decay_t<decltype(operand)>;
+        using Result = std::decay_t<decltype(result)>;
+        const auto operand_type = std::make_tuple(maxDecimalPrecision<Operand>(), 18);
+        const auto result_type
+            = std::make_tuple(std::min<PrecType>(2 * maxDecimalPrecision<Operand>(), decimal_max_prec), 30);
+        const auto a = createColumn<Operand>(operand_type, left);
+        const auto b = createColumn<Operand>(operand_type, right);
+        ASSERT_COLUMN_EQ(createColumn<Result>(result_type, expected), executeFunction("multiply", a, b));
+        // The declared precision of a wider constant is not that of its result.
+        for (size_t i = 0; std::is_same_v<Operand, Decimal64> && i < left.size(); ++i)
+        {
+            const auto one = createConstColumn<Operand>(operand_type, left.size(), left[i]);
+            const auto other = createConstColumn<Operand>(operand_type, left.size(), right[i]);
+            const auto value = createConstColumn<Result>(result_type, left.size(), expected[i]);
+            const auto product = value.column->convertToFullColumnIfConst()->cut(i, 1);
+            ASSERT_COLUMN_EQ(value, executeFunction("multiply", one, other));
+            for (const auto & mixed : {executeFunction("multiply", one, b), executeFunction("multiply", a, other)})
+                ASSERT_COLUMN_EQ(product, mixed.column->cut(i, 1));
+        }
+    };
+    auto & tiforth = getDAGContext().tiforth.enabled;
+    SCOPE_EXIT({ tiforth = false; });
+    for (const bool on : {false, true})
+    {
+        SCOPED_TRACE(on);
+        tiforth = on;
+        const auto expected = on ? last({"1", "-1", "0", "-1", "2"}) : last({"0", "0", "0", "-1", "1"});
+        // The product is wider than its operands, or as wide as the widest.
+        check(Decimal64(0), Decimal128(0), expected);
+        check(Decimal128(0), Decimal256(0), expected);
+        check(Decimal256(0), Decimal256(0), expected);
+        // Fewer digits are exact.
+        ASSERT_COLUMN_EQ(
+            createColumn<Decimal128>(std::make_tuple(20, 5), {"2.50125", "-0.35000", "0.00000"}),
+            executeFunction(
+                "multiply",
+                createColumn<Decimal64>(std::make_tuple(10, 2), {"1.25", "-3.50", "0.00"}),
+                createColumn<Decimal64>(std::make_tuple(10, 3), {"2.001", "0.100", "0.001"})));
+    }
 }
 CATCH
 

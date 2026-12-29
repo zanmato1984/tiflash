@@ -14,6 +14,7 @@
 
 #pragma once
 
+#include <chrono>
 #include <cstddef>
 #include <mutex>
 #include <unordered_map>
@@ -545,6 +546,19 @@ public:
     std::unordered_map<String, ColumnarScanContextPtr> columnar_scan_context_map;
 
     RuntimeFilterMgr runtime_filter_mgr;
+
+    /// TiForth adapter (tiforth/native): the query's `tiforth_enabled` and
+    /// `tiforth_route_receipt` settings, read once before Pipeline planning
+    /// (executeQuery.cpp). With both off the query registers nothing with the
+    /// adapter, and its hooks return without a lock or an allocation.
+    struct TiForthState
+    {
+        bool enabled = false;
+        bool route_receipt = false;
+        bool registered() const { return enabled || route_receipt; }
+        /// The clock of the request: every clock function in it reads this.
+        std::chrono::system_clock::time_point now = std::chrono::system_clock::now();
+    } tiforth;
 
 private:
     void initExecutorIdToJoinIdMap();
