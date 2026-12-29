@@ -54,6 +54,9 @@ public:
         force_trigger_threshold = static_cast<Int64>(memory_tracker->getLimit() * MAX_TRIGGER_THRESHOLD);
     }
 
+    /// A query over the threshold is asked to go down to so many bytes.
+    Int64 targetMemory() const { return target_threshold; }
+
     void triggerAutoSpill()
     {
         auto current_memory_usage = memory_tracker->get();

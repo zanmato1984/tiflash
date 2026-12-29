@@ -3518,25 +3518,6 @@ try
         {50},
         {50},
         {50}};
-    context.context->setSetting("enable_hash_join_v2", "false");
-    for (size_t i = 0; i < block_sizes.size(); ++i)
-    {
-        context.context->setSetting("max_block_size", Field(static_cast<UInt64>(block_sizes[i])));
-        for (auto enable_pipeline : {false, true})
-        {
-            enablePipeline(enable_pipeline);
-            auto blocks = getExecuteStreamsReturnBlocks(request);
-            ASSERT_EQ(expect[i].size(), blocks.size());
-            for (size_t j = 0; j < blocks.size(); ++j)
-            {
-                ASSERT_EQ(expect[i][j], blocks[j].rows());
-            }
-            ASSERT_COLUMNS_EQ_UR(genScalarCountResults(50), executeStreams(request_column_prune, 2));
-        }
-    }
-
-    context.context->setSetting("enable_hash_join_v2", "true");
-    enablePipeline(true);
     std::vector<std::vector<size_t>> expect_v2{
         {1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1,
          1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1},
@@ -3547,6 +3528,27 @@ try
         {50},
         {50},
         {50}};
+    context.context->setSetting("enable_hash_join_v2", "false");
+    for (size_t i = 0; i < block_sizes.size(); ++i)
+    {
+        context.context->setSetting("max_block_size", Field(static_cast<UInt64>(block_sizes[i])));
+        for (auto enable_pipeline : {false, true})
+        {
+            enablePipeline(enable_pipeline);
+            auto blocks = getExecuteStreamsReturnBlocks(request);
+            // TiForth's blocks are cut as those of join v2.
+            const auto & sizes = runsTiForth() ? expect_v2[i] : expect[i];
+            ASSERT_EQ(sizes.size(), blocks.size());
+            for (size_t j = 0; j < blocks.size(); ++j)
+            {
+                ASSERT_EQ(sizes[j], blocks[j].rows());
+            }
+            ASSERT_COLUMNS_EQ_UR(genScalarCountResults(50), executeStreams(request_column_prune, 2));
+        }
+    }
+
+    context.context->setSetting("enable_hash_join_v2", "true");
+    enablePipeline(true);
     for (size_t i = 0; i < block_sizes.size(); ++i)
     {
         context.context->setSetting("max_block_size", Field(static_cast<UInt64>(block_sizes[i])));
