@@ -52,9 +52,14 @@ private:
 
     void build(const tipb::Executor * executor);
 
-    void buildFinalProjection(const String & column_prefix, bool is_root);
+    void buildFinalProjection(
+        const String & column_prefix,
+        bool is_root,
+        const String * route_parent = nullptr,
+        size_t route_child_index = 0);
 
-    void buildFinalProjectionForCTE(const tipb::CTESink &);
+    void buildFinalProjectionForCTE(const tipb::CTESink &, const String & route_parent);
+    void linkFinalProjectionRoute(const PhysicalPlanNode &, const String * route_parent, size_t route_child_index);
 
     PhysicalPlanNodePtr popBack();
 
@@ -66,6 +71,7 @@ private:
 
 private:
     std::vector<PhysicalPlanNodePtr> cur_plan_nodes;
+    String route_root;
 
     // hold the root node of physical plan node tree after `outputAndOptimize`.
     PhysicalPlanNodePtr root_node;
