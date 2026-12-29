@@ -309,7 +309,7 @@ struct DecimalBinaryOperation
         else if constexpr (is_multiply)
         {
             for (size_t i = 0; i < size; ++i)
-                c[i] = applyScaledMul(a[i], b[i], scale_result);
+                c[i] = applyScaledMul(a[i], b[i], scale_a, scale_result);
             return;
         }
         else if constexpr (is_division)
@@ -391,7 +391,7 @@ struct DecimalBinaryOperation
         else if constexpr (is_multiply)
         {
             for (size_t i = 0; i < size; ++i)
-                c[i] = applyScaledMul(a[i], b, scale_result);
+                c[i] = applyScaledMul(a[i], b, scale_a, scale_result);
             return;
         }
         else if constexpr (is_division)
@@ -472,7 +472,7 @@ struct DecimalBinaryOperation
         else if constexpr (is_multiply)
         {
             for (size_t i = 0; i < size; ++i)
-                c[i] = applyScaledMul(a, b[i], scale_result);
+                c[i] = applyScaledMul(a, b[i], scale_a, scale_result);
             return;
         }
         else if constexpr (is_division)
@@ -542,7 +542,7 @@ struct DecimalBinaryOperation
         }
         else if constexpr (is_multiply)
         {
-            return applyScaledMul(a, b, scale_result);
+            return applyScaledMul(a, b, scale_a, scale_result);
         }
         else if constexpr (is_division)
             return applyScaled<true>(a, b, scale_a);
@@ -574,14 +574,19 @@ struct DecimalBinaryOperation
     }
 
 private:
-    static NativeResultType applyScaledMul(NativeResultType a, NativeResultType b, NativeResultType scale)
+    /// `half` is half of `scale` to round the product half away from zero, and 0 to truncate it.
+    static NativeResultType applyScaledMul(
+        NativeResultType a,
+        NativeResultType b,
+        NativeResultType half,
+        NativeResultType scale)
     {
         if constexpr (is_multiply)
         {
             if constexpr (need_promote_type)
             {
                 PromoteResultType res = Op::template apply<PromoteResultType>(a, b);
-                res = res / scale;
+                res = (res < 0 ? res - half : res + half) / scale;
                 if constexpr (check_overflow)
                 {
                     if (res > DecimalMaxValue::maxValue())
@@ -594,7 +599,7 @@ private:
             else
             {
                 NativeResultType res = Op::template apply<NativeResultType>(a, b);
-                res = res / scale;
+                res = (res < 0 ? res - half : res + half) / scale;
                 return res;
             }
         }
@@ -770,6 +775,7 @@ public:
         , div_prec_incr(
               context.getDAGContext() ? context.getDAGContext()->getDivPrecisionIncrement()
                                       : DEFAULT_DIV_PRECISION_INCREMENT)
+        , round_products(context.getDAGContext() && context.getDAGContext()->tiforth.enabled)
     {}
 
     bool useDefaultImplementationForNulls() const override { return default_impl_for_nulls; }
@@ -777,6 +783,20 @@ public:
 private:
     const Context & context;
     const Int32 div_prec_incr;
+    /// A product with more than 30 fraction digits is truncated to them. TiForth and TiDB round it, so
+    /// this does too in a query that TiForth runs a part of (TiForth docs/mysql-field-mapping.md).
+    const bool round_products;
+
+    /// The multipliers of `a` and `b` and the divisor of the result. A product scales neither operand:
+    /// its first is what rounds it, see `applyScaledMul`.
+    template <bool is_multiply, bool is_division, typename Result, typename Left, typename Right>
+    auto scalesOf(const Result & result_type, const Left & left, const Right & right) const
+    {
+        auto scales = result_type.getScales(left, right, is_multiply, is_division);
+        if constexpr (is_multiply)
+            std::get<0>(scales).value = round_products ? std::get<2>(scales).value / 2 : 0;
+        return scales;
+    }
 
     template <typename ResultDataType>
     bool checkRightTypeImpl(DataTypePtr & type_res) const
@@ -1253,7 +1273,7 @@ public:
                             if constexpr (result_is_decimal)
                             {
                                 auto [scale_a, scale_b, scale_result]
-                                    = result_type.getScales(left, right, is_multiply, is_division);
+                                    = scalesOf<is_multiply, is_division>(result_type, left, right);
 
                                 if constexpr (default_impl_for_nulls)
                                 {
@@ -1339,7 +1359,7 @@ public:
                             if constexpr (result_is_decimal)
                             {
                                 auto [scale_a, scale_b, scale_result]
-                                    = result_type.getScales(left, right, is_multiply, is_division);
+                                    = scalesOf<is_multiply, is_division>(result_type, left, right);
                                 if constexpr (default_impl_for_nulls)
                                 {
                                     OpImpl::constantVector(
@@ -1393,7 +1413,7 @@ public:
                             if constexpr (result_is_decimal)
                             {
                                 auto [scale_a, scale_b, scale_result]
-                                    = result_type.getScales(left, right, is_multiply, is_division);
+                                    = scalesOf<is_multiply, is_division>(result_type, left, right);
                                 if constexpr (default_impl_for_nulls)
                                 {
                                     OpImpl::vectorConstant(
@@ -1442,7 +1462,7 @@ public:
                             if constexpr (result_is_decimal)
                             {
                                 auto [scale_a, scale_b, scale_result]
-                                    = result_type.getScales(left, right, is_multiply, is_division);
+                                    = scalesOf<is_multiply, is_division>(result_type, left, right);
                                 if constexpr (default_impl_for_nulls)
                                 {
                                     OpImpl::vectorVector(
