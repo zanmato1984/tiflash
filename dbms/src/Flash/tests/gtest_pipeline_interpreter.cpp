@@ -12,6 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+#include <Interpreters/Context.h>
 #include <TestUtils/InterpreterTestUtils.h>
 #include <TestUtils/mockExecutor.h>
 
@@ -27,6 +28,8 @@ public:
         InterpreterTestUtils::initializeContext();
 
         enablePipeline(true);
+        // The expected results are the operators of TiFlash itself.
+        context.context->setSetting("tiforth_enabled", Field(UInt64{0}));
 
         // The following steps update the expected results of cases in bulk
         // 1. manually delete the gtest_pipeline_interpreter.out
