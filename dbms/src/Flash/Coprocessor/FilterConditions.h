@@ -37,11 +37,16 @@ struct FilterConditions
     FilterConditions(const String & executor_id_, const google::protobuf::RepeatedPtrField<tipb::Expr> & conditions_);
 
     bool hasValue() const { return !conditions.empty(); }
+    /// The scan evaluates the conditions on the rows it reads. Otherwise it
+    /// only skips data by them and sends them with remote reads.
+    bool runsInScan() const { return hasValue() && !runs_above_scan; }
 
     tipb::Executor * constructSelectionForRemoteRead(tipb::Executor * mutable_executor) const;
 
     String executor_id;
     google::protobuf::RepeatedPtrField<tipb::Expr> conditions;
+    /// A TiForth fragment on top of the scan evaluates the conditions.
+    bool runs_above_scan = false;
 };
 
 } // namespace DB
