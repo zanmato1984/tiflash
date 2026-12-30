@@ -7,6 +7,7 @@
 #include <Columns/ColumnString.h>
 #include <Columns/ColumnsNumber.h>
 #include <Common/Decimal.h>
+#include <Common/memcpySmall.h>
 #include <Core/Block.h>
 #include <DataTypes/DataTypeDecimal.h>
 #include <DataTypes/DataTypeNullable.h>
@@ -16,6 +17,7 @@
 #include <algorithm>
 #include <bit>
 #include <limits>
+#include <memory>
 #include <optional>
 #include <string>
 #include <type_traits>
@@ -179,6 +181,9 @@ struct NativePage
     // converts Decimal32, Decimal64 and Decimal256 into a buffer of its own.
     struct Converted
     {
+        // The payload of a String column, and how much was allocated for it.
+        std::unique_ptr<uint8_t[]> strings;
+        size_t strings_size = 0;
         std::vector<uint8_t> bytes;
         std::vector<int32_t> offsets;
         std::vector<uint8_t> nulls;
@@ -226,22 +231,33 @@ struct NativePage
             {
                 // TiFlash's strings have a trailing zero per cell. Its host adapter
                 // produces the compatible Arrow Binary offsets/payload once per input.
-                const auto & chars = typeid_cast<const ColumnString &>(col).getChars();
+                const auto & strings = typeid_cast<const ColumnString &>(col);
+                const auto & chars = strings.getChars();
                 const size_t payload = chars.size() - n;
                 if (payload > size_t(INT32_MAX))
                     throw std::overflow_error("Arrow Binary payload exceeds INT32");
-                copy.bytes.reserve(payload);
-                copy.offsets.reserve(n + 1);
-                copy.offsets.push_back(0);
+                // The copy of a cell may read and write 15 bytes past its end.
+                // The column has them, and each cell overwrites what the one
+                // before it left there.
+                static_assert(std::is_same_v<ColumnString::Chars_t, PaddedPODArray<UInt8>>);
+                copy.strings_size = payload + 15;
+                copy.strings = std::make_unique_for_overwrite<uint8_t[]>(copy.strings_size);
+                copy.offsets.resize(n + 1);
+                const auto * ends = strings.getOffsets().data();
+                auto * offsets = copy.offsets.data();
+                size_t begin = 0;
+                size_t written = 0;
                 for (size_t i = 0; i < n; ++i)
                 {
-                    const auto bytes = col.getDataAt(i);
-                    copy.bytes.insert(copy.bytes.end(), bytes.data, bytes.data + bytes.size);
-                    copy.offsets.push_back(static_cast<int32_t>(copy.bytes.size()));
+                    const size_t size = ends[i] - begin - 1;
+                    memcpySmallAllowReadWriteOverflow15(copy.strings.get() + written, chars.data() + begin, size);
+                    written += size;
+                    offsets[i + 1] = static_cast<int32_t>(written);
+                    begin = ends[i];
                 }
-                a.values = copy.bytes.data();
-                a.offsets = copy.offsets.data();
-                a.bytes = copy.bytes.size();
+                a.values = copy.strings.get();
+                a.offsets = offsets;
+                a.bytes = written;
             }
             else if (const auto integer = integerCarrier(type))
             {
@@ -341,7 +357,8 @@ struct NativePage
     }
     static size_t stagedBytes(const Converted & copy)
     {
-        return copy.bytes.capacity() + copy.offsets.capacity() * sizeof(int32_t) + copy.nulls.capacity();
+        return copy.strings_size + copy.bytes.capacity() + copy.offsets.capacity() * sizeof(int32_t)
+            + copy.nulls.capacity();
     }
     BoundFlashArray hashRows(const RowHash & row_hash)
     {

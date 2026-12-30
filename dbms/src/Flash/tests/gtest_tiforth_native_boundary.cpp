@@ -349,10 +349,50 @@ TEST(TiForthNativeBoundaryTest, NativePageBorrowsIntegerCarriersAtTheirWidth)
         described.columns[3].nulls,
         typeid_cast<const ColumnNullable &>(*block.getByName("small").column).getNullMapData().data());
     for (const auto & converted : page->legacy)
-        EXPECT_TRUE(converted.bytes.empty() && converted.offsets.empty());
+        EXPECT_TRUE(!converted.strings && converted.bytes.empty() && converted.offsets.empty());
     // The bridge reads the borrowed Enum16 words as TiForth's UInt16 ordinal.
     const auto * ordinal = static_cast<const UInt16 *>(described.columns[2].values);
     EXPECT_EQ(std::vector<UInt16>(ordinal, ordinal + 4), (std::vector<UInt16>{0, 32767, 32768, 65535}));
+}
+
+TEST(TiForthNativeBoundaryTest, NativePageCopiesStringsOfEveryLength)
+{
+    // The copy moves 16 bytes at a time, so each cell writes over the next one.
+    for (const size_t rows : {0, 1, 70})
+    {
+        SCOPED_TRACE(rows);
+        std::vector<String> expected;
+        auto text = ColumnString::create();
+        auto nulls = ColumnUInt8::create();
+        for (size_t row = 0; row < rows; ++row)
+        {
+            String cell(row * 37 % 70, static_cast<char>('A' + row % 26));
+            if (!cell.empty())
+                cell.back() = '\0';
+            text->insertData(cell.data(), cell.size());
+            nulls->insert(Field(UInt64(row % 5 == 3)));
+            expected.push_back(std::move(cell));
+        }
+        auto page = std::make_unique<TiForthBound::NativePage>();
+        page->block.insert({text->getPtr(), std::make_shared<DataTypeString>(), "text"});
+        page->block.insert(
+            {ColumnNullable::create(text->getPtr(), std::move(nulls)),
+             makeNullable(std::make_shared<DataTypeString>()),
+             "nullable"});
+        const auto described = page->describe({"text", "nullable"});
+        ASSERT_EQ(described.width, 2);
+        for (size_t slot = 0; slot < described.width; ++slot)
+        {
+            SCOPED_TRACE(slot);
+            const auto & column = described.columns[slot];
+            const auto * offsets = column.offsets;
+            const auto * bytes = static_cast<const char *>(column.values);
+            ASSERT_EQ(offsets[0], 0);
+            ASSERT_EQ(static_cast<size_t>(offsets[rows]), column.bytes);
+            for (size_t row = 0; row < rows; ++row)
+                EXPECT_EQ(String(bytes + offsets[row], bytes + offsets[row + 1]), expected[row]);
+        }
+    }
 }
 
 TEST(TiForthNativeBoundaryTest, IntegerResultsWriteBackInBulk)
