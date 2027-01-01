@@ -17,6 +17,8 @@
 #include <Operators/AggregateRestoreSourceOp.h>
 #include <Operators/NullSourceOp.h>
 
+#include "tiflash-pipeline-count/Hooks.h"
+
 namespace DB
 {
 void PhysicalAggregationConvergent::buildPipelineExecGroupImpl(
@@ -30,6 +32,13 @@ void PhysicalAggregationConvergent::buildPipelineExecGroupImpl(
     RUNTIME_CHECK(!fine_grained_shuffle.enabled());
 
     assert(aggregate_context);
+    if (aggregate_context->tiforth)
+    {
+        TiForthCount::bindResult(exec_context, group_builder, log->identifier(), aggregate_context->tiforth);
+        executeExpression(exec_context, group_builder, expr_after_agg, log);
+        aggregate_context.reset();
+        return;
+    }
     if (aggregate_context->hasSpilledData())
     {
         auto restorers = aggregate_context->buildSharedRestorer(exec_context);
