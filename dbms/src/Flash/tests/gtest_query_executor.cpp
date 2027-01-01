@@ -79,6 +79,11 @@ try
             cols,
             executeRawQuery("select count(col_1),col_2 from default.test where col_2 = 666 group by col_2"));
     }
+
+    {
+        auto cols = {toVec<UInt64>({1, 1, 0}), toNullableVec<Int64>({666, 777, {}})};
+        ASSERT_COLUMNS_EQ_UR(cols, executeRawQuery("select count(col_1), col_2 from default.test5 group by col_2"));
+    }
 }
 CATCH
 
