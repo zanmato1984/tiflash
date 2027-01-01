@@ -108,6 +108,10 @@ public:
       */
     void free(Int64 size);
 
+    /// Whether the limits of this tracker and of those after it leave `size` bytes more.
+    /// It only reads the amounts: neither they nor the peaks change, and nothing is thrown.
+    bool hasRoom(Int64 size) const;
+
     /// Explicitly checks whether process RSS is already much larger than the configured limit.
     /// Unlike alloc(0), this probe does not require tracked memory growth in the current tracker.
     void checkRssLimit() const;
