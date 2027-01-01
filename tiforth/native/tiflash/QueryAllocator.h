@@ -38,6 +38,16 @@ public:
         }
     }
 
+    // Whether the query has quota for `charge`. It only reads the books: a request
+    // made for a moment would take the memory from others and stay in the peak.
+    static bool hasRoom(const MemoryTracker & query, size_t charge) noexcept
+    {
+        if (charge > static_cast<size_t>(std::numeric_limits<Int64>::max()) / 2)
+            return false;
+        const auto unsubmitted = current_memory_tracker == &query ? CurrentMemoryTracker::getLocalDeltaMemory() : 0;
+        return query.hasRoom(static_cast<Int64>(charge) + unsubmitted);
+    }
+
     static void release(MemoryTracker & query, void * address, size_t bytes, size_t charge) noexcept
     {
         if (bytes)

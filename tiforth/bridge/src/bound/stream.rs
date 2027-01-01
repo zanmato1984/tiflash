@@ -285,6 +285,17 @@ impl LaneMemory {
         }
         Ok(())
     }
+
+    fn active(&self) -> Option<Arc<FlashMemory>> {
+        let memory =
+            ACTIVE_LANE.with(|slot| slot.borrow().as_ref().map(|lane| lane.memory.clone()));
+        if memory.is_none() {
+            // The allocator can only return MemoryError. Run::start reports
+            // this misuse as a protocol error before crossing the bridge.
+            self.allocated_without_lane.store(true, Ordering::Relaxed);
+        }
+        memory
+    }
 }
 
 impl HostAllocator for LaneMemory {
@@ -293,17 +304,14 @@ impl HostAllocator for LaneMemory {
         layout: RetainedLayout,
         site: SiteId,
     ) -> Result<HostBlock, MemoryError> {
-        let memory =
-            ACTIVE_LANE.with(|slot| slot.borrow().as_ref().map(|lane| lane.memory.clone()));
-        let Some(memory) = memory else {
-            // The allocator can only return MemoryError. Run::start reports
-            // this misuse as a protocol error before crossing the bridge.
-            self.allocated_without_lane.store(true, Ordering::Relaxed);
-            return Err(MemoryError::InvalidLayout);
-        };
+        let memory = self.active().ok_or(MemoryError::InvalidLayout)?;
         // FlashMemory retains the original account on the granted block.
         // The matching release can run without an active lane.
         memory.allocate(layout, site)
+    }
+
+    fn has_room(self: Arc<Self>, layout: RetainedLayout, site: SiteId) -> bool {
+        (self.active()).is_some_and(|memory| memory.has_room(layout, site))
     }
 }
 
@@ -1789,6 +1797,29 @@ mod tests {
         run.push(0, Some(arrays::testing::page(&columns, values.len())))?;
         run.push(0, None)?;
         Ok(())
+    }
+
+    /// A request for a moment would stay in the query's peak. The host here grants
+    /// each request but says that it has no room.
+    #[test]
+    fn a_question_for_room_reaches_the_host_of_the_lane_without_a_request() {
+        let allocator = Arc::new(LaneMemory::default());
+        let memory = HostMemory::new(allocator.clone());
+        let layout = RetainedLayout::new(64, 8, 0).unwrap();
+        let site = SiteId::host(0);
+        for room in [true, false] {
+            let lane = Arc::new(Lane::from(HostLane {
+                memory: FlashMemory::system_with_room(room),
+                sink: Sink::DETACHED,
+            }));
+            lane.enter(|| {
+                assert_eq!(memory.has_room(layout, site), room);
+                assert!(memory.try_allocate(layout, site).is_ok());
+            });
+        }
+        assert!(allocator.check_protocol().is_ok());
+        assert!(!memory.has_room(layout, site));
+        assert!(allocator.check_protocol().is_err());
     }
 
     #[test]

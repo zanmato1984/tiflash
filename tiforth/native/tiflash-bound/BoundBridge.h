@@ -13,6 +13,7 @@ struct FlashMemory
 {
     void * account;
     int (*alloc)(void *, size_t size, size_t align, size_t charge, void **);
+    bool (*room)(void *, size_t charge);
     void (*free)(void *, void *, size_t size, size_t charge);
     void (*drop)(void *);
 };

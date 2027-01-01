@@ -42,6 +42,9 @@ inline FlashMemory exportMemory(const std::shared_ptr<LaneMemory> & memory)
                 return 2;
             }
         },
+        .room = [](void * raw, size_t charge) noexcept -> bool {
+            return TiForthBridge::QueryAllocator::hasRoom(*(**static_cast<Owner *>(raw)).tracker, charge);
+        },
         .free = [](void * raw, void * address, size_t bytes, size_t charge) noexcept {
             auto & lane = **static_cast<Owner *>(raw);
             TiForthBridge::QueryAllocator::release(*lane.tracker, address, bytes, charge);

@@ -8,6 +8,7 @@ use tiforth_memory::{HostAllocator, HostBlock, HostRelease, MemoryError, Retaine
 pub struct FlashMemory {
     account: *mut c_void,
     alloc: unsafe extern "C" fn(*mut c_void, usize, usize, usize, *mut *mut c_void) -> i32,
+    room: unsafe extern "C" fn(*mut c_void, usize) -> bool,
     free: unsafe extern "C" fn(*mut c_void, *mut c_void, usize, usize),
     drop: unsafe extern "C" fn(*mut c_void),
 }
@@ -22,6 +23,11 @@ impl FlashMemory {
     /// A service that grants every request from the system allocator. The
     /// release callback receives no alignment, so every grant uses `ALIGN`.
     pub(crate) fn system() -> Self {
+        Self::system_with_room(true)
+    }
+
+    /// [`system`](Self::system) with this answer to each question for room.
+    pub(crate) fn system_with_room(room: bool) -> Self {
         const ALIGN: usize = 64;
         fn layout(size: usize) -> std::alloc::Layout {
             std::alloc::Layout::from_size_align(size.max(1), ALIGN).unwrap()
@@ -40,6 +46,9 @@ impl FlashMemory {
             unsafe { *out = ptr.cast() };
             i32::from(ptr.is_null()) * 2
         }
+        unsafe extern "C" fn answer<const ROOM: bool>(_: *mut c_void, _: usize) -> bool {
+            ROOM
+        }
         unsafe extern "C" fn release(_: *mut c_void, ptr: *mut c_void, size: usize, _: usize) {
             unsafe { std::alloc::dealloc(ptr.cast(), layout(size)) }
         }
@@ -47,6 +56,11 @@ impl FlashMemory {
         Self {
             account: ptr::null_mut(),
             alloc: grant,
+            room: if room {
+                answer::<true>
+            } else {
+                answer::<false>
+            },
             free: release,
             drop: close,
         }
@@ -88,6 +102,14 @@ impl HostAllocator for FlashMemory {
         // SAFETY: the matching native callback granted this exact layout. Arrow
         // retains this account until every reference to the allocation is gone.
         Ok(unsafe { HostBlock::from_raw_parts(ptr, layout, site, self) })
+    }
+
+    /// TiFlash reads its books. By default the block would be allocated and given
+    /// back, which other queries could miss in that moment, and the query's peak
+    /// would keep it.
+    fn has_room(self: Arc<Self>, layout: RetainedLayout, _: SiteId) -> bool {
+        // SAFETY: the account lives as long as this service, and the call reads it.
+        unsafe { (self.room)(self.account, layout.charge()) }
     }
 }
 

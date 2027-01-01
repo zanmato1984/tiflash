@@ -17,6 +17,7 @@
 // clang-format off
 #include "../../../../tiforth/native/tiflash-bound/BoundDiagnostic.h"
 #include "../../../../tiforth/native/tiflash-bound/BoundPlan.h"
+#include "../../../../tiforth/native/tiflash-bound/LaneMemory.h"
 #include "../../../../tiforth/native/tiflash-bound/NativeBlock.h"
 #include "../../../../tiforth/native/tiflash/QueryAllocator.h"
 // clang-format on
@@ -3379,6 +3380,50 @@ try
     EXPECT_EQ(query->get(), 0);
     EXPECT_EQ(CurrentMemoryTracker::getLocalDeltaMemory(), 0);
     EXPECT_EQ(other->get(), 0);
+}
+CATCH
+
+// The question whether there is room reads the amounts and limits of the query, its user
+// and all queries. It changes none of them, and a refusal leaves no failure behind.
+TEST_F(TiForthQueryAllocatorTest, AQuestionForRoomReadsTheBooks)
+try
+{
+    const auto all = MemoryTracker::create(0, nullptr, false);
+    const auto user = MemoryTracker::create(0, all.get(), false);
+    query->setParent(user.get());
+    const auto lane = std::make_shared<TiForthBound::LaneMemory>();
+    lane->tracker = query;
+    const auto memory = TiForthBound::exportMemory(lane);
+    for (const bool working : {true, false})
+    {
+        SCOPED_TRACE(working);
+        const MemoryTrackerSetter thread(true, working ? query.get() : nullptr);
+        auto * submitted = QueryAllocator::allocate(*query, 64, 8, 2 * threshold);
+        // A thread that works for the query keeps these to itself for now.
+        auto * held = QueryAllocator::allocate(*query, 64, 8, 100);
+        for (const auto & limited : {query, user, all})
+        {
+            const auto used = query->get();
+            const auto peak = query->getPeak();
+            EXPECT_TRUE(memory.room(memory.account, 100 * threshold));
+            limited->setLimit(5 * threshold + 100);
+            EXPECT_TRUE(memory.room(memory.account, 3 * threshold));
+            EXPECT_FALSE(memory.room(memory.account, 3 * threshold + 1));
+            EXPECT_FALSE(memory.room(memory.account, std::numeric_limits<size_t>::max()));
+            for (const auto & tracker : {query, user, all})
+            {
+                EXPECT_EQ(tracker->get(), used);
+                EXPECT_EQ(tracker->getPeak(), peak);
+            }
+            EXPECT_EQ(CurrentMemoryTracker::getLocalDeltaMemory(), working ? 100 : 0);
+            EXPECT_EQ(lane->failure, nullptr);
+            limited->setLimit(0);
+        }
+        QueryAllocator::release(*query, held, 64, 100);
+        QueryAllocator::release(*query, submitted, 64, 2 * threshold);
+        EXPECT_EQ(settled(), 0);
+    }
+    memory.drop(memory.account);
 }
 CATCH
 
