@@ -187,6 +187,11 @@ public:
         addOneGather(running_queries, gather_ids, properties);
     }
 
+    // The mock planner declares a SUM with the type of its argument and a COUNT as UNSIGNED. TiDB
+    // does neither, so TiForth refuses a SUM of a TINYINT, and does not see that a SUM of COUNTs is
+    // 0 without rows.
+    void useNativeAggregation() { context.context->setSetting("tiforth_enabled", Field(UInt64{0})); }
+
     // To test auto pass through hashagg.
     struct AutoPassThroughTestData
     {
@@ -1823,6 +1828,7 @@ CATCH
 TEST_F(ComputeServerRunner, autoPassThroughIntegrationTestSpill)
 try
 {
+    useNativeAggregation();
     const String db_name = auto_pass_through_test_data.db_name;
     const String tbl_name = auto_pass_through_test_data.high_ndv_tbl_name;
 
@@ -1854,6 +1860,7 @@ CATCH
 TEST_F(ComputeServerRunner, autoPassThroughIntegrationTest)
 try
 {
+    useNativeAggregation();
     auto workloads = std::vector{
         auto_pass_through_test_data.low_ndv_tbl_name,
         auto_pass_through_test_data.high_ndv_tbl_name,
@@ -1974,6 +1981,7 @@ CATCH
 TEST_F(ComputeServerRunner, autoPassThroughEmptyTable)
 try
 {
+    useNativeAggregation();
     std::vector<String> expected_strings = {
         R"(exchange_sender_4 | type:PassThrough, {<0, Longlong>}
  aggregation_3 | group_by: {}, agg_func: {count(<0, Long>)}

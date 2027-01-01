@@ -22,6 +22,11 @@
 
 namespace DB
 {
+namespace TiForthCount
+{
+struct Run;
+}
+
 struct ThreadData
 {
     size_t src_rows = 0;
@@ -94,6 +99,10 @@ public:
         return many_data[task_index]->isTwoLevel() || many_data[task_index]->empty();
     }
     void convertToTwoLevel(size_t task_index) { many_data[task_index]->convertToTwoLevel(); }
+
+    /// The build, the merge and the result when TiForth runs them. The rest of this
+    /// class is then unused.
+    std::shared_ptr<TiForthCount::Run> tiforth;
 
 private:
     std::unique_ptr<Aggregator> aggregator;
