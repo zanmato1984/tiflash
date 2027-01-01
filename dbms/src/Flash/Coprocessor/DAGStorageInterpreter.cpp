@@ -451,7 +451,7 @@ void DAGStorageInterpreter::executeImpl(
             /// handle filter conditions for local table scan.
             /// If force_push_down_all_filters_to_scan is set, we will build all filter conditions in scan.
             /// TODO add runtime filter in Filter input stream.
-            if (filter_conditions.hasValue() && likely(!context.getSettingsRef().force_push_down_all_filters_to_scan))
+            if (filter_conditions.runsInScan() && likely(!context.getSettingsRef().force_push_down_all_filters_to_scan))
             {
                 ::DB::executePushedDownFilter(exec_context, group_builder, filter_conditions, analyzer, log);
                 dag_context.addOperatorProfileInfos(
@@ -506,7 +506,7 @@ void DAGStorageInterpreter::executeImpl(
                 table_scan.getTableScanExecutorID(),
                 remote_builder.getCurProfileInfos(),
                 /*is_append=*/true);
-            if (filter_conditions.hasValue())
+            if (filter_conditions.runsInScan())
                 dag_context.addOperatorProfileInfos(
                     filter_conditions.executor_id,
                     remote_builder.getCurProfileInfos(),
@@ -525,7 +525,7 @@ void DAGStorageInterpreter::executeImpl(
             table_scan.getTableScanExecutorID(),
             group_builder.getCurProfileInfos(),
             /*is_append=*/true);
-        if (filter_conditions.hasValue())
+        if (filter_conditions.runsInScan())
             dag_context.addOperatorProfileInfos(
                 filter_conditions.executor_id,
                 group_builder.getCurProfileInfos(),

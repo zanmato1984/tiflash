@@ -248,6 +248,20 @@ void MemoryTracker::alloc(Int64 size, bool check_memory_limit)
 }
 
 
+bool MemoryTracker::hasRoom(Int64 size) const
+{
+    const auto * loaded_next = next.load(std::memory_order_relaxed);
+    Int64 used = get();
+    // As in alloc().
+    if (!loaded_next && shared_column_data_mem_tracker && root_of_query_mem_trackers.get() == this)
+        used += shared_column_data_mem_tracker->get();
+    const Int64 current_limit = getLimit();
+    if (current_limit && size > current_limit - used)
+        return false;
+    return !loaded_next || loaded_next->hasRoom(size);
+}
+
+
 void MemoryTracker::checkRssLimitImpl(bool require_tracked_growth, Int64 will_be, Int64 size) const
 {
     Int64 current_limit = limit.load(std::memory_order_relaxed);
