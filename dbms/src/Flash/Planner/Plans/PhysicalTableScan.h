@@ -48,6 +48,11 @@ public:
 
     const String & getFilterConditionsId() const;
 
+    // The caller evaluates the filter conditions on the scan's output.
+    void runFilterAbove() { filter_conditions.runs_above_scan = true; }
+
+    bool runsFilter() const { return filter_conditions.runsInScan(); }
+
     void buildPipeline(PipelineBuilder & builder, Context & context, PipelineExecutorContext & exec_context) override;
 
 private:

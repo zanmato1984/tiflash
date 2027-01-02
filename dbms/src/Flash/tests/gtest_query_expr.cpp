@@ -12,6 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+#include <Interpreters/Context.h>
 #include <TestUtils/ExecutorTestUtils.h>
 
 #include <limits>
@@ -124,11 +125,16 @@ public:
              toNullableVec<Int64>("c3", {1, 1, 1, 0, 0, 0, 0, 0, 0}),
              toNullableVec<Int64>("c4", {1, 0, 0, 1, 0, 0, 1, 0, 0})});
     }
+
+    // The tables state BIT or a signed type for their unsigned columns. TiDB sends TiFlash no
+    // expression of a BIT and states UNSIGNED, so TiForth refuses such a request.
+    void useNativeExpressions() { context.context->setSetting("tiforth_enabled", Field(UInt64{0})); }
 };
 
 TEST_F(QueryExprTestRunner, bitOp)
 try
 {
+    useNativeExpressions();
     {
         auto cols = {toNullableVec<UInt64>({2}), toNullableVec<UInt64>({6})};
         ASSERT_COLUMNS_EQ_UR(cols, executeRawQuery("select * from default.test where bitAnd(b,4) = 4"));
@@ -332,6 +338,7 @@ CATCH
 TEST_F(QueryExprTestRunner, unaryMinus)
 try
 {
+    useNativeExpressions();
     {
         auto cols = {
             toNullableVec<Int64>(
@@ -389,6 +396,7 @@ CATCH
 TEST_F(QueryExprTestRunner, roundWithFrac)
 try
 {
+    useNativeExpressions();
     // i8
     {
         auto cols
